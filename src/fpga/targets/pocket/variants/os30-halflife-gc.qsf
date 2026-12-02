@@ -1,0 +1,6 @@
+# Half-Life co-design profile (OS30_HALFLIFE_GC=1, variants/os30.mk).
+# Timing exceptions proven from the RTL (see core_constraints.sdc): no RTL reads
+# these names; the SDC applies the exceptions when they are present.
+set_global_assignment -name VERILOG_MACRO OS30_PERIPH_RD_MULTICYCLE
+set_global_assignment -name VERILOG_MACRO OS30_MIXER_GXM_MULTICYCLE
+set_global_assignment -name VERILOG_MACRO OS30_DQ_DDIO_H_FALSE_PATH

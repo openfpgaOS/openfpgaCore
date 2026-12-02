@@ -322,9 +322,12 @@ gpu_core #(
     .GPU_WRITE_COMBINE(GPU_WRITE_COMBINE),
     .GPU_EW_PARALLEL_DIVS(GPU_EW_PARALLEL_DIVS),
     .GPU_TEX_CACHE_SET_BITS(GPU_TEX_CACHE_SET_BITS),
+`ifndef GPU_TB_OS30_CORE
+    // Shared (os20/os25/MiSTer) gpu_core only; common/os30/gpu_core.v has none.
     .GPU_TEX_CACHE_LINE_BITS(GPU_TEX_CACHE_LINE_BITS),
     .GPU_TEX_CMAP_SET_BITS(GPU_TEX_CMAP_SET_BITS),
     .GPU_TEX_CMAP_REL_TAG(GPU_TEX_CMAP_REL_TAG),
+`endif
     .INCLUDE_COMPACT_SPAN(INCLUDE_COMPACT_SPAN),
     .INCLUDE_COLUMN_LIST(INCLUDE_COLUMN_LIST),
     .INCLUDE_DIRECT_COLOR(INCLUDE_DIRECT_COLOR),
@@ -339,10 +342,21 @@ gpu_core #(
     .INCLUDE_PARAM_SPAN_LIST(INCLUDE_PARAM_SPAN_LIST),
     .INCLUDE_COMBINE(INCLUDE_COMBINE),
     .INCLUDE_PARAM_SPAN_Q29(INCLUDE_PARAM_SPAN_Q29),
+`ifndef GPU_TB_OS30_CORE
     .GPU_SPAN_EARLY_HANDOFF(GPU_SPAN_EARLY_HANDOFF),
     .GPU_SPAN_PREP(GPU_SPAN_PREP),
+`endif
     .INCLUDE_TEX_MEM(INCLUDE_TEX_MEM)
 ) gpu (
+`ifdef INCLUDE_HLP_FETCH
+    // Half-Life geometry-fetch master (os30 Half-Life profile): tied idle.
+    // Stock cases never issue 0x5f/0x65; the port's own bench drives it.
+    // HLP_FETCH_TIEOFF_BEGIN
+    .hlp_fetch_reset_n(reset_n), .hlp_fetch_arvalid(), .hlp_fetch_arready(1'b0),
+    .hlp_fetch_araddr(), .hlp_fetch_arlen(), .hlp_fetch_rvalid(1'b0),
+    .hlp_fetch_rdata(32'd0), .hlp_fetch_rlast(1'b0), .hlp_fetch_rresp(2'b00),
+    // HLP_FETCH_TIEOFF_END
+`endif
     .clk(clk),
     .reset_n(reset_n),
     .gpu_enable(1'b1),

@@ -7,6 +7,36 @@
 
 `default_nettype none
 
+// INCLUDE_OS30_SDRAM_FAST: CPU/GPU/arbiter stay at 100 MHz; the SDRAM slave,
+// controller and scanout fetch run in a faster PLL-related domain behind
+// axi_sdram_clock_bridge (the plumbing of the 83/166 experiment).
+//   OS30_SDRAM_FAST_MHZ      133 (default) | 150 | 166
+//   OS30_SDRAM_FAST_CLKOUT   0 pin clock = PLL out1 routed to the pad (legacy)
+//                            1 PLL out1 through a DDIO output register
+//                            2 inverted controller clock through a DDIO
+//                              output register (180 degrees, one clock net)
+//   OS30_SDRAM_FAST_PHASE_PS PLL out1 phase (CLKOUT 0/1)
+//   OS30_SDRAM_FAST_RD_HALF  read capture, in half controller cycles after
+//                            the legacy falling-edge sample (0..3)
+`ifdef INCLUDE_OS30_SDRAM166
+`define OS30_SDRAM_BRIDGED
+`endif
+`ifdef INCLUDE_OS30_SDRAM_FAST
+`define OS30_SDRAM_BRIDGED
+`ifndef OS30_SDRAM_FAST_MHZ
+`define OS30_SDRAM_FAST_MHZ 133
+`endif
+`ifndef OS30_SDRAM_FAST_CLKOUT
+`define OS30_SDRAM_FAST_CLKOUT 2
+`endif
+`ifndef OS30_SDRAM_FAST_PHASE_PS
+`define OS30_SDRAM_FAST_PHASE_PS 0
+`endif
+`ifndef OS30_SDRAM_FAST_RD_HALF
+`define OS30_SDRAM_FAST_RD_HALF 1
+`endif
+`endif
+
 module core_top (
 
 //
@@ -1216,6 +1246,13 @@ wire [7:0]  uart_tx_byte;
 wire        uart_rx_dv;
 wire [7:0]  uart_rx_byte;
 
+`ifdef GC_NO_UART
+// No UART: transmit completes at once, nothing is ever received.
+// uart_tx_active low keeps the periph status bits TX_RDY and TX_IDLE high,
+// which is what the firmware polls; uart_tx_done has no reader.
+assign uart_tx_serial=1'b1; assign uart_tx_active=1'b0; assign uart_tx_done=uart_tx_dv;
+assign uart_rx_dv=1'b0; assign uart_rx_byte=8'd0;
+`else
 uart_tx #(.CLKS_PER_BIT(`ifdef INCLUDE_OS30_SDRAM166 42 `elsif INCLUDE_CLK90 45 `elsif INCLUDE_CLK96 48 `else 50 `endif)) uart_tx_inst (
     .i_Clock(clk_cpu),
     .i_Tx_DV(uart_tx_dv),
@@ -1231,6 +1268,8 @@ uart_rx #(.CLKS_PER_BIT(`ifdef INCLUDE_OS30_SDRAM166 42 `elsif INCLUDE_CLK90 45 
     .o_Rx_DV(uart_rx_dv),
     .o_Rx_Byte(uart_rx_byte)
 );
+`endif
+
 
 // UART TX also appears on dbg_tx (direct 1.8V service pin).
 assign dbg_tx = uart_tx_serial;
@@ -2650,6 +2689,21 @@ assign video_hs = vidout_hs;
         .view_valid(geometry_view_valid),.view_count(geometry_view_count)
     );
 `endif
+`ifdef GC_NO_ALIAS
+    // Half-Life never reads the raw-LOAD view (engine excluded): wire through.
+    assign geometry_cpu_sdram_arvalid=cpu_sdram_bus_arvalid; assign cpu_sdram_bus_arready=geometry_cpu_sdram_arready;
+    assign geometry_cpu_sdram_araddr=cpu_sdram_bus_araddr;   assign geometry_cpu_sdram_arlen=cpu_sdram_bus_arlen;
+    assign cpu_sdram_bus_rvalid=geometry_cpu_sdram_rvalid;   assign geometry_cpu_sdram_rready=cpu_sdram_bus_rready;
+    assign cpu_sdram_bus_rdata=geometry_cpu_sdram_rdata;     assign cpu_sdram_bus_rresp=geometry_cpu_sdram_rresp;
+    assign cpu_sdram_bus_rlast=geometry_cpu_sdram_rlast;
+    assign geometry_cpu_sdram_awvalid=cpu_sdram_bus_awvalid; assign cpu_sdram_bus_awready=geometry_cpu_sdram_awready;
+    assign geometry_cpu_sdram_awaddr=cpu_sdram_bus_awaddr;   assign geometry_cpu_sdram_awlen=cpu_sdram_bus_awlen;
+    assign geometry_cpu_sdram_wvalid=cpu_sdram_bus_wvalid;   assign cpu_sdram_bus_wready=geometry_cpu_sdram_wready;
+    assign geometry_cpu_sdram_wdata=cpu_sdram_bus_wdata;     assign geometry_cpu_sdram_wstrb=cpu_sdram_bus_wstrb;
+    assign geometry_cpu_sdram_wlast=cpu_sdram_bus_wlast;
+    assign cpu_sdram_bus_bvalid=geometry_cpu_sdram_bvalid;   assign cpu_sdram_bus_bresp=geometry_cpu_sdram_bresp;
+    assign geometry_view_addr=8'd0; assign geometry_view_active=1'b0;
+`else
     geometry_bram_alias geometry_alias (
         .clk(clk_cpu),.reset(geometry_reset),.cpu_reset(!reset_n_cpu_core),
         .s_arvalid(cpu_sdram_bus_arvalid),.m_arvalid(geometry_cpu_sdram_arvalid),
@@ -2676,6 +2730,8 @@ assign video_hs = vidout_hs;
         .view_active(geometry_view_active),.view_block(geometry_view_block),
         .view_valid(geometry_view_valid),.view_count(geometry_view_count)
     );
+`endif
+
 
     // AXI4 peripheral slave
     //
@@ -2978,14 +3034,24 @@ assign video_hs = vidout_hs;
 
     // ============================================================
     // AXI4 SDRAM arbiter (GPU, CPU, APF bridge, Audio)
+`ifdef INCLUDE_HLP_FETCH
+    // Half-Life ordered geometry fetch uses the otherwise idle M2 read master.
+    wire hlp_fetch_arvalid,hlp_fetch_arready,hlp_fetch_rvalid,hlp_fetch_rlast;
+    wire [31:0] hlp_fetch_araddr,hlp_fetch_rdata;
+    wire [7:0] hlp_fetch_arlen;
+    wire [1:0] hlp_fetch_rresp;
+`endif
     // ============================================================
     // GPU exposes separate AR (gpu_rd_*) and AW/W (gpu_wr_*) channels
     // but they are never active simultaneously — the GPU FSM serialises
     // its own reads and writes.  We drop both into the arbiter's M0
     // master: only one channel fires at a time, the other is idle.
+`ifdef GC_ADAPTIVE_ARB
+    wire gc_gpu_behind;
+`endif
     axi_sdram_arbiter #(
         .GPU_WRITE_QUEUE_DEPTH(`ifdef INCLUDE_GPU_WQ16 16 `else 8 `endif),
-`ifdef INCLUDE_OS30_SDRAM166
+`ifdef OS30_SDRAM_BRIDGED
         .BUFFERED_SLAVE(1'b1)
 `else
         .BUFFERED_SLAVE(1'b0)
@@ -3017,9 +3083,15 @@ assign video_hs = vidout_hs;
         .m1_wlast(geometry_cpu_sdram_wlast),
         .m1_bvalid(geometry_cpu_sdram_bvalid),   .m1_bresp(geometry_cpu_sdram_bresp),
         // LOD5 source reads use CRAM1; M2 is again constant idle.
+`ifdef INCLUDE_HLP_FETCH
+        .m2_arvalid(hlp_fetch_arvalid), .m2_arready(hlp_fetch_arready),
+        .m2_araddr(hlp_fetch_araddr), .m2_arlen(hlp_fetch_arlen),
+        .m2_rvalid(hlp_fetch_rvalid), .m2_rdata(hlp_fetch_rdata), .m2_rresp(hlp_fetch_rresp), .m2_rlast(hlp_fetch_rlast),
+`else
         .m2_arvalid(1'b0), .m2_arready(),
         .m2_araddr(32'd0), .m2_arlen(8'd0),
         .m2_rvalid(), .m2_rdata(), .m2_rresp(), .m2_rlast(),
+`endif
         .m2_rready(1'b1),
         .m2_awvalid(1'b0), .m2_awready(),
         .m2_awaddr(32'd0), .m2_awlen(8'd0),
@@ -3047,6 +3119,9 @@ assign video_hs = vidout_hs;
         .s_wlast(arb_s_wlast),
         .s_bvalid(arb_s_bvalid),   .s_bresp(arb_s_bresp),
         .s_wcont(arb_s_wcont),
+`ifdef GC_ADAPTIVE_ARB
+        .gpu_behind(gc_gpu_behind),
+`endif
         .dbg_arb_state(),
         .dbg_cpu_pending(),
         .dbg_grant()
@@ -3082,7 +3157,7 @@ assign video_hs = vidout_hs;
     wire [1:0] mem_s_bresp;
     wire mem_s_bready, mem_s_wcont;
     wire sdram_fast_reset_n, sdram_cpu_reset_n;
-`ifdef INCLUDE_OS30_SDRAM166
+`ifdef OS30_SDRAM_BRIDGED
     // PLL reset only: the memory fabric must finish saves across CPU resets.
     reg [2:0] sdram_fast_reset_sync = 0;
     reg [2:0] sdram_cpu_reset_sync = 0;
@@ -3295,6 +3370,11 @@ assign video_hs = vidout_hs;
         .HAS_ANALOG_RASTER(1)
 `else
         .HAS_ANALOG_RASTER(0)
+`endif
+`ifdef GC_SCANOUT_CHUNK40
+        // Fetch each line as sub-bursts of <= 40 words, as plain core_top.v
+        // does, so a CPU refill waits behind one chunk instead of a line.
+        ,.FETCH_CHUNK_WORDS(40)
 `endif
     ) scanout (
         .fetch_diag(scanout_fetch_diag),
@@ -3813,6 +3893,13 @@ gpu_core #(
     // the internal write combiner in front of it only costs time and RAM.
     .GPU_WRITE_COMBINE(`ifdef INCLUDE_GPU_RENDER_CACHE 0 `else 1 `endif)
 ) gpu (
+`ifdef INCLUDE_HLP_FETCH
+    .hlp_fetch_reset_n(sdram_cpu_reset_n),
+    .hlp_fetch_arvalid(hlp_fetch_arvalid),.hlp_fetch_arready(hlp_fetch_arready),
+    .hlp_fetch_araddr(hlp_fetch_araddr),.hlp_fetch_arlen(hlp_fetch_arlen),
+    .hlp_fetch_rvalid(hlp_fetch_rvalid),.hlp_fetch_rdata(hlp_fetch_rdata),
+    .hlp_fetch_rlast(hlp_fetch_rlast),.hlp_fetch_rresp(hlp_fetch_rresp),
+`endif
     .clk(clk_cpu),
     .reset_n(reset_n_cpu_media),
     .gpu_enable(1'b1),
@@ -3874,6 +3961,12 @@ gpu_core #(
     .gpu_swap_req(gpu_swap_req),
     .gpu_swap_idx(gpu_swap_idx),
     .slave_swap_pending(slave_swap_pending),
+`ifdef GC_PERF_COUNTERS
+    .gc_perf_cpu_wait(geometry_cpu_sdram_arvalid && !geometry_cpu_sdram_arready),
+`endif
+`ifdef GC_ADAPTIVE_ARB
+    .gpu_behind(gc_gpu_behind),
+`endif
 `ifdef INCLUDE_GPU_RENDER_CACHE
     .memory_barrier_done(gpu_cache_barrier_done),
     .memory_barrier_req(gpu_cache_barrier_req),
@@ -4047,7 +4140,10 @@ mf_pllbase mp1 (
 // derived-clock paths (ic|mp_ram|altera_pll_i|...) hold for both.  The
 // actual frequency is advertised to firmware via CLK_FREQ_HZ (sysreg 0xD4,
 // CLK_HZ parameter on axi_periph_slave below).
-`ifdef INCLUDE_OS30_SDRAM166
+`ifdef INCLUDE_OS30_SDRAM_FAST
+mf_pllram_fast #(.MHZ(`OS30_SDRAM_FAST_MHZ),
+                 .PHASE_PS(`OS30_SDRAM_FAST_PHASE_PS)) mp_ram (
+`elsif INCLUDE_OS30_SDRAM166
 mf_pllram_166 mp_ram (
 `elsif INCLUDE_CLK90
 mf_pllram_90 mp_ram (
@@ -4060,11 +4156,11 @@ mf_pllram_133 mp_ram (
     .rst            ( 0 ),
     .outclk_0       ( clk_ram_controller ),
     .outclk_1       ( clk_ram_chip ),
-    .outclk_2       ( `ifdef INCLUDE_OS30_SDRAM166 clk_cpu `endif ),
+    .outclk_2       ( `ifdef OS30_SDRAM_BRIDGED clk_cpu `endif ),
     .locked         ( pll_ram_locked )
 );
 
-`ifndef INCLUDE_OS30_SDRAM166
+`ifndef OS30_SDRAM_BRIDGED
 assign clk_cpu = clk_ram_controller;
 `endif
 
@@ -4095,7 +4191,15 @@ io_sdram #(
 `else
     .BANK_ROW_TRACK(0)
 `endif
-`ifdef INCLUDE_OS30_SDRAM166
+`ifdef INCLUDE_OS30_SDRAM_FAST
+    // Cycle counts of the 166 MHz preset are also legal (slightly long) at
+    // 133/150 MHz.  Refresh every 7.36 us as at 100 MHz.
+    , .FAST_166(1)
+    , .REFRESH_INTERVAL((`OS30_SDRAM_FAST_MHZ == 166) ? 1227 :
+                        (`OS30_SDRAM_FAST_MHZ == 150) ? 1104 : 981)
+    , .FAST_RD_HALF(`OS30_SDRAM_FAST_RD_HALF)
+    , .FAST_CLKOUT(`OS30_SDRAM_FAST_CLKOUT)
+`elsif INCLUDE_OS30_SDRAM166
     , .FAST_166(1), .REFRESH_INTERVAL(1222)
 `elsif INCLUDE_CLK90
     // 90 MHz: rescale the refresh divider (736 x 11.11 ns = 8.18 us would

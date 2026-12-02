@@ -81,6 +81,9 @@ module tb_arbiter #(parameter WRITE_RESP_DELAY = 0,
 
     // Observability — exposed to the C++ harness
     output wire [1:0]  dbg_grant,
+`ifdef GC_ADAPTIVE_ARB
+    input  wire        gpu_behind,
+`endif
     output wire [1:0]  dbg_arb_state,
     output wire        dbg_s_arvalid,
     output wire        dbg_s_arready,
@@ -226,6 +229,9 @@ axi_sdram_arbiter #(.GPU_WRITE_QUEUE_DEPTH(GPU_WRITE_QUEUE_DEPTH)) dut (
     .s_bresp    (s_bresp),
     .s_wcont    (),
 
+`ifdef GC_ADAPTIVE_ARB
+    .gpu_behind(gpu_behind),
+`endif
     .dbg_arb_state(dbg_arb_state),
     .dbg_cpu_pending(dut_dbg_cpu_pending),
     .dbg_grant(dbg_grant)

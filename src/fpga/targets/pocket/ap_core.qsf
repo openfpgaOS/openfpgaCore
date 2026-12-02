@@ -962,3 +962,5 @@ set_instance_assignment -name RAMSTYLE_ATTRIBUTE MLAB -to *sdram_axi_slave|wbuf*
 # Opt-in os30 83/83/166 clock experiment (unused modules prune in normal builds).
 set_global_assignment -name VERILOG_FILE ../../common/axi_sdram_clock_bridge.v
 set_global_assignment -name VERILOG_FILE megafunctions/mf_pllram_166.v
+# Opt-in os30 100 MHz CPU / faster SDRAM (module text is empty unless INCLUDE_OS30_SDRAM_FAST).
+set_global_assignment -name VERILOG_FILE megafunctions/mf_pllram_fast.v

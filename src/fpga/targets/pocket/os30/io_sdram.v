@@ -28,6 +28,17 @@ module io_sdram #(
     // Opt-in Pocket AS4C32M16MSA-6BIN timing at 166 MHz, CL=3.
     // Keep legacy cycle counts bit-identical when this is zero.
     parameter FAST_166 = 0
+`ifdef INCLUDE_OS30_SDRAM_FAST
+    // Read capture point in half controller cycles after the legacy sample
+    // (falling edge 1.5 cycles after READ leaves the controller):
+    // bit 0 selects the DDIO rising-edge sample (+0.5 cycle), bit 1 adds
+    // one cycle to the capture pipeline and to the read drain.
+    , parameter FAST_RD_HALF = 0
+    // SDRAM pin clock: 0 chip_clk routed to the pad (legacy), 1 chip_clk
+    // through a DDIO output register, 2 inverted controller_clk through a
+    // DDIO output register (pin clock and data pins share one clock net).
+    , parameter FAST_CLKOUT = 0
+`endif
 ) (
 
 input   wire            controller_clk,
@@ -324,6 +335,47 @@ assign dbg_io = {1'b0, (refresh_pending != 3'd0), state[5:0]};
     // route, same one-cycle latency the downstream enable_dq_read_4
     // arithmetic already assumes.  Simulation (Verilator) takes the
     // behaviorally identical FF-pair branch.
+`ifdef INCLUDE_OS30_SDRAM_FAST
+`ifdef ALTERA_RESERVED_QIS
+    wire    [15:0]  phy_dq_ddio_l;  // falling-edge sample, rising-aligned
+    wire    [15:0]  phy_dq_ddio_h;  // rising-edge sample (half a cycle later)
+    altddio_in #(
+        .width                 (16),
+        .intended_device_family("Cyclone V"),
+        .invert_input_clocks   ("OFF"),
+        .lpm_hint              ("UNUSED"),
+        .lpm_type              ("altddio_in"),
+        .power_up_high         ("OFF")
+    ) u_dq_ddio_in (
+        .datain    (phy_dq),
+        .inclock   (controller_clk),
+        .dataout_h (phy_dq_ddio_h),
+        .dataout_l (phy_dq_ddio_l),
+        .aclr      (1'b0),
+        .aset      (1'b0),
+        .inclocken (1'b1),
+        .sclr      (1'b0),
+        .sset      (1'b0)
+    );
+`else
+    reg     [15:0]  phy_dq_neg;
+    reg     [15:0]  phy_dq_ddio_l;
+    reg     [15:0]  phy_dq_ddio_h;
+always @(negedge controller_clk) begin
+    phy_dq_neg <= phy_dq;
+end
+always @(posedge controller_clk) begin
+    phy_dq_ddio_l <= phy_dq_neg;
+    phy_dq_ddio_h <= phy_dq;
+end
+`endif
+    wire    [15:0]  phy_dq_latched = (FAST_RD_HALF & 1) ? phy_dq_ddio_h : phy_dq_ddio_l;
+    reg             enable_dq_read_5, enable_data_done_5;
+    reg             rd_drain_extra;
+    wire            dq_read_now   = (FAST_RD_HALF & 2) ? enable_dq_read_5   : enable_dq_read_4;
+    wire            data_done_now = (FAST_RD_HALF & 2) ? enable_data_done_5 : enable_data_done_4;
+    initial begin enable_dq_read_5 = 0; enable_data_done_5 = 0; rd_drain_extra = 0; end
+`else
 `ifdef ALTERA_RESERVED_QIS
     wire    [15:0]  phy_dq_latched;
     wire    [15:0]  phy_dq_ddio_h_unused;
@@ -355,10 +407,15 @@ always @(posedge controller_clk) begin
     phy_dq_latched <= phy_dq_neg;
 end
 `endif
+`endif
 
 
 always @(*) begin
+`ifdef INCLUDE_OS30_SDRAM_FAST
+    burst_data_done <= data_done_now;
+`else
     burst_data_done <= enable_data_done_4;
+`endif
 end
 initial begin
     state <= ST_RESET;
@@ -385,6 +442,10 @@ always @(posedge controller_clk) begin
     word_wr_data_next <= 0;
     word_wr_done <= 0;  // 1-cycle pulse, default low
 
+`ifdef INCLUDE_OS30_SDRAM_FAST
+    enable_dq_read_5 <= enable_dq_read_4;
+    enable_data_done_5 <= enable_data_done_4;
+`endif
     enable_dq_read_4 <= enable_dq_read_3;
     enable_dq_read_3 <= enable_dq_read_2;
     enable_dq_read_2 <= enable_dq_read_1;
@@ -401,7 +462,11 @@ always @(posedge controller_clk) begin
     // delayed by CAS latency for reads
     // CAS=3 means data appears 3 cycles after READ command
     // enable_dq_read_4 = CAS + 1 (for input register latency)
+`ifdef INCLUDE_OS30_SDRAM_FAST
+    if(dq_read_now) begin
+`else
     if(enable_dq_read_4) begin
+`endif
         enable_dq_read_toggle <= ~enable_dq_read_toggle;
 
         if(word_op) begin
@@ -936,7 +1001,17 @@ always @(posedge controller_clk) begin
         end
     end
     ST_READ_5: begin
+`ifdef INCLUDE_OS30_SDRAM_FAST
+        // One more drain cycle when the capture pipeline is a cycle longer.
+        if ((FAST_RD_HALF & 2) != 0 && !rd_drain_extra) begin
+            rd_drain_extra <= 1;
+        end else begin
+            rd_drain_extra <= 0;
+            state <= ST_READ_8;
+        end
+`else
         state <= ST_READ_8;
+`endif
     end
     ST_READ_8: begin
         state <= ST_READ_9;
@@ -1131,7 +1206,39 @@ always @(posedge controller_clk) begin
     end
 end
 
+`ifdef INCLUDE_OS30_SDRAM_FAST
+generate if (FAST_CLKOUT != 0) begin : g_clk_ddio
+`ifdef ALTERA_RESERVED_QIS
+    altddio_out #(
+        .width                 (1),
+        .intended_device_family("Cyclone V"),
+        .extend_oe_disable     ("OFF"),
+        .invert_output         ("OFF"),
+        .lpm_hint              ("UNUSED"),
+        .lpm_type              ("altddio_out"),
+        .oe_reg                ("UNREGISTERED"),
+        .power_up_high         ("OFF")
+    ) u_clk_ddio_out (
+        .datain_h  ((FAST_CLKOUT == 2) ? 1'b0 : 1'b1),
+        .datain_l  ((FAST_CLKOUT == 2) ? 1'b1 : 1'b0),
+        .outclock  ((FAST_CLKOUT == 2) ? controller_clk : chip_clk),
+        .dataout   (phy_clk),
+        .aclr      (1'b0),
+        .aset      (1'b0),
+        .oe        (1'b1),
+        .outclocken(1'b1),
+        .sclr      (1'b0),
+        .sset      (1'b0)
+    );
+`else
+    assign phy_clk = (FAST_CLKOUT == 2) ? ~controller_clk : chip_clk;
+`endif
+end else begin : g_clk_direct
+    assign phy_clk = chip_clk;
+end endgenerate
+`else
 assign phy_clk = chip_clk;
+`endif
 
 
 // Decode address sources independently from command-valid and delay counters.

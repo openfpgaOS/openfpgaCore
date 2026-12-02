@@ -285,10 +285,26 @@ install-bitstream: $(REVERSE_BITS) $(QOUT)/$(PROJECT).rbf
 #   `firmware`   — bootloader → os → MIF patch. The MIF patch updates
 #                  any existing .sof in place so you don't need to
 #                  re-run Quartus just to ship a new bootloader.
+#
+# KEEP_FIRMWARE_MIF=1 keeps the existing firmware.mif instead of relinking it.
+# firmware.mif is the BRAM half (boot + .fasttext/.fastdata) of ONE firmware
+# link whose other half is os.bin, so a build that pairs with an already
+# published os.bin must keep the matching MIF byte-for-byte.  The optional
+# FIRMWARE_MIF_SHA256=<sha256> then refuses any other MIF.  Unset (the
+# default) rebuilds it as before.  A variant may default it (os30 Half-Life).
 bootloader:
-	@printf "$(C_HEAD)[boot]$(C_RESET) Building bootloader (firmware.mif)...\n"
-	@$(FW_MAKE) install TARGET=$(TARGET)
-	@printf "$(C_OK)[boot] Done$(C_RESET)\n"
+	@if [ "$(KEEP_FIRMWARE_MIF)" = 1 ]; then \
+	    test -f firmware.mif || { printf "$(C_ERR)[boot] KEEP_FIRMWARE_MIF=1 but firmware.mif is missing$(C_RESET)\n"; exit 1; }; \
+	    sum=$$(sha256sum firmware.mif | cut -d' ' -f1); \
+	    if [ -n "$(FIRMWARE_MIF_SHA256)" ] && [ "$$sum" != "$(FIRMWARE_MIF_SHA256)" ]; then \
+	        printf "$(C_ERR)[boot] firmware.mif sha256 $$sum != FIRMWARE_MIF_SHA256 $(FIRMWARE_MIF_SHA256)$(C_RESET)\n"; exit 1; \
+	    fi; \
+	    printf "$(C_HEAD)[boot]$(C_RESET) Keeping firmware.mif (KEEP_FIRMWARE_MIF=1), sha256 $$sum\n"; \
+	else \
+	    printf "$(C_HEAD)[boot]$(C_RESET) Building bootloader (firmware.mif)...\n" && \
+	    $(FW_MAKE) install TARGET=$(TARGET) && \
+	    printf "$(C_OK)[boot] Done$(C_RESET)\n"; \
+	fi
 
 os:
 	@printf "$(C_HEAD)[os]$(C_RESET) Building os.bin...\n"
@@ -329,7 +345,8 @@ firmware: bootloader os
 # (variants/$(VARIANT).mk is included near the top, with the variant resolution.)
 # Optional per-variant fitter settings and additional timing constraints.
 # Include them in the seed fingerprint as well as the generated project.
-VARIANT_QSF := $(wildcard variants/$(VARIANT).qsf)
+# A variant profile (e.g. os30 OS30_HALFLIFE=1) may append its own settings file.
+VARIANT_QSF := $(wildcard variants/$(VARIANT).qsf) $(PROFILE_QSF)
 # Optional exact-source snapshots for one variant; other variants retain the master.
 VARIANT_SOURCE_MAP := $(wildcard variants/$(VARIANT).sources)
 NETLIST_EXTRA_FILES := $(VARIANT_QSF) $(VARIANT_SOURCE_MAP) $(wildcard variants/$(VARIANT).sdc)
@@ -339,7 +356,8 @@ NETLIST_EXTRA_FILES := $(VARIANT_QSF) $(VARIANT_SOURCE_MAP) $(wildcard variants/
 # so an os25 and an os30 core coexist on one SD card / SDK runtime.  Kept
 # short + lowercase: the Pocket caps the bitstream filename (~15 chars) —
 # the old "bitstream.rbf_r" was exactly 15; longer names fail to load.
-BITSTREAM := $(VARIANT)
+# A variant profile may name its own image (os30 Half-Life: halflife.rbf_r).
+BITSTREAM ?= $(VARIANT)
 
 # Fitter seed — STORED in the repo, per variant, as committed data in
 # seeds/<variant>.seed (NOT a build parameter).  os25 and os30 are
@@ -395,6 +413,12 @@ $(BDIR)/ap_core.qsf: ap_core.qsf ap_core.qpf $(SEED_FILE) variants/$(VARIANT).mk
 	@cp ap_core.qpf $(BDIR)/ap_core.qpf
 	@mv $(BDIR)/ap_core.qsf.tmp $(BDIR)/ap_core.qsf
 	@printf "  $(C_OK)qsf$(C_RESET) → $(BDIR)/ (abspath sources + $(VARIANT) macros + seed $(SEED))\n"
+
+# The variant's VERILOG_MACRO list exactly as the generated qsf receives it,
+# for test benches and tools: `make -s print-defs VARIANT=os30 [OS30_...=1]`.
+.PHONY: print-defs
+print-defs:
+	@echo $(VARIANT_DEFS)
 
 # Variant-named (non-reversed) copy: `make rbf-named VARIANT=os30`
 # produces output_files/openfpgaOS30.rbf from the just-built core.

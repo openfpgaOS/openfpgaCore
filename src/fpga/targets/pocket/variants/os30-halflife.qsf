@@ -1,0 +1,7 @@
+# os30 Half-Life profile (variants/os30.mk, OS30_HALFLIFE=1): settings appended
+# after ap_core.qsf and os30.qsf.  Not a variant (no .mk), never used otherwise.
+
+# The SDRAM write-burst buffer uses one M10K instead of MLAB, as in the
+# deployed Half-Life core; its registered read and old-data behaviour are kept.
+# (The inline ramstyle attribute crashes Quartus 25.1std Verific.)
+set_instance_assignment -name RAMSTYLE_ATTRIBUTE M10K -to *sdram_axi_slave|wbuf*

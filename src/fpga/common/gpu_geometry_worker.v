@@ -29,7 +29,11 @@ localparam HEADER=0, SPACE=1, COPY=2, LOAD=3, MAC_ADDR=4,
     CULL_A=27, CULL_B=28, CULL_C=29, CULL_D=30, CULL_E=31, CULL_F=32,
     CULL_G=33, CULL_H=34, CULL_I=35, CULL_J=36, TRI_HEADER=37, TRI_WORD=38,
     DECODE=39;
-localparam PASS=0, OBJECT=1, RAW=2, CLIP=3, CULL=4;
+localparam PASS=0, OBJECT=1, RAW=2, CLIP=3, CULL=4
+`ifdef INCLUDE_HLP_WIDE
+    , WIDE=5 // Half-Life 0x5d: Q24.8 positions, >>22 matrix scale
+`endif
+    ;
 reg [5:0] state;
 reg [2:0] mode;
 reg [31:0] header;
@@ -47,9 +51,15 @@ reg [15:0] rgb;
 reg [31:0] u, v, depth, zi;
 reg signed [31:0] mul_a, mul_b, ratio;
 (* multstyle = "dsp" *) reg signed [63:0] product;
+`ifdef INCLUDE_HLP_WIDE
+// Legacy positions use sum[47:16]; wide positions use sum[53:22].
+// A 54-bit modular accumulator preserves both. Winding needs 35 bits.
+reg signed [53:0] accumulator;
+`else
 // Matrix output keeps only sum[47:16]. A 48-bit modular accumulator is
 // therefore exact even when the full sum needs more bits. Winding needs 35.
 reg signed [47:0] accumulator;
+`endif
 // A signed 32x32 product shifted by 12 plus a 32-bit viewport shifted by 4
 // fits in 52 bits; retain all of them before saturating the screen position.
 reg signed [51:0] projected;
@@ -73,7 +83,13 @@ wire [38:0] next_quotient = {quotient[37:0], subtract};
 wire [31:0] next_remainder = subtract ? trial[31:0]-divisor : trial[31:0];
 wire input_empty = input_rdptr == input_wrptr;
 wire [ADDR_BITS-1:0] used_words = write_ptr - output_rdptr;
+`ifdef INCLUDE_HLP_WIDE
+// Reservations keep used_words below the power-of-two queue size.
+// Use its bitwise complement instead of a second subtraction.
+wire [QUEUE_BITS-1:0] free_words = ~used_words[QUEUE_BITS-1:0];
+`else
 wire [ADDR_BITS:0] free_words = (1 << QUEUE_BITS)-1 - {1'b0,used_words};
+`endif
 wire take_input = enable && !input_empty
     && ((state == HEADER) || (state == LOAD)
         || (state == COPY && (mode != PASS || free_words != 0)));
@@ -94,6 +110,18 @@ function valid_raw;
         endcase
     end
 endfunction
+`ifdef INCLUDE_HLP_WIDE
+// 0x5d payloads: 1..32 six-word vertices.
+function valid_wide;
+    input [12:0] count;
+    begin
+        case (count)
+            6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96,102,108,114,120,126,132,138,144,150,156,162,168,174,180,186,192: valid_wide=1'b1;
+            default: valid_wide=1'b0;
+        endcase
+    end
+endfunction
+`endif
 function signed [15:0] sat16;
     input signed [63:0] value;
     begin
@@ -177,6 +205,10 @@ always @(posedge clk) begin
                     // 32-vertex batches without reserving an expanded batch
                     // in the output ring or waiting for all vertices to finish.
                     needed <= 7;
+`ifdef INCLUDE_HLP_WIDE
+                end else if (header[31:24] == 8'h5d && valid_wide(header[12:0])) begin
+                    mode <= WIDE; needed <= 7;
+`endif
                 end else if (header[31:24] == 8'h56 && header[12:0] == 8) begin
                     mode <= CLIP; needed <= 7;
                 end else if (header[31:24] == 8'h5b && header[12:0] == 1) begin
@@ -185,7 +217,11 @@ always @(posedge clk) begin
             end
             SPACE: if (free_words >= needed)
                 state <= remaining == 0 ? COMMIT
-                       : (mode == RAW || mode == CLIP || mode == CULL) ? LOAD : COPY;
+                       : (mode == RAW ||
+`ifdef INCLUDE_HLP_WIDE
+                         mode == WIDE ||
+`endif
+                         mode == CLIP || mode == CULL) ? LOAD : COPY;
             COPY: if (take_input) begin
                 if (mode == OBJECT) case (index)
                     20: xc <= input_data;
@@ -204,6 +240,19 @@ always @(posedge clk) begin
                     triangle <= input_data; point_addr <= input_data[4:0];
                     state <= (!surface_valid || input_data[16:15] == 3) ? COMMIT
                            : input_data[16:15] == 0 ? TRI_HEADER : CULL_A;
+`ifdef INCLUDE_HLP_WIDE
+                end else if (mode == WIDE) begin
+                    // slot|RGB565<<16, signed X/Y/Z (1/256 unit), Q16.16 S, T.
+                    case (index)
+                        0: begin slot <= input_data[4:0]; rgb <= input_data[31:16]; end
+                        1: vx <= input_data;
+                        2: vy <= input_data;
+                        3: vz <= input_data;
+                        4: u <= input_data;
+                        5: begin v <= input_data; row <= 0; column <= 0; state <= MAC_ADDR; end
+                        default: ;
+                    endcase
+`endif
                 end else if (mode == RAW) begin
                     case (index)
                         0: slot <= input_data[4:0];
@@ -245,9 +294,27 @@ always @(posedge clk) begin
             end
             ROW: begin
                 case (row)
-                    0: cx <= (accumulator >>> 16) + matrix_q;
-                    1: cy <= (accumulator >>> 16) + matrix_q;
-                    2: cw <= (accumulator >>> 16) + matrix_q;
+                    0: 
+`ifdef INCLUDE_HLP_WIDE
+cx <= (mode == WIDE ? (accumulator >>> 22) : (accumulator >>> 16)) + matrix_q;
+`else
+cx <= (accumulator >>> 16) + matrix_q;
+`endif
+
+                    1: 
+`ifdef INCLUDE_HLP_WIDE
+cy <= (mode == WIDE ? (accumulator >>> 22) : (accumulator >>> 16)) + matrix_q;
+`else
+cy <= (accumulator >>> 16) + matrix_q;
+`endif
+
+                    2: 
+`ifdef INCLUDE_HLP_WIDE
+cw <= (mode == WIDE ? (accumulator >>> 22) : (accumulator >>> 16)) + matrix_q;
+`else
+cw <= (accumulator >>> 16) + matrix_q;
+`endif
+
                     default: ;
                 endcase
                 row <= row+1'b1; column <= 0;
@@ -256,28 +323,70 @@ always @(posedge clk) begin
             DIV_INIT: begin
                 divisor <= cw < nearclip ? nearclip : cw;
                 remainder <= 0; quotient <= 39'h4000000000;
-                iterations <= mode == RAW ? 39 : 33; state <= DIV_RUN;
+                iterations <= 
+`ifdef INCLUDE_HLP_WIDE
+(mode == RAW || mode == WIDE) ?
+`else
+mode == RAW ?
+`endif
+ 39 : 33; state <= DIV_RUN;
             end
             DIV_RUN: begin
                 quotient <= next_quotient; remainder <= next_remainder;
                 iterations <= iterations - 1'b1;
                 if (iterations == 1) begin
-                    zi <= mode == RAW ? {6'd0,next_quotient[31:6]} : next_quotient[31:0];
-                    if (mode == RAW) depth <= next_quotient[31:0];
+                    zi <= 
+`ifdef INCLUDE_HLP_WIDE
+(mode == RAW || mode == WIDE) ?
+`else
+mode == RAW ?
+`endif
+ {6'd0,next_quotient[31:6]} : next_quotient[31:0];
+                    
+`ifdef INCLUDE_HLP_WIDE
+if (mode == RAW || mode == WIDE) depth
+`else
+if (mode == RAW) depth
+`endif
+ <= next_quotient[31:0];
                     state <= RX_START;
                 end
             end
-            RX_START: begin mul_a <= cx; mul_b <= zi; state <= RX_WAIT; end
+            RX_START: begin mul_a <= cx; 
+`ifdef INCLUDE_HLP_WIDE
+mul_b <= mode == WIDE ? depth : zi;
+`else
+mul_b <= zi;
+`endif
+ state <= RX_WAIT; end
             RX_WAIT: state <= RX_CAPTURE;
-            RX_CAPTURE: begin ratio <= product[47:16]; state <= SX_START; end
+            RX_CAPTURE: begin 
+`ifdef INCLUDE_HLP_WIDE
+ratio <= mode == WIDE ? product[53:22] : product[47:16];
+`else
+ratio <= product[47:16];
+`endif
+ state <= SX_START; end
             SX_START: begin mul_a <= xs; mul_b <= ratio; state <= SX_WAIT; end
             SX_WAIT: state <= SX_ADD;
             SX_ADD: begin projected <= ($signed({{32{xc[31]}},xc}) <<< 4)
                                     + (product >>> 12); state <= SX_CLAMP; end
             SX_CLAMP: begin sx <= sat16(projected); state <= RY_START; end
-            RY_START: begin mul_a <= cy; mul_b <= zi; state <= RY_WAIT; end
+            RY_START: begin mul_a <= cy; 
+`ifdef INCLUDE_HLP_WIDE
+mul_b <= mode == WIDE ? depth : zi;
+`else
+mul_b <= zi;
+`endif
+ state <= RY_WAIT; end
             RY_WAIT: state <= RY_CAPTURE;
-            RY_CAPTURE: begin ratio <= product[47:16]; state <= SY_START; end
+            RY_CAPTURE: begin 
+`ifdef INCLUDE_HLP_WIDE
+ratio <= mode == WIDE ? product[53:22] : product[47:16];
+`else
+ratio <= product[47:16];
+`endif
+ state <= SY_START; end
             SY_START: begin mul_a <= ys; mul_b <= ratio; state <= SY_WAIT; end
             SY_WAIT: state <= SY_ADD;
             SY_ADD: begin projected <= $signed({{32{yc[31]}},yc})
@@ -306,7 +415,13 @@ always @(posedge clk) begin
             TRI_WORD: state <= COMMIT;
             COMMIT: begin
                 output_wrptr <= write_ptr;
-                state <= mode == RAW && remaining != 0 ? SPACE : HEADER;
+                
+`ifdef INCLUDE_HLP_WIDE
+state <= (mode == RAW || mode == WIDE) && remaining != 0 ? SPACE : HEADER;
+`else
+state <= mode == RAW && remaining != 0 ? SPACE : HEADER;
+`endif
+
             end
             default: state <= HEADER;
         endcase

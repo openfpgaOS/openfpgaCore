@@ -36,12 +36,27 @@ set os30_sdram166 0
 foreach_in_collection assignment [get_all_global_assignments -name VERILOG_MACRO] {
     if {[lindex $assignment 2] eq "INCLUDE_OS30_SDRAM166"} { set os30_sdram166 1 }
 }
+# INCLUDE_OS30_SDRAM_FAST: 100 MHz CPU/GPU (general[2]) and a faster SDRAM
+# domain (general[0]) from one VCO.  Same grouping rule as the 83/166 trial.
+set os30_sdram_fast 0
+set os30_fast_clkout 2
+set os30_fast_rd_half 1
+set os30_fast_mhz 133
+set os30_fast_phase_ps 0
+foreach_in_collection assignment [get_all_global_assignments -name VERILOG_MACRO] {
+    set macro [lindex $assignment 2]
+    if {$macro eq "INCLUDE_OS30_SDRAM_FAST"} { set os30_sdram_fast 1 }
+    regexp {^OS30_SDRAM_FAST_CLKOUT=(\d+)$} $macro -> os30_fast_clkout
+    regexp {^OS30_SDRAM_FAST_RD_HALF=(\d+)$} $macro -> os30_fast_rd_half
+    regexp {^OS30_SDRAM_FAST_MHZ=(\d+)$} $macro -> os30_fast_mhz
+    regexp {^OS30_SDRAM_FAST_PHASE_PS=(\d+)$} $macro -> os30_fast_phase_ps
+}
 set ram_clock_group {
     ic|mp_ram|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk
     ic|mp_ram|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk
 }
 set cpu_clock_pin {ic|mp_ram|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}
-if {$os30_sdram166} {
+if {$os30_sdram166 || $os30_sdram_fast} {
     set cpu_clock_pin {ic|mp_ram|altera_pll_i|general[2].gpll~PLL_OUTPUT_COUNTER|divclk}
     lappend ram_clock_group $cpu_clock_pin
 }
@@ -92,6 +107,7 @@ set_clock_groups -asynchronous \
 # DQ through DDIO inputs. Both input and output paths must meet timing.
 # The 166 MHz trial uses an initial 180-degree pin phase and currently
 # fails pin timing; do not treat functional simulation as hardware signoff.
+if {!$os30_sdram_fast} {
 create_generated_clock -name dram_clk_pin \
   -source [get_pins {ic|mp_ram|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk}] \
   [get_ports dram_clk]
@@ -124,6 +140,82 @@ set_input_delay -clock dram_clk_pin -min 2.3 [get_ports {dram_dq[*]}]
 # before changing them. They currently report violations at 166 MHz.
 set_multicycle_path -setup -end -from [get_ports {dram_dq[*]}] 2
 set_multicycle_path -hold  -end -from [get_ports {dram_dq[*]}] 1
+# OS30_DQ_DDIO_H_FALSE_PATH (profile qsf macro, no RTL reads it): the DQ input
+# DDIO's rising-edge sample (dataout_h) is left unconnected by io_sdram.v in
+# this branch; only the falling-edge sample (dataout_l) is used.  Without the
+# exception the unused register is timed against the rising edge and floors
+# the reported worst slack.  The FAST branch below can use both halves and
+# keeps its constraints.
+set os30_dq_h_false 0
+foreach_in_collection assignment [get_all_global_assignments -name VERILOG_MACRO] {
+    if {[lindex $assignment 2] eq "OS30_DQ_DDIO_H_FALSE_PATH"} { set os30_dq_h_false 1 }
+}
+if {$os30_dq_h_false} {
+    set dq_h_unused [get_registers -nowarn {*u_dq_ddio_in*dataout_h[*]}]
+    if {[get_collection_size $dq_h_unused] > 0} {
+        set_false_path -from [get_ports {dram_dq[*]}] -to $dq_h_unused
+    } else {
+        post_message -type warning "OS30_DQ_DDIO_H_FALSE_PATH: no dataout_h register matched"
+    }
+}
+} else {
+# ---- INCLUDE_OS30_SDRAM_FAST ------------------------------------------
+# Pin clock: PLL out1 (CLKOUT 0/1) or the inverted controller clock through
+# a DDIO output register (CLKOUT 2).  Same chip numbers as above (output
+# budget 3.0/-1.0 ns; tAC 5.5 + 0.6 ns flight, tOH 2.5 - 0.2 ns).
+set fast_ctrl_pin {ic|mp_ram|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}
+if {$os30_fast_clkout == 2} {
+    create_generated_clock -name dram_clk_pin -invert \
+      -source [get_pins $fast_ctrl_pin] [get_ports dram_clk]
+} else {
+    create_generated_clock -name dram_clk_pin \
+      -source [get_pins {ic|mp_ram|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk}] \
+      [get_ports dram_clk]
+}
+set_output_delay -clock dram_clk_pin -max  3.0 [get_ports {dram_a[*] dram_ba[*] dram_dq[*] dram_dqm[*] dram_ras_n dram_cas_n dram_we_n dram_cke}]
+set_output_delay -clock dram_clk_pin -min -1.0 [get_ports {dram_a[*] dram_ba[*] dram_dq[*] dram_dqm[*] dram_ras_n dram_cas_n dram_we_n dram_cke}]
+set_input_delay -clock dram_clk_pin -max 6.1 [get_ports {dram_dq[*]}]
+set_input_delay -clock dram_clk_pin -min 2.3 [get_ports {dram_dq[*]}]
+# Read capture edge, from the RTL (io_sdram.v), not from what happens to
+# pass.  READ leaves the controller at edge t0; the chip registers it at
+# t0+phase and drives the word tAC after t0+phase+2T (CL3); the controller
+# samples at t0 + (3.5 + RD_HALF/2) T.  So capture is
+#     x = (1.5 + RD_HALF/2) T - phase
+# after the launching pin-clock edge: falling controller edge for even
+# RD_HALF, rising for odd.  Setup is paired with exactly that edge and hold
+# is left at the edge one cycle earlier (the next word must not arrive
+# before this word's capture) - no hold relaxation.
+set fast_ctrl_clk [get_clocks $fast_ctrl_pin]
+# Nominal period/phase (the PLL quantizes the phase to VCO/8; only the
+# whole-cycle pairing is derived from these).
+set fast_T [expr {$os30_fast_mhz == 166 ? 6.0 : $os30_fast_mhz == 150 ? 20.0/3.0 : 7.5}]
+set fast_phase [expr {$os30_fast_clkout == 2 ? $fast_T/2.0 : $os30_fast_phase_ps/1000.0}]
+set fast_x [expr {(1.5 + 0.5*$os30_fast_rd_half)*$fast_T - $fast_phase}]
+set fast_first [expr {($os30_fast_rd_half & 1) ? 0.0 : $fast_T/2.0}]
+while {$fast_first <= $fast_phase + 0.0005} { set fast_first [expr {$fast_first + $fast_T}] }
+set fast_mc [expr {int(round(($fast_x - ($fast_first - $fast_phase))/$fast_T)) + 1}]
+post_message -type info "OS30_SDRAM_FAST T=$fast_T phase=$fast_phase rd_half=$os30_fast_rd_half capture_x=$fast_x multicycle=$fast_mc"
+if {$fast_mc < 1} { post_message -type error "OS30_SDRAM_FAST: read capture precedes the launch edge" }
+if {$fast_mc > 1} {
+    if {$os30_fast_rd_half & 1} {
+        set_multicycle_path -setup -end -from [get_ports {dram_dq[*]}] -rise_to $fast_ctrl_clk $fast_mc
+    } else {
+        set_multicycle_path -setup -end -from [get_ports {dram_dq[*]}] -fall_to $fast_ctrl_clk $fast_mc
+    }
+}
+# Clock-bridge payload (axi_sdram_clock_bridge MLAB slots).  A slot written
+# at a source edge is first read after its Gray pointer has passed two
+# destination synchronizer flops and the registered empty/full flag, i.e.
+# no earlier than the third destination edge; it is not rewritten until the
+# read pointer has returned the same way.  Two destination cycles is a
+# conservative statement of that; the Gray pointers themselves, the reset
+# synchronizers and every other crossing stay single-cycle timed.
+set fast_bridge_mem [get_keepers -nowarn {*axi_sdram_clock_bridge:sdram_clock_bridge|sdram_cdc_fifo:*|mem*}]
+if {[get_collection_size $fast_bridge_mem] > 0} {
+    set_multicycle_path -setup -end -from $fast_bridge_mem 2
+    set_multicycle_path -hold  -end -from $fast_bridge_mem 1
+}
+}
 # The falling-edge sample's neg->pos retime is now the HARDENED DDIO input
 # path (altddio_in in io_sdram.v) — dedicated IO-cell silicon, no fabric
 # route, nothing for the fitter to trade away.  History: a discrete
@@ -208,3 +300,43 @@ set_false_path -from [get_registers {*axi_periph_slave:periph|term_fb_active \
                                      *axi_periph_slave:periph|fb_stride_reg[*] \
                                      *axi_periph_slave:periph|analog_fb_stride_reg[*]}] \
                -to [get_registers {*video_CRT_scanout_indexed_BRAM:scanout|*}]
+
+# ---------------------------------------------------------------------------
+# Multicycle paths that follow from the FSMs (os30 Half-Life profile).  The
+# profile qsf (variants/os30-halflife.qsf) adds the VERILOG_MACROs; no RTL
+# reads these names, so the synthesized netlist is unchanged and every other
+# variant/profile keeps exactly the constraints above.
+#   OS30_PERIPH_RD_MULTICYCLE  axi_periph_slave read mux: req_addr/req_region/
+#       gpu_reg_addr load in S_IDLE or S_PERIPH_RD; the FSM then always passes
+#       through S_PERIPH_RD_WAIT (which changes none of them) before
+#       S_PERIPH_RD_LATCH, the only state that loads periph_rd_data_r.  The
+#       launch-to-capture distance is therefore two clocks by construction.
+#   OS30_MIXER_GXM_MULTICYCLE  audio mixer group-volume pick: cur_voice changes
+#       only on the transition into S_START_SAMPLE (from S_IDLE/S_NEXT_VOICE) or
+#       under reset; cur_gxm_r loads only in S_RAMP_STEP, which is at least
+#       three states after S_START_SAMPLE (RD_CTRL_W, CHECK_ACTIVE, RD_POS_W...).
+#       Only the cur_voice start points are relaxed; the CPU-written group
+#       volume/assignment registers into the same mux stay single-cycle.
+# Only these start/end pairs are relaxed (setup 2, hold back at the launch
+# edge); every other path into the same endpoints stays single-cycle.
+set os30_periph_rd_mc 0
+set os30_mixer_gxm_mc 0
+foreach_in_collection assignment [get_all_global_assignments -name VERILOG_MACRO] {
+    set macro [lindex $assignment 2]
+    if {$macro eq "OS30_PERIPH_RD_MULTICYCLE"} { set os30_periph_rd_mc 1 }
+    if {$macro eq "OS30_MIXER_GXM_MULTICYCLE"} { set os30_mixer_gxm_mc 1 }
+}
+if {$os30_periph_rd_mc} {
+    set periph_mc_from [get_registers {*axi_periph_slave:periph|req_addr[*] \
+                                       *axi_periph_slave:periph|req_region[*] \
+                                       *axi_periph_slave:periph|gpu_reg_addr[*]}]
+    set periph_mc_to   [get_registers {*axi_periph_slave:periph|periph_rd_data_r[*]}]
+    set_multicycle_path -setup -end -from $periph_mc_from -to $periph_mc_to 2
+    set_multicycle_path -hold  -end -from $periph_mc_from -to $periph_mc_to 1
+}
+if {$os30_mixer_gxm_mc} {
+    set mixer_mc_from [get_registers {*audio_mixer:audio_mixer_inst|cur_voice[*]}]
+    set mixer_mc_to   [get_registers {*audio_mixer:audio_mixer_inst|cur_gxm_r[*]}]
+    set_multicycle_path -setup -end -from $mixer_mc_from -to $mixer_mc_to 2
+    set_multicycle_path -hold  -end -from $mixer_mc_from -to $mixer_mc_to 1
+}

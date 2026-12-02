@@ -335,6 +335,16 @@ module gpu_core #(
     output reg  [1:0]  gpu_swap_idx,
 
     input  wire        slave_swap_pending,    // CMD_FLIP backpressure from display slave
+`ifdef GC_PERF_COUNTERS
+    // Diagnostic builds only: one-cycle-per-cycle event, the CPU's SDRAM read
+    // request waiting at the arbiter.  Counted and read back below.
+    input  wire        gc_perf_cpu_wait,
+`endif
+`ifdef GC_ADAPTIVE_ARB
+    // High while the command ring is long (the GPU is the limit): the SDRAM
+    // arbiter then keeps GPU priority; low gives the CPU priority.
+    output reg         gpu_behind,
+`endif
 `ifdef INCLUDE_GPU_RENDER_CACHE
     // Render cache barrier (gpu_color_depth_cache between the m_rd/m_wr ports
     // and the arbiter): fences, flips and clears wait for memory_barrier_done
@@ -349,6 +359,13 @@ module gpu_core #(
 
     // ================================================================
     // Status outputs
+`ifdef INCLUDE_HLP_FETCH
+    input wire hlp_fetch_reset_n,
+    output wire hlp_fetch_arvalid,input wire hlp_fetch_arready,
+    output wire [31:0] hlp_fetch_araddr,output wire [7:0] hlp_fetch_arlen,
+    input wire hlp_fetch_rvalid,input wire [31:0] hlp_fetch_rdata,
+    input wire hlp_fetch_rlast,input wire [1:0] hlp_fetch_rresp,
+`endif
     // ================================================================
     output wire        busy,
     output reg  [31:0] fence_reached,
@@ -426,6 +443,45 @@ localparam RING_ADDR_BITS = 12;
 localparam GEOMETRY_WORKER = `ifdef INCLUDE_GPU_GEOMETRY_WORKER 1 `else 0 `endif;
 
 reg [31:0] ring_bram [0:RING_WORDS-1];
+`ifdef GC_LIGHTMAP_UNIT
+// Lightmap unit (command 0x66, SPEC 4.2).  State and stage registers; the
+// logic is at the end of pocket_alpha.vh.
+reg [25:1] gc_lm_base;
+reg [15:0] gc_lm_sadd, gc_lm_tadd;
+reg [2:0]  gc_lm_shift;
+reg [3:0]  gc_lm_pitch;
+reg        gc_lm_enable;
+reg        gc_lm_on;                       // registered: enabled, extension on, no alpha plane
+reg signed [15:0] gc_p0a_ls, gc_p0a_lt;    // unwrapped texel coordinate + constants
+reg [25:0] gc_p0_lm_offset;                // byte offset of the luxel in the atlas
+`define GC_ALPHA_META (gc_lm_on ? gc_p0_lm_offset : fp_tex_offset)
+`define GC_PORTB_WIDE gc_lm_on
+`else
+`define GC_ALPHA_META fp_tex_offset
+`define GC_PORTB_WIDE 1'b0
+`endif
+`ifdef GC_TEX_UPLOAD_CMD
+// Command 0x67, texture upload in the stream (SPEC 4.3).  1 + n words:
+//   word 0     {flush[31], 7'b0, byte address[23:0]} in fast texture memory
+//   words 1..n data, written to consecutive words through the MMIO upload port
+// The decoder runs it between draws, one word per upload-port handshake, and
+// with flush set pulses the texture-cache flush after the last word.  The
+// pixel pipe is empty then, so no port-B response can be dropped (a flush
+// through MMIO reg 10 during a draw can).  The render cache is not flushed:
+// uploads go to texture memory, never to the framebuffer.
+reg        gc_up_cmd;        // predecoded: current command is a valid 0x67
+reg        gc_up_setptr;     // pulse: load the upload pointer from gc_up_data
+reg        gc_up_kick;       // pulse: write gc_up_data at the pointer
+reg [31:0] gc_up_data;
+reg        gc_up_flush_flag; // word 0 bit 31
+reg        gc_tex_flush;     // pulse: texture cache flush (not the render cache)
+reg [1:0]  gc_up_phase;
+// cmd_type/cmd_payload_words are written in S_RING_WAIT and S_DECODE follows,
+// so this register is settled before any S_PAY_DATA cycle of the command.
+`define GC_TEX_FLUSH_REQ (tex_flush_req || gc_tex_flush)
+`else
+`define GC_TEX_FLUSH_REQ tex_flush_req
+`endif
 reg [RING_ADDR_BITS-1:0] ring_wr_addr;  // Append pointer (word index)
 reg [RING_ADDR_BITS-1:0] ring_wrptr;     // Published write pointer (word index)
 reg [RING_ADDR_BITS-1:0] ring_rdptr;     // GPU read pointer (word index)
@@ -506,6 +562,9 @@ reg [9:0] dma_starve_count;
 
 wire [RING_ADDR_BITS-1:0] command_wrptr, upload_rdptr;
 wire geometry_worker_busy;
+`ifdef INCLUDE_HLP_FETCH
+wire hlp_fetch_busy,hlp_fetch_fault;
+`endif
 wire ring_empty = (ring_rdptr == command_wrptr);
 wire [15:0] ring_wrptr_bytes = {2'b0, ring_wrptr, 2'b0};
 wire [15:0] ring_rdptr_bytes = {2'b0, upload_rdptr, 2'b0};
@@ -513,18 +572,48 @@ wire transluc_upload_busy;
 
 assign busy = dma_busy || transluc_upload_busy || !ring_empty || (state != S_IDLE)
             || geometry_worker_busy
+`ifdef INCLUDE_HLP_FETCH
+            || hlp_fetch_busy
+`endif
             || (GPU_WRITE_COMBINE && !fb_write_drain_complete);
 
 // Port B: GPU read (synchronous, 1-cycle latency)
 generate if (GEOMETRY_WORKER) begin : g_geometry_worker
     wire [RING_ADDR_BITS-1:0] address;
     reg [31:0] data;
+`ifdef INCLUDE_HLP_FETCH
+    // Half-Life ordered geometry fetch (0x5f fan, 0x65 indexed list): sits
+    // between the command ring and the worker; other commands pass through.
+    wire [RING_ADDR_BITS-1:0] fetch_address,fetch_wrptr,worker_rdptr;
+    reg [31:0] source_data;
+    wire [31:0] fetched_data;
+    always @(posedge clk) source_data <= ring_bram[fetch_address];
+    pocket_geometry_fetch #(.ADDR_BITS(RING_ADDR_BITS)) fetch (
+        .clk(clk),.reset_n(hlp_fetch_reset_n),.enable(active),
+        .soft_reset(soft_reset),.ring_reset(ring_reset||!reset_n),
+        .input_wrptr(ring_wrptr),.input_rdptr(upload_rdptr),
+        .input_addr(fetch_address),.input_data(source_data),
+        .output_rdptr(worker_rdptr),.output_addr(address),
+        .output_data(fetched_data),.output_wrptr(fetch_wrptr),
+        .m_arvalid(hlp_fetch_arvalid),.m_arready(hlp_fetch_arready),
+        .m_araddr(hlp_fetch_araddr),.m_arlen(hlp_fetch_arlen),
+        .m_rvalid(hlp_fetch_rvalid),.m_rdata(hlp_fetch_rdata),
+        .m_rlast(hlp_fetch_rlast),.m_rresp(hlp_fetch_rresp),
+        .busy(hlp_fetch_busy),.fault(hlp_fetch_fault));
+`else
     always @(posedge clk) data <= ring_bram[address];
+`endif
     gpu_geometry_worker #(.ADDR_BITS(RING_ADDR_BITS), .QUEUE_BITS(9)) worker (
         .clk(clk), .reset_n(reset_n), .enable(active),
+`ifdef INCLUDE_HLP_FETCH
+        .soft_reset(soft_reset), .ring_reset(ring_reset||soft_reset),
+        .input_wrptr(fetch_wrptr), .input_rdptr(worker_rdptr),
+        .input_addr(address), .input_data(fetched_data),
+`else
         .soft_reset(soft_reset), .ring_reset(ring_reset),
         .input_wrptr(ring_wrptr), .input_rdptr(upload_rdptr),
         .input_addr(address), .input_data(data),
+`endif
         .output_rdptr(ring_rdptr), .output_addr(ring_rd_addr),
         .output_data(ring_rd_data), .output_wrptr(command_wrptr),
         .busy(geometry_worker_busy)
@@ -673,8 +762,69 @@ always @(posedge clk) begin
                 default: ;
             endcase
         end
+`ifdef GC_TEX_UPLOAD_CMD
+        // 0x67 drives the same upload port as regs 2 and 15.  The MMIO path
+        // stays for load time (GPU idle); the two are never active together.
+        if (gc_up_setptr)
+            gpu_tex_mem_up_ptr <= gc_up_data[23:2];
+        if (gc_up_kick) begin
+            gpu_tex_mem_up_addr      <= gpu_tex_mem_up_ptr;
+            gpu_tex_mem_up_wdata     <= gc_up_data;
+            gpu_tex_mem_up_wr        <= 1'b1;
+            gpu_tex_mem_up_inflight  <= 1'b1;
+            gpu_tex_mem_up_busy_seen <= 1'b0;
+            gpu_tex_mem_up_ptr       <= gpu_tex_mem_up_ptr + 22'd1;
+        end
+`endif
     end
 end
+
+`ifdef GC_LIGHTMAP_UNIT
+`define GC_STATUS_BITS
+`endif
+`ifdef GC_TEX_UPLOAD_CMD
+`define GC_STATUS_BITS
+`define GC_STATUS_UP 1'b1
+`else
+`define GC_STATUS_UP 1'b0
+`endif
+`ifdef GC_LIGHTMAP_UNIT
+`define GC_STATUS_LM 1'b1
+`else
+`define GC_STATUS_LM 1'b0
+`endif
+`ifdef GC_ADAPTIVE_ARB
+// Ring occupancy with hysteresis (SPEC 6.1): set above 3,072 words, cleared
+// below 2,048.  Appended words count, published or not.
+wire [11:0] gc_ring_used = ring_wr_addr - upload_rdptr;
+`ifndef GC_BEHIND_SET
+`define GC_BEHIND_SET   12'd3072
+`define GC_BEHIND_CLEAR 12'd2048
+`endif
+always @(posedge clk) begin
+    if (!reset_n || soft_reset || ring_reset) gpu_behind <= 1'b0;
+    else if (gc_ring_used > `GC_BEHIND_SET) gpu_behind <= 1'b1;
+    else if (gc_ring_used < `GC_BEHIND_CLEAR) gpu_behind <= 1'b0;
+end
+`endif
+`ifdef GC_PERF_COUNTERS
+// Free-running diagnostic counters (software takes differences):
+//   0x0C GPU busy cycles   0x1C CPU SDRAM-read wait cycles
+//   0x2C ring occupancy high-water mark (words); any write to 0x34 clears it.
+reg [31:0] gc_perf_busy_cycles, gc_perf_cpu_wait_cycles;
+reg [11:0] gc_perf_ring_high;
+wire [11:0] gc_perf_ring_used = ring_wr_addr - upload_rdptr;
+always @(posedge clk) begin
+    if (!reset_n) begin
+        gc_perf_busy_cycles <= 32'd0; gc_perf_cpu_wait_cycles <= 32'd0; gc_perf_ring_high <= 12'd0;
+    end else begin
+        if (busy) gc_perf_busy_cycles <= gc_perf_busy_cycles + 32'd1;
+        if (gc_perf_cpu_wait) gc_perf_cpu_wait_cycles <= gc_perf_cpu_wait_cycles + 32'd1;
+        if (reg_wr && reg_addr == 4'd13) gc_perf_ring_high <= 12'd0;
+        else if (gc_perf_ring_used > gc_perf_ring_high) gc_perf_ring_high <= gc_perf_ring_used;
+    end
+end
+`endif
 
 // MMIO read mux
 `ifdef GPU_PROFILE
@@ -716,6 +866,11 @@ always @(*) begin
         4'd2:    reg_rdata = (profile_select == 4'd15) ? 32'h53535031
                            : profile_cycles[profile_select];
 `endif
+`ifdef GC_PERF_COUNTERS
+        4'd3:    reg_rdata = gc_perf_busy_cycles;
+        4'd7:    reg_rdata = gc_perf_cpu_wait_cycles;
+        4'd11:   reg_rdata = {20'b0, gc_perf_ring_high};
+`endif
         4'd1:    reg_rdata = {16'b0, ring_wrptr_bytes};
         4'd4:    reg_rdata = {16'b0, ring_rdptr_bytes};
         // Compact production status:
@@ -730,7 +885,43 @@ always @(*) begin
         //   bit 9     = sticky CPU append overflow (cleared by ring reset)
         // Bit 10 advertises the version-1 raw-vertex geometry command (0x59)
         // and indexed-draw culling bits. Old cores return zero here.
-        4'd5:    reg_rdata = {20'b0, (GEOMETRY_WORKER != 0), (SM64_GEOMETRY != 0), (INCLUDE_CPU_RING && cpu_ring_overflow),
+        // Half-Life private extension bits (INCLUDE_HLP_*; zero otherwise):
+        //   12 fragment state/fog/depth funcs (0x60/0x61/0x62)
+        //   13 alpha plane/test (0x63)       14 wide vertices (0x5d)
+        //   15 polygon offset (0x64)         16 fan fetch (0x5f)
+        //   17 indexed command-list fetch (0x65)
+        4'd5:    reg_rdata = {
+`ifdef INCLUDE_HLP_FRAGMENT
+`ifdef GC_STATUS_BITS
+                              // 18 texture upload command (0x67)   19 lightmap unit (0x66)
+                              12'b0, `GC_STATUS_LM, `GC_STATUS_UP,
+`else
+                              14'b0,
+`endif
+`ifdef INCLUDE_HLP_FETCH
+                              1'b1, 1'b1,
+`else
+                              1'b0, 1'b0,
+`endif
+`ifdef INCLUDE_HLP_POLYGON_OFFSET
+                              1'b1,
+`else
+                              1'b0,
+`endif
+`ifdef INCLUDE_HLP_WIDE
+                              1'b1,
+`else
+                              1'b0,
+`endif
+`ifdef INCLUDE_HLP_ALPHA
+                              1'b1,
+`else
+                              1'b0,
+`endif
+                              1'b1,
+`else
+                              20'b0,
+`endif (GEOMETRY_WORKER != 0), (SM64_GEOMETRY != 0), (INCLUDE_CPU_RING && cpu_ring_overflow),
                               (INCLUDE_CPU_RING && cpu_ring_mode), (INCLUDE_CPU_RING != 0),
                               dma_desc_full, dma_state, transluc_upload_busy,
                               dma_busy, ring_empty, busy};
@@ -945,8 +1136,13 @@ wire [25:0] cmap_slot_addr = {cmap_slot_page, 14'b0};
 wire        cmap_resp_valid_b;
 wire        fp_pipe_shift_blocked;
 wire        cmap_req_ready_b;
+`ifdef INCLUDE_HLP_FRAGMENT
+wire        cmap_pipe_wait = (p2h1_valid && p2h1_flags[SPAN_COLORMAP]
+                              && !cmap_resp_valid_b)
+`else
 wire        cmap_pipe_wait = (p2b_valid && p2b_flags[SPAN_COLORMAP]
                               && !cmap_resp_valid_b)
+`endif
                           || (p1_valid && p1_flags[SPAN_COLORMAP]
                               && cmap_pending_valid && !cmap_req_ready_b);
 wire        cmap_req_valid_b = cmap_pending_valid;
@@ -955,7 +1151,11 @@ wire [15:0] cmap_resp_data_b;
 wire [7:0]  cmap_rd_data = cmap_resp_data_b[7:0];
 wire        cmap_resp_pop_b = (state == S_FRAG_PIPE)
                            && !(fp_pipe_shift_blocked || cmap_pipe_wait)
+`ifdef INCLUDE_HLP_FRAGMENT
+                           && p2h1_valid && p2h1_flags[SPAN_COLORMAP];
+`else
                            && p2b_valid && p2b_flags[SPAN_COLORMAP];
+`endif
 
 // cmap_rd_data is a continuous-assign wire.  tex_cache port B returns
 // the selected byte at req_addr_b[1:0] when req_wide_b == 0.
@@ -1040,6 +1240,48 @@ wire        tex_axi_rvalid;
 wire [31:0] tex_axi_rdata;
 wire        tex_axi_rlast;
 
+`ifdef INCLUDE_HLP_FRAGMENT
+// Registered port-B credits isolate the fragment stall fanout from cache tags.
+wire hlp_cmap_req_valid,hlp_cmap_req_ready,hlp_cmap_resp_valid,hlp_cmap_resp_pop;
+wire [25:0] hlp_cmap_req_addr;
+wire [15:0] hlp_cmap_resp_data;
+reg [25:0] hlp_cmap_addr0,hlp_cmap_addr1;
+reg hlp_cmap_rd,hlp_cmap_wr;
+reg [1:0] hlp_cmap_count;
+reg hlp_cmap_valid;
+reg [15:0] hlp_cmap_data;
+wire hlp_cmap_push=cmap_req_valid_b && cmap_req_ready_b;
+wire hlp_cmap_take=hlp_cmap_req_valid && hlp_cmap_req_ready;
+assign cmap_req_ready_b=hlp_cmap_count!=2;
+assign hlp_cmap_req_valid=hlp_cmap_count!=0;
+assign hlp_cmap_req_addr=hlp_cmap_rd?hlp_cmap_addr1:hlp_cmap_addr0;
+assign cmap_resp_valid_b=hlp_cmap_valid;
+assign cmap_resp_data_b=hlp_cmap_data;
+assign hlp_cmap_resp_pop=hlp_cmap_resp_valid && (!hlp_cmap_valid || cmap_resp_pop_b);
+always @(posedge clk) begin
+    if(!reset_n || soft_reset || ring_reset || `GC_TEX_FLUSH_REQ) begin
+        hlp_cmap_rd<=0;hlp_cmap_wr<=0;hlp_cmap_count<=0;
+        hlp_cmap_valid<=0;hlp_cmap_data<=0;
+        hlp_cmap_addr0<=0;hlp_cmap_addr1<=0;
+    end else begin
+        case({hlp_cmap_push,hlp_cmap_take})
+            2'b10:hlp_cmap_count<=hlp_cmap_count+1'b1;
+            2'b01:hlp_cmap_count<=hlp_cmap_count-1'b1;
+        endcase
+        if(hlp_cmap_push) begin
+            if(hlp_cmap_wr)hlp_cmap_addr1<=cmap_req_addr_b;
+            else hlp_cmap_addr0<=cmap_req_addr_b;
+            hlp_cmap_wr<=!hlp_cmap_wr;
+        end
+        if(hlp_cmap_take)hlp_cmap_rd<=!hlp_cmap_rd;
+        if(!hlp_cmap_valid || cmap_resp_pop_b) begin
+            hlp_cmap_valid<=hlp_cmap_resp_valid;
+            if(hlp_cmap_resp_valid)hlp_cmap_data<=hlp_cmap_resp_data;
+        end
+    end
+end
+
+`endif
 // Port B is wired to the cmap read path: cmap_pending_addr holds the
 // per-pixel SDRAM byte address, staged at the p1→p2 shift.  Tex_cache
 // returns the byte combinationally in resp_data_b[7:0] (req_wide_b = 0
@@ -1052,7 +1294,7 @@ gpu_tex_cache #(
 ) tex_cache (
     .clk(clk),
     .reset_n(reset_n),
-    .flush(tex_flush_req),
+    .flush(`GC_TEX_FLUSH_REQ),
     // Port A — texture fetch (existing wiring, unchanged)
     .req_valid(tex_req_valid),
     .req_ready(tex_req_ready),
@@ -1061,6 +1303,16 @@ gpu_tex_cache #(
     .resp_valid(tex_resp_valid),
     .resp_data(tex_resp_data),
     // Port B — cmap reads (one byte per fragment, SDRAM-backed palookup)
+`ifdef INCLUDE_HLP_FRAGMENT
+    .req_valid_b(hlp_cmap_req_valid),
+    .req_ready_b(hlp_cmap_req_ready),
+    .req_addr_b(hlp_cmap_req_addr),
+    .req_wide_b(`GC_PORTB_WIDE),
+    .resp_valid_b(hlp_cmap_resp_valid),
+    .resp_data_b(hlp_cmap_resp_data),
+    .resp_pop_b(hlp_cmap_resp_pop),
+    .resp_flush_b(soft_reset || ring_reset || `GC_TEX_FLUSH_REQ),
+`else
     .req_valid_b(cmap_req_valid_b),
     .req_ready_b(cmap_req_ready_b),
     .req_addr_b(cmap_req_addr_b),
@@ -1069,6 +1321,7 @@ gpu_tex_cache #(
     .resp_data_b(cmap_resp_data_b),
     .resp_pop_b(cmap_resp_pop_b),
     .resp_flush_b(soft_reset),
+`endif
     .axi_arvalid(tex_axi_arvalid),
     .axi_arready(tex_axi_arready),
     .axi_araddr(tex_axi_araddr),
@@ -1555,6 +1808,18 @@ reg signed [31:0] sp_sstep, sp_tstep;
 // path, so sp_sstep += sp_scc is a bit-exact hold there.
 reg signed [31:0] sp_scc, sp_tcc;
 reg [15:0] sp_count;
+`ifdef INCLUDE_SP_COUNT_FLAGS
+// Registered copies of (sp_count != 0) and (sp_count == 1), updated at every
+// sp_count write, so the issue/stall cone starts from two flops.
+reg sp_count_nz_r = 1'b0, sp_count_one_r = 1'b0;
+`define SP_COUNT_NZ  sp_count_nz_r
+`define SP_COUNT_NZ0 sp_count_nz_r
+`define SP_COUNT_ONE sp_count_one_r
+`else
+`define SP_COUNT_NZ  (sp_count != 16'd0)
+`define SP_COUNT_NZ0 sp_count != 0
+`define SP_COUNT_ONE (sp_count == 16'd1)
+`endif
 // Phase 4d — Gouraud-capable light.  Palookups have 64 shade rows, so
 // light is carried as signed Q6.16 and the fragment pipe sees bits [21:16].
 // sp_light_step is signed Q6.16, the per-pixel x delta.  Direct-affine
@@ -1615,8 +1880,16 @@ wire [15:0] sp_tex_h_mask = spanprod_tex_h_mask;
 // flop instead of adding 1 to the mask per pixel.
 reg [15:0] sp_tex_w_octave;
 reg [15:0] sp_tex_h_octave;
-wire        sp_mirror_s = spanprod_mirror_s;       // sticky: G_TX_MIRROR on S / T (control bits 28/29)
+`ifdef GC_NO_MIRROR
+wire        sp_mirror_s = 1'b0;
+`else
+wire        sp_mirror_s = spanprod_mirror_s;
+`endif       // sticky: G_TX_MIRROR on S / T (control bits 28/29)
+`ifdef GC_NO_MIRROR
+wire        sp_mirror_t = 1'b0;
+`else
 wire        sp_mirror_t = spanprod_mirror_t;
+`endif
 reg        sp_cd_combine;     // sticky: texel*C+D combine enable (control bit 30)
 reg [1:0]  sp_clamp_enable;
 wire signed [31:0] sp_s_clamp_min = spanprod_clamp0_min;
@@ -1828,7 +2101,13 @@ reg [3:0]  spanprod_s_zeroed;
 reg [3:0]  spanprod_sstep_zeroed;
 (* ramstyle = "M10K, no_rw_check" *) reg signed [15:0] spanprod_u [0:3];
 (* ramstyle = "M10K, no_rw_check" *) reg signed [15:0] spanprod_v [0:3];
+`ifdef GS_SPCOUNT_REG
+// gs study: four words in registers, so the selected count leaves a flop
+// instead of an M10K output (same RTL semantics, same cycles).
+(* ramstyle = "logic" *) reg [15:0] spanprod_count [0:3];
+`else
 (* ramstyle = "M10K, no_rw_check" *) reg [15:0] spanprod_count [0:3];
+`endif
 reg [GPU_ADDR_W-1:0] spanprod_fb_addr_r;
 reg [GPU_ADDR_W-1:0] spanprod_z_addr_r;
 reg signed [31:0] spanprod_attr0_start_r;
@@ -1883,7 +2162,12 @@ function [3:0] span_flags_from_wire;
         // firmware issues no colormap spans, so this is behavior-preserving;
         // the cmap REQUEST side is already INCLUDE_PALETTE-gated.  Mirrors the
         // SPAN_TRANSLUC chokepoint below.  Untouched on os25/MiSTer (PALETTE on).
-        span_flags_from_wire[SPAN_COLORMAP] = (INCLUDE_PALETTE != 0) ? flags[0] : 1'b0;
+        span_flags_from_wire[SPAN_COLORMAP] =
+`ifdef INCLUDE_HLP_ALPHA
+            flags[0];
+`else
+            (INCLUDE_PALETTE != 0) ? flags[0] : 1'b0;
+`endif
         span_flags_from_wire[SPAN_SKIP_ZERO] = flags[2];
         span_flags_from_wire[SPAN_PERSP] = GPU_ENABLE_PERSP && flags[5];
 `ifndef INCLUDE_TRANSLUC
@@ -2764,11 +3048,19 @@ endtask
 task spanprod_load_generated_span;
     begin
         sp_count       <= spanprod_cur_count;
+`ifdef INCLUDE_SP_COUNT_FLAGS
+        sp_count_nz_r  <= (spanprod_cur_count != 16'd0);
+        sp_count_one_r <= (spanprod_cur_count == 16'd1);
+`endif
 
         // EMIT-hoist: the 16-bit ==0 reduction moved to the payload-load
         // sites (spanprod_tex_width_nz).
         sp_tex_width   <= spanprod_tex_width_nz ? spanprod_tex_width : 16'd1;
+`ifdef GC_TRUECOLOR_ONLY
+        sp_truecolor   <= 1'b1;
+`else
         sp_truecolor   <= spanprod_truecolor;
+`endif
         sp_blend       <= spanprod_blend;
         sp_const_alpha <= spanprod_const_alpha;
         sp_a6          <= (spanprod_const_alpha == 8'd255) ? 7'd64
@@ -2885,7 +3177,13 @@ task spanprod_load_generated_span;
             // z_compress(start).  Direct-color builds only.
             sp_zc_la    <= spanprod_rgb_mode_w ? spanprod_depth_start_r
                                                : spanprod_attr2_start_r;
-            g_zwarm     <= (INCLUDE_DIRECT_COLOR != 0) ? 2'd2 : 2'd0;
+            g_zwarm     <= (INCLUDE_DIRECT_COLOR != 0) ?
+`ifdef INCLUDE_HLP_FRAGMENT
+                           2'd3
+`else
+                           2'd2
+`endif
+                           : 2'd0;
             // EFF_Q29 (localparam) gates these directly so the whole z-step
             // cone provably const-folds when Q29 is excluded (os30).  Gating
             // spanprod_attr_q29 (a reg) alone was insufficient — the per-pixel
@@ -2972,6 +3270,10 @@ endtask
 task spanprod_resume_generated_span;
     begin
         sp_count <= spanprod_cur_count;
+`ifdef INCLUDE_SP_COUNT_FLAGS
+        sp_count_nz_r  <= (spanprod_cur_count != 16'd0);
+        sp_count_one_r <= (spanprod_cur_count == 16'd1);
+`endif
         sp_fb_addr <= spanprod_fb_addr_r;
         sp_light_q <= spanprod_light_start_r;
         sp_R_q <= spanprod_R_start_r;
@@ -2987,7 +3289,13 @@ task spanprod_resume_generated_span;
         sp_z_addr <= spanprod_z_addr_r;
         sp_zc_la <= spanprod_rgb_mode_w ? spanprod_depth_start_r
                                        : spanprod_attr2_start_r;
-        g_zwarm <= (INCLUDE_DIRECT_COLOR != 0) ? 2'd2 : 2'd0;
+        g_zwarm <= (INCLUDE_DIRECT_COLOR != 0) ?
+`ifdef INCLUDE_HLP_FRAGMENT
+                           2'd3
+`else
+                           2'd2
+`endif
+                           : 2'd0;
         sp_z_value <= (EFF_Q29 && spanprod_use_q29
                            && (spanprod_z_write || spanprod_z_test))
                         ? q29_restore_z_saturating(spanprod_attr2_start_r,
@@ -3188,6 +3496,32 @@ function [15:0] rgb565_modulate;
     end
 endfunction
 
+`ifdef GS_LIGHT_SCALE_REG
+// gs study: both modulates from registered scales.  rgb=1: rgb565_gouraud
+// (5-bit channels * 6-bit scale >> 5); rgb=0: rgb565_modulate (all channels
+// * the 7-bit light scale >> 6; sr/sb carry its low six bits, sg[6] is the
+// 64 case).
+function [15:0] gs_rgb565_scale;
+    input [15:0] texel;
+    input [5:0]  sr;
+    input [6:0]  sg;
+    input [5:0]  sb;
+    input        rgb;
+    reg   [11:0] pr, pb;
+    reg   [12:0] pg;
+    reg   [6:0]  er, eb;
+    begin
+        er = rgb ? {1'b0, sr} : sg;
+        eb = rgb ? {1'b0, sb} : sg;
+        pr = texel[15:11] * er;
+        pg = texel[10:5]  * sg;
+        pb = texel[4:0]   * eb;
+        gs_rgb565_scale = rgb ? {pr[9:5], pg[11:6], pb[9:5]}
+                              : {pr[10:6], pg[11:6], pb[10:6]};
+    end
+endfunction
+`endif
+
 // Truecolor per-channel Gouraud: scale each RGB565 texel channel by its own
 // interpolated vertex-colour channel (r 5b, g 6b, b 5b).  scale = ch+1 so a
 // full-range vertex colour (31,63,31) is identity (texel passes through), and
@@ -3340,6 +3674,9 @@ localparam S_VCREAD           = 6'd17; // T3: sequential 3-vert cache read (0x54
                                        // (overlaps the walker setup window)
 localparam S_VCWRITE          = 6'd19; // Serialize six packed vertex words
 localparam S_PAY_WAIT         = 6'd18; // Worker output may pause inside a payload
+`ifdef GC_TEX_UPLOAD_CMD
+localparam S_GC_UPLOAD        = 6'd20; // 0x67: one data word through the upload port
+`endif
 
 reg [5:0] state;
 
@@ -4320,6 +4657,12 @@ reg [15:0] p0_z_value;
 reg        p1_valid;
 reg [5:0]  p1_light;
 reg [4:0]  p1_R, p1_B;
+`ifdef GS_LIGHT_SCALE_REG
+// gs study: the modulate scales (channel + 1) are formed when p1 loads, so
+// p1 -> p2 is the multiply alone.  Same values, same cycles.
+reg [6:0]  gs_p1_sg;
+reg [5:0]  gs_p1_sr, gs_p1_sb;
+`endif
 (* ramstyle = "logic" *) reg [4:0] p1_Dr, p1_Db;
 (* ramstyle = "logic" *) reg [5:0] p1_Dg;
 reg [3:0]  p1_colormap_id;
@@ -4360,6 +4703,28 @@ reg [15:0] p2_z_value;
 // p2b: 1-cycle delay between p2 (cmap addr issued) and p3 (cmap data captured).
 // Cmap BRAM has 2-cycle effective latency from NB-set of cmap_rd_addr to
 // cmap_rd_data being valid for that index, so we need a no-op shift stage.
+`ifdef INCLUDE_HLP_FRAGMENT
+// Half-Life fragment extension: three ordered stages between p2 and p2b.
+// p2h1 takes p2 and owns the colormap/alpha port-B response (the role p2b
+// has in stock builds); p2h2 holds the resolved texel and alpha byte;
+// p2h3 holds the fog and alpha products.  p2b stays the stage every
+// downstream consumer (depth fold, blend fold, p3 capture) reads.
+reg p2h1_valid,p2h1_discard,p2h1_z_test,p2h1_z_write;
+reg [15:0] p2h1_color,p2h1_z_value,p2h1_cb_dst;
+reg [3:0] p2h1_flags;
+reg [GPU_ADDR_W-1:0] p2h1_fb_addr,p2h1_z_addr;
+reg p2h1_cb_hit,p2h1_cb_stale;
+reg p2h2_valid,p2h2_discard,p2h2_z_test,p2h2_z_write;
+reg [15:0] p2h2_color,p2h2_z_value,p2h2_cb_dst;
+reg [3:0] p2h2_flags;
+reg [GPU_ADDR_W-1:0] p2h2_fb_addr,p2h2_z_addr;
+reg p2h2_cb_hit,p2h2_cb_stale;
+reg p2h3_valid,p2h3_discard,p2h3_z_test,p2h3_z_write;
+reg [15:0] p2h3_color,p2h3_z_value,p2h3_cb_dst;
+reg [3:0] p2h3_flags;
+reg [GPU_ADDR_W-1:0] p2h3_fb_addr,p2h3_z_addr;
+reg p2h3_cb_hit,p2h3_cb_stale;
+`endif
 reg        p2b_valid;
 reg [15:0] p2b_color;
 reg [3:0]  p2b_flags;
@@ -4428,7 +4793,23 @@ reg [15:0] cb_dst_r;
 // Per-channel weighted sums (src*a6 + dst*(64-a6)); loaded at the p2b->p3
 // shift on a window hit (the fold) or by CB_RESOLVE on a miss; consumed by
 // the cb_mixed_w repack cone at the IDLE commit.
+`ifdef INCLUDE_HLP_FRAGMENT
+`ifdef INCLUDE_HLP_BLEND_REGISTERS
+// Half-Life: retain independent DSP result registers for hits and misses.
+reg hlp_sum_slow;
+reg [15:0] hlp_fast_sum_r, hlp_slow_sum_r;
+wire [15:0] cb_sr = hlp_sum_slow ? hlp_slow_sum_r : hlp_fast_sum_r;
+reg [15:0] hlp_fast_sum_g, hlp_slow_sum_g;
+wire [15:0] cb_sg = hlp_sum_slow ? hlp_slow_sum_g : hlp_fast_sum_g;
+reg [15:0] hlp_fast_sum_b, hlp_slow_sum_b;
+wire [15:0] cb_sb = hlp_sum_slow ? hlp_slow_sum_b : hlp_fast_sum_b;
+`else
+// Half-Life blends carry a 16-bit numerator; commit normalizes.
+reg [15:0] cb_sr, cb_sg, cb_sb;
+`endif
+`else
 reg [12:0] cb_sr, cb_sg, cb_sb;
+`endif
 // Stage-1 probe results riding the p2b stage: the dst halfword (window +
 // fb_acc overlay, mux-only cone off the p2->p2b shift), the hit verdict,
 // and the p2-edge staleness flag.
@@ -5236,6 +5617,15 @@ wire [31:0] p3_fb_lane_data_w = sp_truecolor
                               ? (p3_fb_addr[1] ? {p3_color[15:0], 16'b0}
                                                : {16'b0, p3_color[15:0]})
                               : fb_lane_data(p3_fb_addr[1:0], p3_color[7:0]);
+`ifdef INCLUDE_HLP_FRAGMENT
+`include "pocket_fragment.vh"
+`ifdef INCLUDE_HLP_POLYGON_OFFSET
+`include "pocket_offset.vh"
+`endif
+`ifdef INCLUDE_HLP_ALPHA
+`include "pocket_alpha.vh"
+`endif
+`endif
 // Constant-alpha blend (OF_GPU_SPAN_BLEND), pipelined to keep the 6-multiply
 // cone off the critical path: weight sp_a6 (0..64) is precomputed at EMIT;
 // cb_dst_half_w = read-response halfword captured into cb_dst_r in FBSS_CB_R;
@@ -5247,7 +5637,10 @@ wire [2:0]  cb_dith_w  = dither_mag(p3_fb_addr[2:1], p3_fb_addr[8:7]);
 wire [12:0] cb_dsum_r  = cb_sr + {cb_dith_w, 3'b100};   // max 1984+60 = 2044
 wire [12:0] cb_dsum_g  = cb_sg + {cb_dith_w, 3'b100};   // max 4032+60 = 4092
 wire [12:0] cb_dsum_b  = cb_sb + {cb_dith_w, 3'b100};
-wire [15:0] cb_mixed_w = {cb_dsum_r[10:6], cb_dsum_g[11:6], cb_dsum_b[10:6]};
+wire [15:0] cb_mixed_w =
+`ifdef INCLUDE_HLP_FRAGMENT
+    hlp_extended_blend?hlp_finished_color:
+`endif {cb_dsum_r[10:6], cb_dsum_g[11:6], cb_dsum_b[10:6]};
 wire [31:0] cb_lane_data_w = p3_fb_addr[1] ? {cb_mixed_w, 16'b0}
                                            : {16'b0, cb_mixed_w};
 // Word index inside the blend window for p3 (the MISS-path pixel parked in
@@ -5329,6 +5722,9 @@ wire [15:0] cbw_p3_latest_half_w = p3_fb_addr[1] ? cbw_p3_latest_w[31:16]
 // instead never coincide with a shift edge (fb_write_buffer_stall blocks
 // the shift), so dropping the queue terms here is exact at capture edges.
 wire        p3_commit_land_w = (fbss == FBSS_IDLE)
+`ifdef INCLUDE_HLP_FRAGMENT
+    && !hlp_finish_wait
+`endif
                             && p3_valid && !p3_discard && !p3_z_test
                             && !p3_flags[SPAN_TRANSLUC] && !blend_group_active
                             && (!(sp_truecolor && sp_blend)
@@ -5356,6 +5752,17 @@ wire [15:0] cb_acc_dst_w   = p3_fb_addr[1] ? fb_acc_data[31:16]
 // separates lane selection from arithmetic without adding a refresh cycle.
 wire [15:0] cbm_src_w   = (fbss == FBSS_CB_RESOLVE) ? p3_color : p2b_color;
 wire [15:0] cbm_dst_w   = (fbss == FBSS_CB_RESOLVE) ? cb_dst_r : p2b_cb_dst;
+`ifdef INCLUDE_HLP_FRAGMENT
+wire [15:0] hlp_fast_r=hlp_blend_product(p2b_color[15:11],p2b_cb_dst[15:11],hlp_blend_mode,hlp_fast_alpha);
+wire [15:0] hlp_slow_r=hlp_blend_product(p3_color[15:11],cb_dst_r[15:11],hlp_blend_mode,hlp_slow_alpha);
+wire [15:0] cbm_sum_r_w=(fbss==FBSS_CB_RESOLVE)?hlp_slow_r:hlp_fast_r;
+wire [15:0] hlp_fast_g=hlp_blend_product(p2b_color[10:5],p2b_cb_dst[10:5],hlp_blend_mode,hlp_fast_alpha);
+wire [15:0] hlp_slow_g=hlp_blend_product(p3_color[10:5],cb_dst_r[10:5],hlp_blend_mode,hlp_slow_alpha);
+wire [15:0] cbm_sum_g_w=(fbss==FBSS_CB_RESOLVE)?hlp_slow_g:hlp_fast_g;
+wire [15:0] hlp_fast_b=hlp_blend_product(p2b_color[4:0],p2b_cb_dst[4:0],hlp_blend_mode,hlp_fast_alpha);
+wire [15:0] hlp_slow_b=hlp_blend_product(p3_color[4:0],cb_dst_r[4:0],hlp_blend_mode,hlp_slow_alpha);
+wire [15:0] cbm_sum_b_w=(fbss==FBSS_CB_RESOLVE)?hlp_slow_b:hlp_fast_b;
+`else
 `ifdef INCLUDE_CB_SPLIT_MULT
 // Spare DSPs separate normal fragments from parked blend misses.  Selecting
 // the completed sums keeps the FSM operand mux off the multiplier inputs.
@@ -5375,6 +5782,7 @@ wire [12:0] cbm_sum_b_w = cb_slow_sum_w ? cb_slow_b_w : cb_fast_b_w;
 wire [12:0] cbm_sum_r_w = cbm_src_w[15:11] * sp_a6 + cbm_dst_w[15:11] * (7'd64 - sp_a6);
 wire [12:0] cbm_sum_g_w = cbm_src_w[10:5]  * sp_a6 + cbm_dst_w[10:5]  * (7'd64 - sp_a6);
 wire [12:0] cbm_sum_b_w = cbm_src_w[4:0]   * sp_a6 + cbm_dst_w[4:0]   * (7'd64 - sp_a6);
+`endif
 `endif
 // ADDR dedup (audit A1): the 32-bit byte-lane data mask is the byte-wise
 // replication of the 4-bit strobe — derive it from the ONE lane decoder
@@ -5400,7 +5808,10 @@ wire blend_group_pipe_block = (fbss == FBSS_IDLE)
                            && (!p3_flags[SPAN_TRANSLUC]
                                || (blend_group_word_addr != p3_fb_word_addr_w)
                                || (|(blend_group_mask & p3_fb_lane_mask_w)));
-assign fp_pipe_shift_blocked = (p1_valid && !p1_response_ready)
+assign fp_pipe_shift_blocked =
+`ifdef INCLUDE_HLP_FRAGMENT
+    hlp_finish_wait ||
+`endif (p1_valid && !p1_response_ready)
                             || (fbss != FBSS_IDLE)
                             || (p3_valid && !p3_discard && p3_z_test)
                             // Blend-miss/stale hold (mirrors the z-test
@@ -5439,8 +5850,16 @@ wire [GPU_ADDR_W-1:0] fp_tex_addr_full = p0_tex_base
 
 // Queue complete fragment metadata with each address and response. Span globals
 // remain stable until these queues drain, including the compact record handoff.
-localparam TEX_META_W = 2*GPU_ADDR_W + 58;
-wire [TEX_META_W-1:0] p0_tex_meta = {p0_light, p0_R, p0_B,
+localparam TEX_META_W = 2*GPU_ADDR_W + 58
+`ifdef INCLUDE_HLP_ALPHA
+    + GPU_ADDR_W
+`endif
+    ;
+wire [TEX_META_W-1:0] p0_tex_meta = {
+`ifdef INCLUDE_HLP_ALPHA
+    `GC_ALPHA_META,
+`endif
+    p0_light, p0_R, p0_B,
     p0_Dr, p0_Dg, p0_Db, p0_colormap_id, p0_flags, p0_fb_addr,
     p0_z_test, p0_z_write, p0_z_addr, p0_z_value};
 wire stream_launch;
@@ -6053,7 +6472,7 @@ wire persp_issue_stall = persp_active && !persp_seg_a_ready;
 // !flush. Keep src_done at the final select instead of the shared load_p0a.
 (* keep = "true" *) wire span_step_advance_early =
        (!p0a_valid || (GPU_STREAM_PIPE ? stream_launch : !p0_valid))
-    && (sp_count != 16'd0) && !persp_swap_pending
+    && `SP_COUNT_NZ && !persp_swap_pending
     && persp_seg_a_ready && persp_active && (sp_seg_left != 4'd0)
     && (!(sp_z_write_enable && !sp_z_test_enable) || !z_flush_valid)
     && (g_zwarm == 2'd0);
@@ -6207,6 +6626,9 @@ wire [31:0] p2b_zf_word = p2b_zf_acc_hit ? {z_acc_hi, z_acc_lo}
                           : 32'd0;
 wire [15:0] p2b_zf_old_half = fb_halfword_read(p2b_zf_word, p2b_z_addr[1]);
 wire p2b_zf_fold = p2b_valid && p2b_z_test && !p2b_discard
+`ifdef INCLUDE_HLP_ALPHA
+    && !hlp_alpha_discard
+`endif
                  && !p2b_flags[SPAN_TRANSLUC]
                  && (p2b_zf_acc_hit
                      || (p2b_zf_zw_hit && (!z_acc_valid || !p2b_z_write)));
@@ -6216,13 +6638,23 @@ wire p2b_zf_fold = p2b_valid && p2b_z_test && !p2b_discard
 // The live accumulator still wins, including the preceding pixel's write.
 wire [31:0] p2b_zf_window_word = (GPU_Z_READ_WINDOW > 1)
                                 ? zw_word[p2b_z_word_addr_w[ZW_LOW-1:2]] : 32'd0;
+`ifdef INCLUDE_HLP_FRAGMENT
+// Compare both accumulator halves independently, then select one verdict.
+(* keep *) wire hlp_acc_pass_lo = hlp_depth_pass(p2b_z_value, z_acc_lo);
+(* keep *) wire hlp_acc_pass_hi = hlp_depth_pass(p2b_z_value, z_acc_hi);
+wire p2b_zf_acc_pass = p2b_z_addr[1] ? hlp_acc_pass_hi : hlp_acc_pass_lo;
+`else
 wire p2b_zf_acc_pass = p2b_z_value >= (p2b_z_addr[1] ? z_acc_hi : z_acc_lo);
+`endif
 `ifdef INCLUDE_Z_WINDOW_PREDECODE
 // Decode the window halfword at p2 -> p2b, while keeping the data live.
 // A fill or snoop may change the window during a pipeline stall, so only
 // the address is registered. Tags, validity and accumulator forwarding are
 // still evaluated in p2b on the original cycle.
 (* keep *) reg [2*ZW_WORDS-1:0] p2b_zw_half_select;
+`ifdef INCLUDE_HLP_FRAGMENT
+reg [2*ZW_WORDS-1:0] p2h1_zw_half_select,p2h2_zw_half_select,p2h3_zw_half_select;
+`endif
 reg [15:0] p2b_zf_window_half;
 integer zw_half_idx;
 always @* begin
@@ -6233,13 +6665,31 @@ always @* begin
              (zw_half_idx % 2 ? zw_word[zw_half_idx/2][31:16]
                              : zw_word[zw_half_idx/2][15:0]));
 end
-wire p2b_zf_window_pass = p2b_z_value >= p2b_zf_window_half;
+wire p2b_zf_window_pass = 
+`ifdef INCLUDE_HLP_FRAGMENT
+hlp_depth_pass(p2b_z_value, p2b_zf_window_half)
 `else
-wire p2b_zf_window_pass = p2b_z_value >= fb_halfword_read(p2b_zf_window_word, p2b_z_addr[1]);
+p2b_z_value >= p2b_zf_window_half
+`endif
+;
+`else
+wire p2b_zf_window_pass = 
+`ifdef INCLUDE_HLP_FRAGMENT
+hlp_depth_pass(p2b_z_value, fb_halfword_read(p2b_zf_window_word, p2b_z_addr[1]))
+`else
+p2b_z_value >= fb_halfword_read(p2b_zf_window_word, p2b_z_addr[1])
+`endif
+;
 `endif
 wire p2b_zf_pass = p2b_zf_acc_hit ? p2b_zf_acc_pass : p2b_zf_window_pass;
 `else
-wire p2b_zf_pass = (p2b_z_value >= p2b_zf_old_half);
+wire p2b_zf_pass = (
+`ifdef INCLUDE_HLP_FRAGMENT
+hlp_depth_pass(p2b_z_value, p2b_zf_old_half)
+`else
+p2b_z_value >= p2b_zf_old_half
+`endif
+);
 `endif
 reg        z_flush_valid;
 reg [GPU_ADDR_W-1:0] z_flush_addr;
@@ -6460,6 +6910,12 @@ always @(posedge clk) begin : main_fsm
         spanprod_compact_direct <= 1'b0;
         m_wr_inflight       <= 4'b0;
         gpu_swap_req        <= 1'b0;
+`ifdef GC_TEX_UPLOAD_CMD
+            gc_up_setptr <= 1'b0; gc_up_kick <= 1'b0; gc_tex_flush <= 1'b0;
+`endif
+`ifdef GC_TEX_UPLOAD_CMD
+        gc_up_data <= 32'd0; gc_up_flush_flag <= 1'b0; gc_up_phase <= 2'd0;
+`endif
         gpu_swap_idx        <= 2'b0;
         pay_idx <= 0;
         pay_remaining <= 0;
@@ -6498,6 +6954,9 @@ always @(posedge clk) begin : main_fsm
         p2_dC_r <= 0; p2_dC_g <= 0; p2_dC_b <= 0;  // SPIKE
         p2_fb_addr <= 0; p2_discard <= 0;
         p2_z_test <= 0; p2_z_write <= 0; p2_z_addr <= 0; p2_z_value <= 0;
+`ifdef INCLUDE_HLP_FRAGMENT
+        p2h1_valid <= 0;p2h2_valid<=0;p2h3_valid<=0;
+`endif
         p2b_valid <= 0; p2b_color <= 0; p2b_flags <= 0;
         p2b_fb_addr <= 0; p2b_discard <= 0;
         p2b_z_test <= 0; p2b_z_write <= 0; p2b_z_addr <= 0; p2b_z_value <= 0;
@@ -6687,6 +7146,9 @@ always @(posedge clk) begin : main_fsm
             p1_tex_ready <= 1'b0;
             p1_tex_color <= 16'd0;
             p2_valid <= 1'b0;
+`ifdef INCLUDE_HLP_FRAGMENT
+            p2h1_valid <= 1'b0;p2h2_valid<=0;p2h3_valid<=0;
+`endif
             p2b_valid <= 1'b0;
             p3_valid <= 1'b0;
             p3_z_test <= 1'b0;
@@ -6741,6 +7203,9 @@ always @(posedge clk) begin : main_fsm
             m_wr_inflight <= 4'b0;
             gpu_swap_req <= 1'b0;
             transluc_lookup_fire <= 1'b0;
+`ifdef GC_TEX_UPLOAD_CMD
+            gc_up_setptr <= 1'b0; gc_up_kick <= 1'b0; gc_tex_flush <= 1'b0;
+`endif
 
             cmap_pending_valid <= 1'b0;
             cmap_pending_addr <= 26'b0;
@@ -6814,6 +7279,9 @@ always @(posedge clk) begin : main_fsm
                 m_wr_wvalid <= 1'b0;
             gpu_swap_req <= 1'b0;
             transluc_lookup_fire <= 1'b0;
+`ifdef GC_TEX_UPLOAD_CMD
+            gc_up_setptr <= 1'b0; gc_up_kick <= 1'b0; gc_tex_flush <= 1'b0;
+`endif
 
             // --------------------------------------------------------
             // FLUSH dedup (audit A2): the ONE accumulator-drain chain.
@@ -7034,6 +7502,9 @@ always @(posedge clk) begin : main_fsm
                 (cmd_type == CMD_SET_TRI_STATE
                  && (cmd_payload_words == 13'd16 || cmd_payload_words == 13'd17));
             cmd_is_draw_vert_tri <= (INCLUDE_VERT_TRI != 0) &&
+`ifdef GC_NO_VERT_TRI_CI
+                1'b0 &&
+`endif
                 (cmd_type == CMD_DRAW_VERT_TRI && cmd_payload_words == 13'd14);
             // 0x4E: per-vertex RGB truecolor triangle (16-word payload).  Gated
             // on BOTH INCLUDE_VERT_TRI and INCLUDE_DIRECT_COLOR so the whole RGB
@@ -7140,6 +7611,9 @@ always @(posedge clk) begin : main_fsm
                                ? CMDCLS_SET_TRI_STATE : CMDCLS_NONE;
                 CMD_DRAW_VERT_TRI:
                     cmd_class <= ((INCLUDE_VERT_TRI != 0)
+`ifdef GC_NO_VERT_TRI_CI
+                                  && 1'b0
+`endif
                                   && cmd_payload_words == 13'd14)
                                ? CMDCLS_VERT_TRI : CMDCLS_NONE;
                 CMD_DRAW_VERT_TRI_RGB:
@@ -7797,6 +8271,22 @@ always @(posedge clk) begin : main_fsm
                     ring_rd_addr <= ring_rdptr + 1'b1;
                 end
             end
+`ifdef GC_TEX_UPLOAD_CMD
+            if (gc_up_cmd) begin
+                gc_up_data <= ring_rd_data;
+                if (pay_idx == 6'd0) begin
+                    // Address word: the generic flow above fetches word 1.
+                    gc_up_setptr     <= 1'b1;
+                    gc_up_flush_flag <= ring_rd_data[31];
+                end else begin
+                    // Data word: hold the ring until the upload port took it.
+                    ring_rdptr   <= ring_rdptr;
+                    ring_rd_addr <= ring_rd_addr;
+                    gc_up_phase  <= 2'd0;
+                    state        <= S_GC_UPLOAD;
+                end
+            end
+`endif
         end
 
         // ============================================================
@@ -9255,7 +9745,11 @@ always @(posedge clk) begin : main_fsm
                             // hoping synthesis proves the pipe empty.
                             if ((INCLUDE_COMPACT_SPAN != 0)
                                 && (p0a_valid || p0_valid || p1_valid
-                                    || p2_valid || p2b_valid || p3_valid
+                                    || p2_valid ||
+`ifdef INCLUDE_HLP_FRAGMENT
+                                    p2h1_valid || p2h2_valid || p2h3_valid ||
+`endif
+                                    p2b_valid || p3_valid
                                     || (fbss != FBSS_IDLE)
                                     || blend_group_active)) begin
                                 src_done <= 1'b1;
@@ -9451,9 +9945,9 @@ always @(posedge clk) begin : main_fsm
             p0a_free_after = !p0a_valid || p0a_to_p0;
             scalar_source_pixel_available = 1'b0;
             source_pixel_available = 1'b0;
-            scalar_span_last_issue = (sp_count == 16'd1);
+            scalar_span_last_issue = `SP_COUNT_ONE;
             scalar_source_pixel_available =
-                (sp_count != 16'd0)
+                `SP_COUNT_NZ
                 && !src_done
                 && !persp_swap_pending
                 && !persp_issue_stall
@@ -9476,7 +9970,13 @@ always @(posedge clk) begin : main_fsm
             source_z_half = sp_q29_z_enable
                           ? sp_z_value[29:14]
                           : (sp_rgb || sp_truecolor)
-                            ? zc_s2                        // unified pipelined z_compress (depth for rgb, zi for truecolor)
+                            ?
+`ifdef INCLUDE_HLP_FRAGMENT
+                              (hlp_control[7] ? hlp_bias_s2 : zc_s2)
+`else
+                              zc_s2
+`endif
+                                                       // unified pipelined z_compress (depth for rgb, zi for truecolor)
                             : sp_z_value[16:1];            // palettized: linear (unchanged)
             source_z_stage_ready = !z_flush_valid
                                  && (!z_src_pending_valid
@@ -9565,8 +10065,13 @@ always @(posedge clk) begin : main_fsm
                 // outstanding — p2b's — and cmap_resp_pop_b retires it
                 // from the cache's response queue on this same shift)
                 p3_valid     <= p2b_valid;
+`ifdef INCLUDE_HLP_FRAGMENT
+                // The colormap byte was merged at p2h1 -> p2h2.
+                p3_color <= p2b_color;
+`else
                 p3_color     <= (p2b_flags[SPAN_COLORMAP] && !sp_truecolor)
                                 ? {8'b0, cmap_rd_data} : p2b_color;
+`endif
                 p3_flags     <= p2b_flags;
                 p3_fb_addr   <= p2b_fb_addr;
 `ifdef INCLUDE_GPU_SELECTIVE_READ_WAIT
@@ -9577,7 +10082,11 @@ always @(posedge clk) begin : main_fsm
                 // z_acc / the z window enters p3 pre-resolved — z_test
                 // cleared on pass, discard on fail — and never takes the
                 // FBSS detour (see the p2b_zf_* block by z_acc).
-                p3_discard   <= p2b_discard || (p2b_zf_fold && !p2b_zf_pass);
+                p3_discard   <=
+`ifdef INCLUDE_HLP_ALPHA
+                    hlp_alpha_discard ||
+`endif
+                    p2b_discard || (p2b_zf_fold && !p2b_zf_pass);
                 p3_z_test    <= p2b_z_test && !p2b_zf_fold;
                 p3_z_write   <= p2b_z_write && !p2b_zf_fold;
 `ifdef INCLUDE_Z_PREFETCH
@@ -9596,9 +10105,25 @@ always @(posedge clk) begin : main_fsm
                 // spends one refresh cycle at p3 first.  Garbage sums for
                 // non-blend pixels are never consumed (p3_cb_commit_w gates
                 // on sp_blend).
+                
+`ifdef INCLUDE_HLP_BLEND_REGISTERS
+                hlp_fast_sum_r <= hlp_fast_r;
+                hlp_sum_slow <= 1'b0;
+`else
                 cb_sr <= cbm_sum_r_w;
+`endif
+                
+`ifdef INCLUDE_HLP_BLEND_REGISTERS
+                hlp_fast_sum_g <= hlp_fast_g;
+`else
                 cb_sg <= cbm_sum_g_w;
+`endif
+                
+`ifdef INCLUDE_HLP_BLEND_REGISTERS
+                hlp_fast_sum_b <= hlp_fast_b;
+`else
                 cb_sb <= cbm_sum_b_w;
+`endif
                 p3_cb_ready <= p2b_valid && sp_truecolor && sp_blend
                             && p2b_cb_hit;
                 p3_cb_stale <= p2b_valid && sp_truecolor && sp_blend
@@ -9632,6 +10157,94 @@ always @(posedge clk) begin : main_fsm
                     end
                 end
 
+`ifdef INCLUDE_HLP_FRAGMENT
+	                // p2h1 <- p2  (Half-Life: gives cmap port B time to respond)
+                p2h1_valid   <= p2_valid;
+                // Combine gate: when the sticky cd_combine flag is set, take the
+                // texel*C+D result (products from p1->p2, +D/clamp here); else the
+                // untouched legacy rgb565_gouraud/modulate result in p2_color.
+                p2h1_color   <= EFF_COMBINE && sp_cd_combine
+                             ? rgb565_cd_finish(p2_pr, p2_pg, p2_pb, p2_dC_r, p2_dC_g, p2_dC_b)
+                             : p2_color;
+                p2h1_flags   <= p2_flags;
+                p2h1_fb_addr <= p2_fb_addr;
+                p2h1_discard <= p2_discard;
+                p2h1_z_test  <= p2_z_test;
+                p2h1_z_write <= p2_z_write;
+                p2h1_z_addr  <= p2_z_addr;
+                p2h1_z_value <= p2_z_value;
+`ifdef INCLUDE_Z_WINDOW_PREDECODE
+`ifdef INCLUDE_Z_COMPARE_PARALLEL
+                p2h1_zw_half_select <= {{(2*ZW_WORDS-1){1'b0}}, 1'b1} << p2_z_addr[ZW_LOW-1:1];
+`endif
+`endif
+                // Blend fold stage 1: registered dst probe (mux-only cone).
+                p2h1_cb_dst   <= cbw_p2_dst_w;
+                p2h1_cb_hit   <= cbw_p2_hit_w;
+                p2h1_cb_stale <= cb_stale_p2_w;
+
+
+                // p2h2 <- p2h1: merge the colormap byte (alpha textures keep
+                // their color; the byte feeds the alpha plane instead).
+                p2h2_valid<=p2h1_valid;
+                p2h2_color<=(p2h1_flags[SPAN_COLORMAP]&&!sp_truecolor)?{8'd0,cmap_rd_data}:p2h1_color;
+                p2h2_flags<=p2h1_flags;p2h2_fb_addr<=p2h1_fb_addr;
+                p2h2_discard<=p2h1_discard;p2h2_z_test<=p2h1_z_test;p2h2_z_write<=p2h1_z_write;
+                p2h2_z_addr<=p2h1_z_addr;p2h2_z_value<=p2h1_z_value;
+                p2h2_cb_dst<=p2h1_cb_dst;p2h2_cb_hit<=p2h1_cb_hit;
+                p2h2_cb_stale<=p2h1_cb_stale || (p3_commit_land_w &&
+                    p3_fb_addr[GPU_ADDR_W-1:1]==p2h1_fb_addr[GPU_ADDR_W-1:1]);
+`ifdef INCLUDE_Z_WINDOW_PREDECODE
+`ifdef INCLUDE_Z_COMPARE_PARALLEL
+                p2h2_zw_half_select<=p2h1_zw_half_select;
+`endif
+`endif
+                // p2h3 <- p2h2
+                p2h3_valid<=p2h2_valid;
+                p2h3_color<=p2h2_color;
+                p2h3_flags<=p2h2_flags;
+                p2h3_fb_addr<=p2h2_fb_addr;
+                p2h3_discard<=p2h2_discard;
+                p2h3_z_test<=p2h2_z_test;
+                p2h3_z_write<=p2h2_z_write;
+                p2h3_z_addr<=p2h2_z_addr;
+                p2h3_z_value<=p2h2_z_value;
+                p2h3_cb_dst<=p2h2_cb_dst;
+                p2h3_cb_hit<=p2h2_cb_hit;
+                p2h3_cb_stale<=p2h2_cb_stale || (p3_commit_land_w &&
+                    p3_fb_addr[GPU_ADDR_W-1:1]==p2h2_fb_addr[GPU_ADDR_W-1:1]);
+`ifdef INCLUDE_Z_WINDOW_PREDECODE
+`ifdef INCLUDE_Z_COMPARE_PARALLEL
+                p2h3_zw_half_select<=p2h2_zw_half_select;
+`endif
+`endif
+                // p2b <- p2h3
+                p2b_valid<=p2h3_valid;
+                p2b_color<=
+`ifndef GC_NO_FOG
+        hlp_control[7]&&hlp_control[6]?hlp_fog_finish(1'b0):
+`endif
+`ifdef GC_LIGHTMAP_UNIT
+        gc_lm_on?gc_lm_lit_color:
+`endif
+        p2h3_color;
+                p2b_flags<=p2h3_flags;
+                p2b_fb_addr<=p2h3_fb_addr;
+                p2b_discard<=p2h3_discard;
+                p2b_z_test<=p2h3_z_test;
+                p2b_z_write<=p2h3_z_write;
+                p2b_z_addr<=p2h3_z_addr;
+                p2b_z_value<=p2h3_z_value;
+                p2b_cb_dst<=p2h3_cb_dst;
+                p2b_cb_hit<=p2h3_cb_hit;
+                p2b_cb_stale<=p2h3_cb_stale || (p3_commit_land_w &&
+                    p3_fb_addr[GPU_ADDR_W-1:1]==p2h3_fb_addr[GPU_ADDR_W-1:1]);
+`ifdef INCLUDE_Z_WINDOW_PREDECODE
+`ifdef INCLUDE_Z_COMPARE_PARALLEL
+                p2b_zw_half_select<=p2h3_zw_half_select;
+`endif
+`endif
+`else
 	                // p2b <- p2  (no-op shift, gives cmap port B time to respond)
                 p2b_valid   <= p2_valid;
                 // Combine gate: when the sticky cd_combine flag is set, take the
@@ -9657,17 +10270,26 @@ always @(posedge clk) begin : main_fsm
                 p2b_cb_hit   <= cbw_p2_hit_w;
                 p2b_cb_stale <= cb_stale_p2_w;
 
+`endif
                 // p2 <- p1  (captures tex_resp; stages the cmap request)
                 p2_valid   <= p1_valid;
                 if (p1_valid) begin
                     // Truecolor brightness modulate, pipelined here (register
                     // inputs p1_tex_color + p1_light -> register p2_color) so
                     // the multiplies are off the cache-output critical path.
+`ifdef GS_LIGHT_SCALE_REG
+                    p2_color   <= EFF_TRUECOLOR && sp_rgb
+                                ? gs_rgb565_scale(p1_pixel_color, gs_p1_sr, gs_p1_sg, gs_p1_sb, 1'b1)
+                                : (EFF_TRUECOLOR && sp_truecolor
+                                   ? gs_rgb565_scale(p1_pixel_color, gs_p1_sg[5:0], gs_p1_sg, gs_p1_sg[5:0], 1'b0)
+                                   : p1_pixel_color);
+`else
                     p2_color   <= EFF_TRUECOLOR && sp_rgb
                                 ? rgb565_gouraud(p1_pixel_color, p1_R, p1_light, p1_B)
                                 : (EFF_TRUECOLOR && sp_truecolor
                                    ? rgb565_modulate(p1_pixel_color, p1_light)
                                    : p1_pixel_color);
+`endif
                     // Combine products texel*C.  C rides the per-vertex RGB planes
                     // as BIASED-UNSIGNED (firmware enc_C5/C6 add bias 16/32) so it
                     // interpolates monotonically like an unsigned colour (zero-extend
@@ -9690,7 +10312,16 @@ always @(posedge clk) begin : main_fsm
                     p2_z_write <= p1_z_write;
                     p2_z_addr  <= p1_z_addr;
                     p2_z_value <= p1_z_value;
-                    if (p1_flags[SPAN_COLORMAP] && (INCLUDE_PALETTE != 0)) begin
+                    if (p1_flags[SPAN_COLORMAP] && (
+`ifdef INCLUDE_HLP_ALPHA
+                        (INCLUDE_PALETTE != 0) || hlp_alpha_texture
+`ifdef GC_LIGHTMAP_UNIT
+                        || gc_lm_on
+`endif
+`else
+                        INCLUDE_PALETTE != 0
+`endif
+                        )) begin
                         // Truecolor-only builds (INCLUDE_PALETTE=0) never issue a
                         // cmap request, so the entire port-B colormap pipe
                         // (cmap_pending/resp, the palookup reads) constant-folds
@@ -9715,7 +10346,14 @@ always @(posedge clk) begin : main_fsm
                         // this set, which is exactly the handoff case)
                         // whenever this shift fires.
                         cmap_pending_valid <= 1'b1;
-                        cmap_pending_addr  <= cmap_slot_addr
+                        cmap_pending_addr  <=
+`ifdef INCLUDE_HLP_ALPHA
+`ifdef GC_LIGHTMAP_UNIT
+                            gc_lm_on ? {gc_lm_base, 1'b0} + hlp_p1_alpha_offset :
+`endif
+                            hlp_alpha_texture ? hlp_alpha_base + hlp_p1_alpha_offset :
+`endif
+                            cmap_slot_addr
                                             | {12'b0, p1_light, p1_pixel_color[7:0]};
                     end
                 end
@@ -9735,6 +10373,11 @@ always @(posedge clk) begin : main_fsm
                 p1_light   <= p0_light;
                 p1_R       <= p0_R;
                 p1_B       <= p0_B;
+`ifdef GS_LIGHT_SCALE_REG
+                gs_p1_sg   <= rgb565_light_scale(p0_light);
+                gs_p1_sr   <= {1'b0, p0_R} + 6'd1;
+                gs_p1_sb   <= {1'b0, p0_B} + 6'd1;
+`endif
                 p1_Dr      <= p0_Dr;
                 p1_Dg      <= p0_Dg;
                 p1_Db      <= p0_Db;
@@ -9745,6 +10388,9 @@ always @(posedge clk) begin : main_fsm
                 p1_z_write <= p0_z_write;
                 p1_z_addr  <= p0_z_addr;
                 p1_z_value <= p0_z_value;
+`ifdef INCLUDE_HLP_ALPHA
+                hlp_p1_alpha_offset <= `GC_ALPHA_META;
+`endif
                 p1_tex_ready <= 1'b0;
                 p1_tex_color <= 16'd0;
                 p0_valid <= 1'b0;
@@ -9756,14 +10402,25 @@ always @(posedge clk) begin : main_fsm
                 if (stream_result_pop) begin
                     p1_valid <= 1'b1;
                     p1_tex_ready <= 1'b1;
-                    {p1_light, p1_R, p1_B, p1_Dr, p1_Dg, p1_Db,
+                    {
+`ifdef INCLUDE_HLP_ALPHA
+                     hlp_p1_alpha_offset,
+`endif
+                     p1_light, p1_R, p1_B, p1_Dr, p1_Dg, p1_Db,
                      p1_colormap_id, p1_flags, p1_fb_addr, p1_z_test,
                      p1_z_write, p1_z_addr, p1_z_value, p1_tex_color} <= stream_result;
+`ifdef GS_LIGHT_SCALE_REG
+                    gs_p1_sg <= rgb565_light_scale(stream_result[TEX_META_W+15-GPU_ADDR_W -: 6]);
+                    gs_p1_sr <= {1'b0, stream_result[TEX_META_W+15-GPU_ADDR_W-6 -: 5]} + 6'd1;
+                    gs_p1_sb <= {1'b0, stream_result[TEX_META_W+15-GPU_ADDR_W-11 -: 5]} + 6'd1;
+`endif
                     // Re-apply the span_flags_from_wire chokepoints: synthesis
                     // cannot see a constant through the queue RAM, so without
                     // these the disabled blend/colormap consumers survive.
                     if (INCLUDE_PALETTE == 0) begin
+                        `ifndef INCLUDE_HLP_ALPHA
                         p1_flags[SPAN_COLORMAP] <= 1'b0;
+`endif
                         p1_colormap_id <= 4'd0;
                     end
 `ifndef INCLUDE_TRANSLUC
@@ -9776,6 +10433,9 @@ always @(posedge clk) begin : main_fsm
             // Promotion is independent of the backend shift; the streaming
             // reservation guarantees space for the next cycle's DSP result.
             if (p0a_to_p0) begin
+`ifdef GC_LIGHTMAP_UNIT
+                gc_p0_lm_offset <= gc_lm_offset_w;
+`endif
                 p0_valid     <= 1;
                 p0_light     <= p0a_light;
                 p0_R         <= p0a_R;
@@ -9819,17 +10479,43 @@ always @(posedge clk) begin : main_fsm
             // Direct-color builds only (g_zwarm primed 0 otherwise).
             if (g_zwarm != 2'd0) begin
                 sp_zc_la <= sp_zc_la + sp_zc_step;
-                zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
+                
+`ifdef INCLUDE_HLP_FRAGMENT
+                    hlp_unbiased_raw <= sp_zc_la;
+                    zc_s1 <= zc_stage1(hlp_unbiased_raw); zc_s2 <= zc_stage2(zc_s1);
+                    hlp_biased_raw <= hlp_biased_depth(sp_zc_la);
+                    hlp_bias_s1 <= zc_stage1(hlp_biased_raw);
+                    hlp_bias_s2 <= zc_stage2(hlp_bias_s1);
+`else
+zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
+`endif
+
                 g_zwarm <= g_zwarm - 2'd1;
             end
             if (load_p0a) begin
+`ifdef GC_LIGHTMAP_UNIT
+                gc_p0a_ls <= sp_s[31:16] + gc_lm_sadd;
+                gc_p0a_lt <= sp_t[31:16] + gc_lm_tadd;
+`endif
                 p0a_valid     <= 1;
                 p0a_light     <= source_light;
                 p0a_R         <= source_R;
                 p0a_B         <= source_B;
-                p0a_Dr        <= source_Dr;
-                p0a_Dg        <= source_Dg;
-                p0a_Db        <= source_Db;
+                p0a_Dr        <=
+`ifdef INCLUDE_HLP_FRAGMENT
+                    hlp_control[7] && hlp_control[6] ? zc_s2[15:11] :
+`endif
+                    source_Dr;
+                p0a_Dg        <=
+`ifdef INCLUDE_HLP_FRAGMENT
+                    hlp_control[7] && hlp_control[6] ? zc_s2[10:5] :
+`endif
+                    source_Dg;
+                p0a_Db        <=
+`ifdef INCLUDE_HLP_FRAGMENT
+                    hlp_control[7] && hlp_control[6] ? zc_s2[4:0] :
+`endif
+                    source_Db;
                 p0a_colormap_id <= source_colormap_id;
                 p0a_flags     <= sp_flags;
                 p0a_fb_addr   <= source_fb_addr;
@@ -9877,18 +10563,42 @@ always @(posedge clk) begin : main_fsm
                     // pipelined z_compress: advance the unified lookahead + both
                     // stages in lockstep (prunes on non-direct-color builds).
                     sp_zc_la <= sp_zc_la + sp_zc_step;
-                    zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
+                    
+`ifdef INCLUDE_HLP_FRAGMENT
+                    hlp_unbiased_raw <= sp_zc_la;
+                    zc_s1 <= zc_stage1(hlp_unbiased_raw); zc_s2 <= zc_stage2(zc_s1);
+                    hlp_biased_raw <= hlp_biased_depth(sp_zc_la);
+                    hlp_bias_s1 <= zc_stage1(hlp_biased_raw);
+                    hlp_bias_s2 <= zc_stage2(hlp_bias_s1);
+`else
+zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
+`endif
+
                 end
                 else if (source_z_advance_active) begin
                     sp_z_addr  <= sp_z_addr + sp_z_step;
                     sp_z_value <= advance_z_value(sp_z_value, sp_z_value_step,
                                                    sp_q29_z_enable);
                     sp_zc_la <= sp_zc_la + sp_zc_step;
-                    zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
+                    
+`ifdef INCLUDE_HLP_FRAGMENT
+                    hlp_unbiased_raw <= sp_zc_la;
+                    zc_s1 <= zc_stage1(hlp_unbiased_raw); zc_s2 <= zc_stage2(zc_s1);
+                    hlp_biased_raw <= hlp_biased_depth(sp_zc_la);
+                    hlp_bias_s1 <= zc_stage1(hlp_biased_raw);
+                    hlp_bias_s2 <= zc_stage2(hlp_bias_s1);
+`else
+zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
+`endif
+
                 end
 
                 sp_fb_addr <= sp_fb_addr + sp_fb_stride;
                 sp_count   <= sp_count - 16'd1;
+`ifdef INCLUDE_SP_COUNT_FLAGS
+                sp_count_nz_r  <= !sp_count_one_r;
+                sp_count_one_r <= (sp_count == 16'd2);
+`endif
                 sp_light_q <= sp_light_q + sp_light_step;
                 sp_R_q <= sp_R_q + sp_R_step;   // truecolor RGB red advance
                 sp_B_q <= sp_B_q + sp_B_step;   // truecolor RGB blue advance
@@ -10104,7 +10814,13 @@ always @(posedge clk) begin : main_fsm
                             // RESOLVE with registered multiplier operands.
                             cb_dst_r <= cb_acc_dst_w;
                             fbss <= FBSS_CB_RESOLVE;
-                        end else begin
+                        end
+`ifdef INCLUDE_HLP_FRAGMENT
+                        else if(hlp_finish_wait) begin
+                            // Register normalization before framebuffer commit.
+                        end
+`endif
+                        else begin
                         p3_word_match = fb_acc_p3_word_match;
 
                         if (!p3_word_match) begin
@@ -10137,6 +10853,10 @@ always @(posedge clk) begin : main_fsm
                     end
                     else if (blend_group_active
                           && src_done && !p0a_valid && !p0_valid && !p1_valid && !p2_valid
+                          
+`ifdef INCLUDE_HLP_FRAGMENT
+                          && !p2h1_valid && !p2h2_valid && !p2h3_valid
+`endif
                           && !p2b_valid && !p3_valid) begin
                         // End of stream with a partially collected translucent
                         // word.  Drain it before the normal fragment-pipe
@@ -10195,7 +10915,13 @@ always @(posedge clk) begin : main_fsm
 		                    // fp_pipe_shift_blocked), so the old captured
 		                    // copies were verbatim duplicates.  Only old_half,
 		                    // word and from_read carry information p3 lacks.
-		                    if (p3_z_value >= ztest_acc_old_half) begin
+		                    if (
+`ifdef INCLUDE_HLP_FRAGMENT
+hlp_depth_pass(p3_z_value, ztest_acc_old_half)
+`else
+p3_z_value >= ztest_acc_old_half
+`endif
+) begin
 		                        if (p3_z_write) begin
 		                            if (ztest_acc_from_read) begin
 		                                z_acc_valid <= 1'b1;
@@ -10294,9 +11020,25 @@ always @(posedge clk) begin : main_fsm
                     // p3_color / cb_dst_r — the pipe is frozen, so the fold
                     // capture cannot fire concurrently).  Back to IDLE where
                     // the pixel commits through the standard one-cycle path.
+                    
+`ifdef INCLUDE_HLP_BLEND_REGISTERS
+                    hlp_slow_sum_r <= hlp_slow_r;
+                    hlp_sum_slow <= 1'b1;
+`else
                     cb_sr       <= cbm_sum_r_w;
+`endif
+                    
+`ifdef INCLUDE_HLP_BLEND_REGISTERS
+                    hlp_slow_sum_g <= hlp_slow_g;
+`else
                     cb_sg       <= cbm_sum_g_w;
+`endif
+                    
+`ifdef INCLUDE_HLP_BLEND_REGISTERS
+                    hlp_slow_sum_b <= hlp_slow_b;
+`else
                     cb_sb       <= cbm_sum_b_w;
+`endif
                     p3_cb_ready <= 1'b1;
                     // cb_dst_r includes all earlier commits, either from the
                     // miss path after its barrier or from IDLE's accumulator
@@ -10444,7 +11186,7 @@ always @(posedge clk) begin : main_fsm
             // preserve depth order, including writes during an active fill.
             if (ZW_EARLY_RESTART && fbss == FBSS_IDLE
                 && zw_prefetch_armed && !p0a_valid
-                && sp_z_test_enable && sp_count != 0 && !src_done
+                && sp_z_test_enable && `SP_COUNT_NZ0 && !src_done
                 && !(z_acc_valid && z_acc_addr[GPU_ADDR_W-1:2] == p3_z_addr[GPU_ADDR_W-1:2])
                 && !(zw_base == p3_z_addr[GPU_ADDR_W-1:ZW_LOW]
                      && zw_valid[p3_z_addr[ZW_LOW-1:2]])
@@ -11205,7 +11947,11 @@ always @(posedge clk) begin : main_fsm
                 end
             end else
 `endif
-		            if (src_done && !stream_pending && !p0a_valid && !p0_valid && !p1_valid && !p2_valid && !p2b_valid
+		            if (src_done && !stream_pending && !p0a_valid && !p0_valid && !p1_valid && !p2_valid
+`ifdef INCLUDE_HLP_FRAGMENT
+		                         && !p2h1_valid && !p2h2_valid && !p2h3_valid
+`endif
+		                         && !p2b_valid
 		                         && !p3_valid && fbss == FBSS_IDLE && !zw_fill_busy
 		                         && !blend_group_active
 		                         && !persp_active && !span_la_owned) begin
@@ -11352,6 +12098,31 @@ always @(posedge clk) begin : main_fsm
             end
         end
 
+`ifdef GC_TEX_UPLOAD_CMD
+        // 0x67 data word.  Phase 0 waits for the upload port, phase 1 lets the
+        // kick reach the port registers, phase 2 waits for the word to drain.
+        S_GC_UPLOAD: begin
+            case (gc_up_phase)
+            2'd0: if (!gpu_tex_mem_up_inflight) begin
+                      gc_up_kick  <= 1'b1;
+                      gc_up_phase <= 2'd1;
+                  end
+            2'd1: gc_up_phase <= 2'd2;
+            default: if (!gpu_tex_mem_up_inflight) begin
+                if (pay_remaining == 13'd0) begin
+                    gc_tex_flush <= gc_up_flush_flag;
+                    state <= S_EXECUTE;
+                end else if (GEOMETRY_WORKER && ring_empty) begin
+                    state <= S_PAY_WAIT;
+                end else begin
+                    ring_rdptr   <= ring_rdptr + 1'b1;
+                    ring_rd_addr <= ring_rdptr + 1'b1;
+                    state        <= S_PAY_DATA;
+                end
+            end
+            endcase
+        end
+`endif
         default: state <= S_IDLE;
         endcase
 
@@ -11629,3 +12400,7 @@ end
 // CPU uploads data via MMIO before use.
 
 endmodule
+
+`ifdef INCLUDE_HLP_FETCH
+`include "pocket_geometry_fetch.vh"
+`endif

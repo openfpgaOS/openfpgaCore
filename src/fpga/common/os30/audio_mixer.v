@@ -56,6 +56,11 @@
 
 `default_nettype none
 
+`ifdef INCLUDE_AUDIO_MIXER_COMPACT
+// Area-compacted mixer (retained Quake2 release, /4 mix-down as below):
+// targets/pocket/os30_audio_mixer_compact.vh. Same ports and behaviour.
+`include "os30_audio_mixer_compact.vh"
+`else
 module audio_mixer (
     input wire clk,
     input wire reset_n,
@@ -1378,5 +1383,6 @@ always @(posedge clk) begin
 end
 
 endmodule
+`endif
 
 `default_nettype wire

@@ -380,6 +380,17 @@ wire [15:0] pipe_resp_data_b = pipe_hit_b
     ? (pipe_wide_b ? hw_from_rd_b : {8'b0, byte_from_rd_b})
     : (lat_wide    ? hw_from_fill : {8'b0, byte_from_fill});
 assign resp_data_b = held_valid_b ? held_data_b : pipe_resp_data_b;
+`ifdef INCLUDE_TEX_HOLD_B_FREE
+// The skid is read only while held_valid_b, and every push into it happens
+// on a cycle with held_valid_b == 0 (req_ready_b keeps the skid free for an
+// accept that displaces a live response).  So track the pipe-slot response
+// on every cycle the skid is empty and freeze it while full: the value at a
+// push edge is the one the push captured before, but the enable is now a
+// register instead of the fragment pipe's stall/pop/accept cone.
+always @(posedge clk)
+    if (!held_valid_b)
+        held_data_b <= pipe_resp_data_b;
+`endif
 
 // ---- Main FSM ----
 always @(posedge clk) begin
@@ -396,7 +407,9 @@ always @(posedge clk) begin
         pipe_wide_b  <= 0;
         pipe_b_live  <= 1'b0;
         held_valid_b <= 1'b0;
+`ifndef INCLUDE_TEX_HOLD_B_FREE
         held_data_b  <= 16'd0;
+`endif
         fill_resp_valid_a <= 0;
         fill_resp_valid_b <= 0;
         axi_arvalid <= 0;
@@ -445,7 +458,9 @@ always @(posedge clk) begin
                 pipe_b_live <= 1'b1;
                 if (pipe_b_live && !(resp_pop_b && !held_valid_b)) begin
                     held_valid_b <= 1'b1;
+`ifndef INCLUDE_TEX_HOLD_B_FREE
                     held_data_b  <= pipe_resp_data_b;
+`endif
                 end
             end
         end

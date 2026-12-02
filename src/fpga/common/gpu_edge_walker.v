@@ -271,10 +271,27 @@ wire signed [31:0] x1_q16 = {{4{x1[15]}}, x1, 12'd0};
 // otherwise discarded 32-bit bias addition. Exact ties remain unchanged.
 wire ceil_inc_l = subpix_y ? (xl[15] && |xl[14:0]) : |xl[15:0];
 wire ceil_inc_r = subpix_y ? (xr[15] && |xr[14:0]) : |xr[15:0];
+`ifdef INCLUDE_EW_CLAMP_SELECT
+// Same values as the form below.  The increment and both clip comparisons
+// start from the accumulator's integer half; the fractional OR-reduction
+// (ceil_inc_*) only selects between the two precomputed results instead of
+// feeding the incrementer's carry-in ahead of the comparator.
+wire signed [15:0] xl_int    = xl[31:16];
+wire signed [15:0] xr_int    = xr[31:16];
+wire signed [15:0] xl_int_p1 = xl_int + 16'sd1;
+wire signed [15:0] xr_int_p1 = xr_int + 16'sd1;
+wire signed [15:0] ceil_xl = ceil_inc_l ? xl_int_p1 : xl_int;
+wire signed [15:0] ceil_xr = ceil_inc_r ? xr_int_p1 : xr_int;
+wire               u0_clip = ceil_inc_l ? (xl_int_p1 < clip_x0) : (xl_int < clip_x0);
+wire               u1_clip = ceil_inc_r ? (xr_int_p1 > clip_x1) : (xr_int > clip_x1);
+wire signed [15:0] span_u0 = u0_clip ? clip_x0 : ceil_xl;
+wire signed [15:0] span_u1 = u1_clip ? clip_x1 : ceil_xr;
+`else
 wire signed [15:0] ceil_xl = xl[31:16] + {15'd0, ceil_inc_l};
 wire signed [15:0] ceil_xr = xr[31:16] + {15'd0, ceil_inc_r};
 wire signed [15:0] span_u0 = (ceil_xl < clip_x0) ? clip_x0 : ceil_xl;
 wire signed [15:0] span_u1 = (ceil_xr > clip_x1) ? clip_x1 : ceil_xr;
+`endif
 
 // S_EMIT_A registers the ceil+clamp results so the width subtract and
 // the record mux are not in the same cycle as the ceil increments.

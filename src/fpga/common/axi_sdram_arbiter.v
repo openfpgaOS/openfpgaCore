@@ -190,6 +190,13 @@ module axi_sdram_arbiter #(
     //   dbg_grant: 0=GPU(M0), 1=CPU(M1), 2=Bridge(M2), 3=AudioMix(M3)
     output wire [1:0]  dbg_arb_state,
     output wire        dbg_cpu_pending,
+`ifdef GC_ADAPTIVE_ARB
+    // Adaptive CPU priority (Half-Life co-design, SPEC 6.1): while the GPU's
+    // command ring is short (gpu_behind low) a pending CPU request is granted
+    // at the next arbitration point; while it is long the CPU guard keeps
+    // CPU_FAIR_THRESHOLD.  Audio and the M2 guard are unchanged.
+    input  wire        gpu_behind,
+`endif
     output wire [1:0]  dbg_grant
 );
 
@@ -213,6 +220,22 @@ reg       gpuq_w_done;         // final W accepted; hold idle until B
 // reaches the threshold, the CPU is granted unconditionally.  Resets
 // when the CPU gets a grant or has no pending request.
 reg [3:0] gpu_deficit;
+`ifdef GC_ADAPTIVE_ARB
+// gpu_behind low: the CPU guard fires at once (threshold 0), except right after
+// a CPU grant, where one grant to another pending master comes first
+// (threshold 1).  A CPU that always has a request out therefore cannot starve
+// the GPU, the audio mixer or M2; a waiting CPU is overtaken by at most one
+// transaction.  gpu_behind high: CPU_FAIR_THRESHOLD as before.
+reg gc_last_grant_cpu;
+always @(posedge clk) begin
+    if (!reset_n) gc_last_grant_cpu <= 1'b0;
+    else if (arb_state != ST_IDLE) gc_last_grant_cpu <= (grant == 2'd1);
+end
+wire [3:0] gc_cpu_fair_threshold = gpu_behind ? CPU_FAIR_THRESHOLD : {3'd0, gc_last_grant_cpu};
+`define GC_CPU_FAIR_THRESHOLD gc_cpu_fair_threshold
+`else
+`define GC_CPU_FAIR_THRESHOLD CPU_FAIR_THRESHOLD
+`endif
 wire cpu_pending = m1_arvalid | m1_awvalid;
 
 // Bridge (M2) fairness — see the header block.  Bumps on any non-M2 grant
@@ -548,7 +571,7 @@ always @(posedge clk or posedge reset) begin
 
         case (arb_state)
         ST_IDLE: begin
-            if (cpu_pending && gpu_deficit >= CPU_FAIR_THRESHOLD) begin
+            if (cpu_pending && gpu_deficit >= `GC_CPU_FAIR_THRESHOLD) begin
                 grant <= 2'd1;
                 active_wr_gpuq <= 1'b0;
                 gpu_deficit <= 4'd0;

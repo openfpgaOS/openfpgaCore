@@ -1088,6 +1088,44 @@ $(GPU_ACCEPT_OS30X_DIR)/V$(GPU_TOP): $(GPU_SRCS) $(GPU_ACCEPT_CPP)
 		--top-module $(GPU_TOP) --Mdir $(GPU_ACCEPT_OS30X_DIR) -I$(COMMON_DIR) \
 		$(GPU_SRCS) $(GPU_ACCEPT_CPP)
 
+# The os30 bitstream compiles the os30-only GPU copies (variants/os30.sources:
+# common/os30/gpu_core.v, gpu_tex_cache.v, gpu_color_depth_cache.sv), which the
+# acceptance targets above never build.  These run the same os30 suite and -G
+# set as gpu-acceptance-os30-exact on those copies, with the variant's own
+# macro list (print-defs) and its render cache.  -halflife adds the os30
+# Half-Life profile (OS30_HALFLIFE=1): its GPU must render every stock case
+# unchanged while no Half-Life state command is issued.
+OS30_CORE_SRCS = tb_gpu.v altsyncram_stub.v $(COMMON_DIR)/os30/gpu_core.v \
+	$(COMMON_DIR)/gpu_geometry_worker.v $(COMMON_DIR)/gpu_edge_walker.v \
+	$(COMMON_DIR)/os30/gpu_tex_cache.v $(COMMON_DIR)/os30/gpu_color_depth_cache.sv
+OS30_CORE_FLAGS = +define+GPU_TB_OS30_CORE -I$(TARGET_DIR) \
+	-CFLAGS "-std=c++17 -O2 -DGPU_TEST_OS30_LEAN -DGPU_TEST_TRUECOLOR -DGPU_TEST_NO_PALETTE -DGPU_TEST_NO_PARAM_TRI -DGPU_TEST_NO_PARAM_SPAN_Q29 -DGPU_TEST_XFORM -DGPU_TEST_NO_CLIP_TRI" \
+	-GINCLUDE_COMPACT_SPAN=0 -GINCLUDE_COLUMN_LIST=0 -GGPU_EW_PARALLEL_DIVS=0 \
+	-GINCLUDE_PARAM_TRI=0 -GINCLUDE_VERT_TRI=1 -GINCLUDE_PARAM_TRI_RECS=0 \
+	-GGPU_Z_READ_WINDOW=4 -GGPU_CB_READ_WINDOW=2 -GINCLUDE_DIRECT_COLOR=1 -GINCLUDE_COMBINE=1 \
+	-GINCLUDE_XFORM_RGB=1 -GINCLUDE_CLIP_TRI=0 -GINCLUDE_VTX_CACHE=1 \
+	-GINCLUDE_GPU_XFORM_MAC=1 -GINCLUDE_GPU_LIGHT=0 -GINCLUDE_PALETTE=0 \
+	-GINCLUDE_PARAM_SPAN_Q29=0 -GGPU_WRITE_COMBINE=0
+OS30_VARIANT_DEFS = $(shell $(MAKE) --no-print-directory -s -C $(TARGET_DIR) print-defs VARIANT=os30)
+OS30_HL_VARIANT_DEFS = $(shell $(MAKE) --no-print-directory -s -C $(TARGET_DIR) print-defs VARIANT=os30 OS30_HALFLIFE=1)
+GPU_ACCEPT_OS30C_DIR = obj_dir_gpu_acceptance_os30c
+GPU_ACCEPT_OS30HL_DIR = obj_dir_gpu_acceptance_os30hl
+.PHONY: gpu-acceptance-os30-core gpu-acceptance-os30-halflife
+gpu-acceptance-os30-core: $(GPU_ACCEPT_OS30C_DIR)/V$(GPU_TOP)
+	@printf "\n=== GPU acceptance suite (os30 GPU copies, os30 macros) ===\n"
+	./$(GPU_ACCEPT_OS30C_DIR)/V$(GPU_TOP)
+gpu-acceptance-os30-halflife: $(GPU_ACCEPT_OS30HL_DIR)/V$(GPU_TOP)
+	@printf "\n=== GPU acceptance suite (os30 GPU copies, Half-Life profile) ===\n"
+	./$(GPU_ACCEPT_OS30HL_DIR)/V$(GPU_TOP)
+$(GPU_ACCEPT_OS30C_DIR)/V$(GPU_TOP): $(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
+	$(VERILATOR) $(VERILATOR_FLAGS) $(OS30_CORE_FLAGS) $(addprefix +define+,$(OS30_VARIANT_DEFS)) \
+		--top-module $(GPU_TOP) --Mdir $(GPU_ACCEPT_OS30C_DIR) -I$(COMMON_DIR) \
+		$(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
+$(GPU_ACCEPT_OS30HL_DIR)/V$(GPU_TOP): $(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
+	$(VERILATOR) $(VERILATOR_FLAGS) $(OS30_CORE_FLAGS) $(addprefix +define+,$(OS30_HL_VARIANT_DEFS)) \
+		--top-module $(GPU_TOP) --Mdir $(GPU_ACCEPT_OS30HL_DIR) -I$(COMMON_DIR) \
+		$(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
+
 # MiSTer GPU configuration: emu.sv's feature parameters, 32 KB texture cache,
 # and the variant's translucency and early depth-capture definitions.
 GPU_ACCEPT_MISTERX_DIR = obj_dir_gpu_acceptance_misterx
