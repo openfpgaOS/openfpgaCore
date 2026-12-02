@@ -240,10 +240,24 @@ localparam GPU_WQ_DEPTH = GPU_WRITE_QUEUE_DEPTH;
 localparam GPU_WQ_HIGH_WATERMARK = GPU_WQ_DEPTH - 2;
 localparam GPU_WQ_PTR_W = $clog2(GPU_WQ_DEPTH);
 
+`ifdef INCLUDE_SDRAM_WQ_MLAB
+(* ramstyle = "MLAB, no_rw_check" *) reg [31:0] gpu_wq_addr [0:GPU_WQ_DEPTH-1];
+// A valid downstream W reads an occupied entry; enqueue writes the free tail.
+// Entries retire only on B, and a full queue blocks enqueue. These addresses
+// therefore cannot alias while WVALID is asserted. Ignoring an invalid read
+// during a write permits MLAB inference without changing queue depth/latency.
+(* ramstyle = "MLAB, no_rw_check" *) reg [31:0] gpu_wq_data [0:GPU_WQ_DEPTH-1];
+(* ramstyle = "MLAB, no_rw_check" *) reg [3:0]  gpu_wq_strb [0:GPU_WQ_DEPTH-1];
+(* ramstyle = "MLAB, no_rw_check" *) reg        gpu_wq_last [0:GPU_WQ_DEPTH-1];
+// Full-strobe flags are fixed at enqueue, so the run scan reads one flag
+// vector instead of eight strobe ports (which would defeat MLAB inference).
+reg [GPU_WQ_DEPTH-1:0] gpu_wq_full_strobe;
+`else
 reg [31:0] gpu_wq_addr [0:GPU_WQ_DEPTH-1];
 reg [31:0] gpu_wq_data [0:GPU_WQ_DEPTH-1];
 reg [3:0]  gpu_wq_strb [0:GPU_WQ_DEPTH-1];
 reg        gpu_wq_last [0:GPU_WQ_DEPTH-1];
+`endif
 reg [GPU_WQ_PTR_W-1:0] gpu_wq_rd_ptr;
 reg [GPU_WQ_PTR_W-1:0] gpu_wq_wr_ptr;
 reg [GPU_WQ_PTR_W:0] gpu_wq_count;
@@ -302,6 +316,16 @@ wire [GPU_WQ_PTR_W-1:0] gwq_p7 = gpu_wq_rd_ptr + 3'd7;
 // chainK: entries 0..K are all present and full-strobe, with no WLAST strictly
 // before K — i.e. entries 0..K-1 are non-last (so the run never crosses an AW
 // boundary; it stops AT the first WLAST entry, including it).
+`ifdef INCLUDE_SDRAM_WQ_MLAB
+wire gwq_f0 = GPU_WQ_MASKED_MERGE || gpu_wq_full_strobe[gwq_p0];
+wire gwq_f1 = GPU_WQ_MASKED_MERGE || gpu_wq_full_strobe[gwq_p1];
+wire gwq_f2 = GPU_WQ_MASKED_MERGE || gpu_wq_full_strobe[gwq_p2];
+wire gwq_f3 = GPU_WQ_MASKED_MERGE || gpu_wq_full_strobe[gwq_p3];
+wire gwq_f4 = GPU_WQ_MASKED_MERGE || gpu_wq_full_strobe[gwq_p4];
+wire gwq_f5 = GPU_WQ_MASKED_MERGE || gpu_wq_full_strobe[gwq_p5];
+wire gwq_f6 = GPU_WQ_MASKED_MERGE || gpu_wq_full_strobe[gwq_p6];
+wire gwq_f7 = GPU_WQ_MASKED_MERGE || gpu_wq_full_strobe[gwq_p7];
+`else
 wire gwq_f0 = GPU_WQ_MASKED_MERGE || (gpu_wq_strb[gwq_p0] == 4'hF);
 wire gwq_f1 = GPU_WQ_MASKED_MERGE || (gpu_wq_strb[gwq_p1] == 4'hF);
 wire gwq_f2 = GPU_WQ_MASKED_MERGE || (gpu_wq_strb[gwq_p2] == 4'hF);
@@ -310,6 +334,7 @@ wire gwq_f4 = GPU_WQ_MASKED_MERGE || (gpu_wq_strb[gwq_p4] == 4'hF);
 wire gwq_f5 = GPU_WQ_MASKED_MERGE || (gpu_wq_strb[gwq_p5] == 4'hF);
 wire gwq_f6 = GPU_WQ_MASKED_MERGE || (gpu_wq_strb[gwq_p6] == 4'hF);
 wire gwq_f7 = GPU_WQ_MASKED_MERGE || (gpu_wq_strb[gwq_p7] == 4'hF);
+`endif
 wire gwq_fs0 = gwq_f0;
 wire gwq_c1 = gwq_fs0 && (gpu_wq_count >= 4'd2) && !gpu_wq_last[gwq_p0] && gwq_f1;
 wire gwq_c2 = gwq_c1  && (gpu_wq_count >= 4'd3) && !gpu_wq_last[gwq_p1] && gwq_f2;
@@ -469,6 +494,9 @@ always @(posedge clk or posedge reset) begin
             gpu_wq_addr[gpu_wq_wr_ptr] <= m0w_addr;
             gpu_wq_data[gpu_wq_wr_ptr] <= m0_wdata;
             gpu_wq_strb[gpu_wq_wr_ptr] <= m0_wstrb;
+`ifdef INCLUDE_SDRAM_WQ_MLAB
+            gpu_wq_full_strobe[gpu_wq_wr_ptr] <= (m0_wstrb == 4'hF);
+`endif
             gpu_wq_last[gpu_wq_wr_ptr] <= m0_w_post_last;
             gpu_wq_wr_ptr <= gpu_wq_wr_ptr + 1'b1;
             if (m0_w_post_last) begin

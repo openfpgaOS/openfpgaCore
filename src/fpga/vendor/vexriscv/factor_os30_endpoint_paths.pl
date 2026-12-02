@@ -12,8 +12,20 @@ open my $in,'<:raw',$path or die "$path: $!\n";
 my $source=do {local $/; <$in>}; close $in;
 my $before='3bbe3886be4edceb73b4e338314ee22c6f0777b9197689ba184d5c14d85cba96';
 my $after='6f50382aa82e6684551756e6c2473492d0bd915a0c94b2aeae9ac4a47e62dec4';
-exit 0 if sha256_hex($source) eq $after;
-sha256_hex($source) eq $before or die "Unqualified os30 endpoint-control input; retaining prior output\n";
+# Single-cycle-shift profile (configs/os30.cfg RELAXED_SHIFT=0): the same
+# blocks, qualified separately on that elaboration's exact bytes.
+my $before_ss='97c0ac7f832eea440311d9b6091963d57fb2e11f90480a315c55704fc16ccbed';
+my $after_ss='07882587dbe1c23fe4fa700076e257a0a13f5774aecc9fe5e6215341cd176d94';
+# Single-cycle-shift + early-BTB profile (configs/os30.cfg RELAXED_SHIFT=0,
+# RELAXED_BTB=0): the same blocks, qualified on that elaboration's bytes.
+my $before_sb='4abe06bba08841cd65fb9fa8870a16c50dc7fbade0c1e10ca6aee74d442c66fd';
+my $after_sb='8d7d38c8a729cc59e364aee783ae026e91fe0f49be972a0301ee5ea766705a55';
+exit 0 if sha256_hex($source) eq $after || sha256_hex($source) eq $after_ss ||
+    sha256_hex($source) eq $after_sb;
+my $sb=sha256_hex($source) eq $before_sb;
+# The IntFormatPlugin stage renumbering below applies to both shift profiles.
+my $ss=sha256_hex($source) eq $before_ss || $sb;
+$ss || sha256_hex($source) eq $before or die "Unqualified os30 endpoint-control input; retaining prior output\n";
 {
  my $old=<<'HUNK0OLD';
   assign when_AlignerPlugin_l256 = ((fetch_logic_ctrls_3_down_isValid && fetch_logic_ctrls_3_down_isReady) && (! fetch_logic_ctrls_3_down_isCancel));
@@ -124,12 +136,17 @@ HUNK3OLD
   (* keep *) wire [12:0] os30_gshare_hash_hit = {os30_gshare_pc_hit[2],os30_gshare_pc_hit[3],os30_gshare_pc_hit[4],os30_gshare_pc_hit[5],os30_gshare_pc_hit[6],os30_gshare_pc_hit[7],os30_gshare_pc_hit[8],os30_gshare_pc_hit[9],os30_gshare_pc_hit[10],os30_gshare_pc_hit[11],os30_gshare_pc_hit[12],os30_gshare_pc_hit[13],os30_gshare_pc_hit[14]} ^ {1'b0,os30_gshare_hist_hit};
   assign fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH = HistoryPlugin_logic_onFetch_ports_0_valid ? os30_gshare_hash_hit : os30_gshare_hash_miss;
 HUNK3NEW
+ # RELAXED_BTB=0 reads the BTB in fetch stage 1 (relaxed: stage 2). Its
+ # apply/history/PC-port logic is otherwise identical, and the PC selection
+ # keeps trap > branch > BTB > sequential priority (the BTB target is muxed
+ # late, after the one-hot of the other three), so the same cofactoring holds.
+ if($sb){ s/fetch_logic_ctrls_2_down_(BtbPlugin_|Prediction_BRANCH_HISTORY)/fetch_logic_ctrls_1_down_$1/g for $old,$new; }
 
  my $count=()=$source=~/\Q$old\E/g;
  $count==1 or die "Expected one qualified control-path block\n";
  $source=~s/\Q$old\E/$new/;
 }
-sha256_hex($source) eq $after or die "Unexpected transformed endpoint-control hash\n";
+sha256_hex($source) eq ($sb ? $after_sb : $ss ? $after_ss : $after) or die "Unexpected transformed endpoint-control hash\n";
 my ($out,$temporary)=tempfile($path.'.XXXXXX',UNLINK=>0);
 binmode $out; print {$out} $source or die "$temporary: $!\n";
 close $out or die "$temporary: $!\n";

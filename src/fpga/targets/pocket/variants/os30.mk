@@ -177,11 +177,15 @@ DEFS := INCLUDE_VERT_TRI INCLUDE_DIRECT_COLOR INCLUDE_COMBINE INCLUDE_Z_BURST \
 # aggregate GPU throughput +8.38% quiet, +7.85% scanout/audio, +4.82% with
 # added CPU reads. These are replay measurements, not whole-game FPS.
 # Seed 2: 17,023 ALMs (+30), 306 M10Ks (unchanged), setup -1.190 ns;
-# minimum main-clock Fmax 89.37 MHz (baseline 91.73). Timing regresses,
-# so keep this disabled in normal builds pending further timing work.
-# make build VARIANT=os30 OS30_DEPTH_PREFETCH=1 JOB=os30-depth-prefetch
+# minimum main-clock Fmax 89.37 MHz (baseline 91.73) at the time; that
+# campaign kept it disabled pending further timing work.
 # See tools/experiments/os30_depth_prefetch_20261002 and the corresponding
 # docs/measurements campaign for exact tests and the experimental bitstream.
+# 2026-11-22: on by default (OS30_DEPTH_PREFETCH=0 turns it off).  With the
+# raw-load engine excluded, early BTB and single-cycle shifts it passed the
+# 93-check os30 acceptance (quiet/delayed/gapped) on os30's own sources and
+# the saved-seed timing rule (see the seed note at the end of this file).
+OS30_DEPTH_PREFETCH ?= 1
 ifeq ($(OS30_DEPTH_PREFETCH),1)
 DEFS += INCLUDE_Z_PREFETCH
 endif
@@ -214,5 +218,34 @@ ifeq ($(OS30_SDRAM166),1)
 DEFS += INCLUDE_OS30_SDRAM166
 endif
 
+# SM64 LOD5 raw-LOAD engine (geometry_load_alias -> geometry_raw_load, register
+# window 0x4B000000, ID 0x4C4F4405 "LOD5"), added unconditionally in 60e0e2b.
+# Only SM64 uses it; Quake2 and the SDK demos never touch the window, and SM64
+# falls back to its CPU vertex path when the ID reads anything else
+# (gfx_pc.c load_alias_vertex, gfx_gpu.c CRAM vertex arena).  Plain os30 omits
+# it (EXCLUDE_OS30_RAW_LOAD: the window reads 0, the CPU alias bridge stays);
+# OS30_SM64=1 keeps it for an SM64 build.  That is a different netlist from
+# plain os30 (about +930 ALMs, 1,840-1,848 of 1,848 LABs), so it does not use
+# seeds/os30.seed; its known-good seed with this configuration is 5 (6 seeds
+# tried: setup -1.050 ns, worst hold +0.094 ns, 16,976 ALMs, 303 M10K):
+#   make -o bootloader build VARIANT=os30 OS30_SM64=1 SEED=5 JOB=os30-sm64
+ifneq ($(OS30_SM64),1)
+DEFS += EXCLUDE_OS30_RAW_LOAD
+endif
+
+# Behaviour-identical area options (from the Half-Life profile): the GPU write
+# queue in the SDRAM arbiter and the CPU posted-write FIFO in os30 cpu_system
+# infer MLAB instead of registers.  Same entries, depth and latency; payload is
+# never read while its slot is being written (see the RTL comments).
+DEFS += INCLUDE_SDRAM_WQ_MLAB INCLUDE_CPU_WRQ_MLAB
+
 # Exact compact-v7 same-triangle span lookahead (private integration candidate).
 DEFS += INCLUDE_SPAN_LOOKAHEAD
+
+# Saved seed (seeds/os30.seed), 2026-11-22: 8, for single-cycle shifts + early
+# BTB (configs/os30.cfg), raw-load engine excluded, MLAB write queues and depth
+# prefetch.  Seeds 1-12 at the configured 100 MHz: seed 8 setup -0.364 ns
+# (restricted Fmax 96.49 MHz, main-clock TNS -6.99 ns), worst hold +0.025 ns,
+# SDRAM DQ read class +5.19 ns; 16,043 ALMs, 1,806 LABs, 298 M10K, 42 DSP.
+# Next best: seed 11 -0.722 ns (hold +0.038).  Seed 6 fails hold and is vetoed.
+# Timing is not closed at 100 MHz.

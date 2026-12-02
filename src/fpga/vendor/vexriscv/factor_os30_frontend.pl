@@ -12,8 +12,20 @@ open my $in,'<:raw',$path or die "$path: $!\n";
 my $source=do {local $/; <$in>}; close $in;
 my $before='668f2c0c2e351c730ad4ccedf314408a7e5f37e5ab799d8327d9724f8be08c6e';
 my $after='aecbd7d8f63675333909df756c072b767bab269d29188190f80cfb3cde376295';
-exit 0 if sha256_hex($source) eq $after;
-sha256_hex($source) eq $before or die "Unqualified os30 frontend input; retaining prior output\n";
+# Single-cycle-shift profile (configs/os30.cfg RELAXED_SHIFT=0): the same
+# blocks, qualified separately on that elaboration's exact bytes.
+my $before_ss='6d5d2e87d0ac258eb660fbe50a5b451431d0557af8022f43f862fcbe38a7f2c2';
+my $after_ss='c08778c7722c0d1e59f6b95daf472a5388a0062707d34f1a6af6572a3f4bad95';
+# Single-cycle-shift + early-BTB profile (configs/os30.cfg RELAXED_SHIFT=0,
+# RELAXED_BTB=0): the same blocks, qualified on that elaboration's bytes.
+my $before_sb='8a02a50ad5a84aed5e7783ef79af423e479549a8abe1ae2f6e36290d9f45c807';
+my $after_sb='fd56e4acca843a24229f4b2a45e1e61eb993daeed96f28e1ab8dae28c429c8af';
+exit 0 if sha256_hex($source) eq $after || sha256_hex($source) eq $after_ss ||
+    sha256_hex($source) eq $after_sb;
+my $sb=sha256_hex($source) eq $before_sb;
+# The IntFormatPlugin stage renumbering below applies to both shift profiles.
+my $ss=sha256_hex($source) eq $before_ss || $sb;
+$ss || sha256_hex($source) eq $before or die "Unqualified os30 frontend input; retaining prior output\n";
 {
  my $old=<<'OLD2';
   assign AlignerPlugin_logic_buffer_usedMask = (AlignerPlugin_logic_extractors_0_valid ? AlignerPlugin_logic_extractors_0_usageMask : 4'b0000);
@@ -58,6 +70,10 @@ INTWBOLD
   // on DATA. Architectural wb/write-valid, commit and cancellation are unchanged.
   assign lane0_integer_WriteBackPlugin_logic_stages_2_muxed = (execute_ctrl4_up_LANE_SEL_lane0 ? lane0_IntFormatPlugin_logic_stages_2_wb_payload : 32'h0);
 INTWBNEW
+ # RELAXED_SHIFT=0 renumbers SpinalHDL's IntFormatPlugin stages: the ctrl4
+ # load/mul/f2i formatter is emitted as stages_1 instead of stages_2. Its
+ # emitted lines are otherwise byte-identical, so the same factoring applies.
+ if($ss){ s/IntFormatPlugin_logic_stages_2_/IntFormatPlugin_logic_stages_1_/g for $old,$new; }
  my $count=()=$source=~/\Q$old\E/g;
  $count==1 or die "Expected one qualified registered-profile block
 ";
@@ -82,7 +98,7 @@ RS2NEW
 ";
  $source=~s/\Q$old\E/$new/;
 }
-sha256_hex($source) eq $after or die "Unexpected transformed frontend hash\n";
+sha256_hex($source) eq ($sb ? $after_sb : $ss ? $after_ss : $after) or die "Unexpected transformed frontend hash\n";
 my ($out,$temporary)=tempfile($path.'.XXXXXX',UNLINK=>0);
 binmode $out; print {$out} $source or die "$temporary: $!\n";
 close $out or die "$temporary: $!\n";

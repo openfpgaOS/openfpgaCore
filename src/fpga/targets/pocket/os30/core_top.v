@@ -2625,6 +2625,20 @@ assign video_hs = vidout_hs;
     wire geometry_cpu_sdram_wlast;
     wire geometry_cpu_sdram_bvalid;
     wire [1:0] geometry_cpu_sdram_bresp;
+`ifdef EXCLUDE_OS30_RAW_LOAD
+    // Command-stream geometry users (Quake2, Half-Life) omit the separate
+    // SM64 raw-LOAD engine; its register window reads zero (no LOAD ABI).
+    // The CPU alias bridge and its normal SDRAM forwarding path remain.
+    assign geometry_reg_rdata = 32'd0;
+    assign geometry_arvalid = 1'b0;
+    assign geometry_araddr = 32'd0;
+    assign geometry_arlen = 8'd0;
+    assign geometry_rready = 1'b1;
+    assign geometry_view_data = 32'd0;
+    assign geometry_view_block = 1'b0;
+    assign geometry_view_valid = 1'b0;
+    assign geometry_view_count = 6'd0;
+`else
     geometry_load_alias geometry_load (
         .clk(clk_cpu),.reset(geometry_reset),
         .reg_wr(geometry_reg_wr),.reg_addr(geometry_reg_addr),
@@ -2635,6 +2649,7 @@ assign video_hs = vidout_hs;
         .view_active(geometry_view_active),.view_block(geometry_view_block),
         .view_valid(geometry_view_valid),.view_count(geometry_view_count)
     );
+`endif
     geometry_bram_alias geometry_alias (
         .clk(clk_cpu),.reset(geometry_reset),.cpu_reset(!reset_n_cpu_core),
         .s_arvalid(cpu_sdram_bus_arvalid),.m_arvalid(geometry_cpu_sdram_arvalid),

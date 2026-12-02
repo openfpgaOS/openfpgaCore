@@ -12,8 +12,20 @@ open my $in,'<:raw',$path or die "$path: $!\n";
 my $source=do {local $/; <$in>}; close $in;
 my $before='878e6978d7bceb10c9c5323c983c025f32eff2fdde4e24369c4e114d7edf230e';
 my $after='3bbe3886be4edceb73b4e338314ee22c6f0777b9197689ba184d5c14d85cba96';
-exit 0 if sha256_hex($source) eq $after;
-sha256_hex($source) eq $before or die "Unqualified os30 parallel-control input; retaining prior output\n";
+# Single-cycle-shift profile (configs/os30.cfg RELAXED_SHIFT=0): the same
+# blocks, qualified separately on that elaboration's exact bytes.
+my $before_ss='df9fda49ae240789718359ba8970a69770c94aa7b7e327256fcf84d3f1d6a47d';
+my $after_ss='97c0ac7f832eea440311d9b6091963d57fb2e11f90480a315c55704fc16ccbed';
+# Single-cycle-shift + early-BTB profile (configs/os30.cfg RELAXED_SHIFT=0,
+# RELAXED_BTB=0): the same blocks, qualified on that elaboration's bytes.
+my $before_sb='76d19fc87944cf268e0773e48efd5d2b1754d2bec594d3d987103ede82622aa7';
+my $after_sb='4abe06bba08841cd65fb9fa8870a16c50dc7fbade0c1e10ca6aee74d442c66fd';
+exit 0 if sha256_hex($source) eq $after || sha256_hex($source) eq $after_ss ||
+    sha256_hex($source) eq $after_sb;
+my $sb=sha256_hex($source) eq $before_sb;
+# The IntFormatPlugin stage renumbering below applies to both shift profiles.
+my $ss=sha256_hex($source) eq $before_ss || $sb;
+$ss || sha256_hex($source) eq $before or die "Unqualified os30 parallel-control input; retaining prior output\n";
 {
  my $old=<<'HUNK0OLD';
   always @(*) begin
@@ -263,7 +275,7 @@ HUNK6NEW
  $count==1 or die "Expected one qualified control-path block\n";
  $source=~s/\Q$old\E/$new/;
 }
-sha256_hex($source) eq $after or die "Unexpected transformed parallel-control hash\n";
+sha256_hex($source) eq ($sb ? $after_sb : $ss ? $after_ss : $after) or die "Unexpected transformed parallel-control hash\n";
 my ($out,$temporary)=tempfile($path.'.XXXXXX',UNLINK=>0);
 binmode $out; print {$out} $source or die "$temporary: $!\n";
 close $out or die "$temporary: $!\n";

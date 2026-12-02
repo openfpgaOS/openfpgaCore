@@ -12,8 +12,20 @@ open my $in,'<:raw',$path or die "$path: $!\n";
 my $source=do {local $/; <$in>}; close $in;
 my $before='82b7e440177b195cbe84f5679c7e88c44b5df2aae004f798c63b4adc3b926534';
 my $after='878e6978d7bceb10c9c5323c983c025f32eff2fdde4e24369c4e114d7edf230e';
-exit 0 if sha256_hex($source) eq $after;
-sha256_hex($source) eq $before or die "Unqualified os30 control-path input; retaining prior output\n";
+# Single-cycle-shift profile (configs/os30.cfg RELAXED_SHIFT=0): the same
+# blocks, qualified separately on that elaboration's exact bytes.
+my $before_ss='ff88e937d0b6c63f163bad3395e3a92933bb2d0016b03e536d3c53f5b33a0068';
+my $after_ss='df9fda49ae240789718359ba8970a69770c94aa7b7e327256fcf84d3f1d6a47d';
+# Single-cycle-shift + early-BTB profile (configs/os30.cfg RELAXED_SHIFT=0,
+# RELAXED_BTB=0): the same blocks, qualified on that elaboration's bytes.
+my $before_sb='cbd12320046a2094de0164a5fe619812d72ba72c3752e08673c5a1c4e4935f8d';
+my $after_sb='76d19fc87944cf268e0773e48efd5d2b1754d2bec594d3d987103ede82622aa7';
+exit 0 if sha256_hex($source) eq $after || sha256_hex($source) eq $after_ss ||
+    sha256_hex($source) eq $after_sb;
+my $sb=sha256_hex($source) eq $before_sb;
+# The IntFormatPlugin stage renumbering below applies to both shift profiles.
+my $ss=sha256_hex($source) eq $before_ss || $sb;
+$ss || sha256_hex($source) eq $before or die "Unqualified os30 control-path input; retaining prior output\n";
 {
  my $old=<<'HUNK0OLD';
   assign execute_ctrl2_down_early0_BranchPlugin_logic_alu_btb_BAD_TARGET_lane0 = (execute_ctrl2_down_Prediction_ALIGNED_JUMPED_PC_lane0 != execute_ctrl2_down_early0_BranchPlugin_pcCalc_PC_TRUE_lane0);
@@ -133,6 +145,10 @@ HUNK1OLD
        {8{os30_load_sign_byte}}),
       ({8{execute_ctrl4_up_LANE_SEL_lane0}} & lane0_IntFormatPlugin_logic_stages_2_raw[7:0])};
 HUNK1NEW
+ # RELAXED_SHIFT=0 renumbers SpinalHDL's IntFormatPlugin stages: the ctrl4
+ # load/mul/f2i formatter is emitted as stages_1 instead of stages_2. Its
+ # emitted lines are otherwise byte-identical, so the same factoring applies.
+ if($ss){ s/IntFormatPlugin_logic_stages_2_/IntFormatPlugin_logic_stages_1_/g for $old,$new; }
 
  my $count=()=$source=~/\Q$old\E/g;
  $count==1 or die "Expected one qualified control-path block\n";
@@ -196,7 +212,7 @@ HUNK4NEW
  $count==1 or die "Expected one qualified control-path block\n";
  $source=~s/\Q$old\E/$new/;
 }
-sha256_hex($source) eq $after or die "Unexpected transformed control-path hash\n";
+sha256_hex($source) eq ($sb ? $after_sb : $ss ? $after_ss : $after) or die "Unexpected transformed control-path hash\n";
 my ($out,$temporary)=tempfile($path.'.XXXXXX',UNLINK=>0);
 binmode $out; print {$out} $source or die "$temporary: $!\n";
 close $out or die "$temporary: $!\n";
