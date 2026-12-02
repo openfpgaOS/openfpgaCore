@@ -23,6 +23,7 @@ about 10 minutes, once).
 make full                    # CPU, bootloader, OS and bitstream (default: pocket)
 make full TARGET=mister      # MiSTer core
 make build VARIANT=os30      # one Pocket variant bitstream (os20, os25, os30)
+make build VARIANT=os30 OS30_HALFLIFE=1   # os30 Half-Life profile (see variants/os30.mk)
 make firmware                # rebuild bootloader + os.bin into the last bitstream
 make sweep VARIANT=os30      # fitter seed search, stored in seeds/<variant>.seed
 make test                    # Verilator RTL tests
