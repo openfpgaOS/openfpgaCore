@@ -16,7 +16,7 @@
 # owned by the host user, and the repo is bind-mounted at the SAME path so
 # generate_vexii.sh's relative paths resolve identically inside the container.
 #
-# Usage: vexii-container.sh <variant>          (os25 | os30 | mister)
+# Usage: vexii-container.sh <config>           (os25 | os30 | os30_c1a | mister)
 set -euo pipefail
 
 VARIANT="${1:?usage: vexii-container.sh <variant>}"

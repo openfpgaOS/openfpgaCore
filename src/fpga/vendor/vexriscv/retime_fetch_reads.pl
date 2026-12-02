@@ -23,6 +23,13 @@ sub replace_once {
 
 sub move_read_enable {
     my ($name, $enable, $data, $width) = @_;
+    if (!defined $width) {
+        # The I$ bank width follows --fetch-l1-mem-data-width-min (64, or 32 on
+        # os30_c1a). Read it from the generated (or already moved) declaration.
+        $source =~ /^  (?:reg|wire) +\[(\d+):0\] +\Q$name\E;$/m
+            or die "Missing generated fetch read register: $name\n";
+        $width = $1 + 1;
+    }
     my $msb = $width - 1;
     my $declaration = "  wire [$msb:0] $name;\n" .
         "  reg [$msb:0] ${name}_raw;\n" .
@@ -44,7 +51,7 @@ sub move_read_enable {
 for my $bank (0, 1) {
     my $stem = "FetchL1Plugin_logic_banks_$bank";
     move_read_enable("${stem}_mem_spinal_port1", "${stem}_read_cmd_valid",
-        "${stem}_mem[${stem}_read_cmd_payload]", 64);
+        "${stem}_mem[${stem}_read_cmd_payload]");
 }
 # The next-line prefetcher (and its PC buffer) only exists with
 # --fetch-l1-hardware-prefetch=nl; when present it must be transformed.
