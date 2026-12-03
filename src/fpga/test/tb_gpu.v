@@ -489,7 +489,13 @@ assign reg_rdata = gpu_reg_rdata_core | ((reg_addr == 4'd5 && busy) ? 32'd1 : 32
 assign gpu_rd_araddr = {6'd0, gpu_cache_m_araddr};
 assign gpu_wr_awaddr = {6'd0, gpu_cache_m_awaddr};
 gpu_color_depth_cache #(
+`ifdef GPU_TB_OS30_CORE
+    // As instantiated in targets/pocket/os30/core_top.v.
+    .ADDR_W(26), .CACHE_ALL(1), .WAYS(2), .SET_BITS(8), .WORD_BITS(4),
+    .REGISTER_READ_LOOKUP(1), .REGISTER_FILL_HAZARD(1), .SPECULATE_WRITE_HOT0(1)
+`else
     .ADDR_W(26), .CACHE_ALL(1), .WAYS(2), .SET_BITS(6), .WORD_BITS(4)
+`endif
 ) gpu_render_cache (
     .clk(clk), .reset_n(reset_n && !gpu_cache_soft_reset), .bus_reset_n(reset_n),
     .range0_lo(26'd0), .range0_hi(26'd0), .range1_lo(26'd0), .range1_hi(26'd0),

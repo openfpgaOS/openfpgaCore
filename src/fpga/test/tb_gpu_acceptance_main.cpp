@@ -5287,7 +5287,8 @@ static void test_flip_no_writes_pulses_immediately() {
 
     int swap_count = 0;
     int swap_idx   = -1;
-    for (int t = 0; t < 1000; t++) {
+    // The render cache walks every line slot (1,024 cycles) before a flip.
+    for (int t = 0; t < 4000; t++) {
         tb->eval();
         if (tb->gpu_swap_req) {
             if (swap_count == 0) swap_idx = tb->gpu_swap_idx;
