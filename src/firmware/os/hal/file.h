@@ -201,6 +201,13 @@ int of_file_async_poll(void);
 /* Check if an async read is currently in flight. */
 int of_file_async_busy(void);
 
+/* Pocket/sim only: wait until no async DMA is writing CRAM0, so the caller may
+ * take CRAM0 for the CPU (the bridge's writes are dropped while the CPU owns
+ * it).  Completes the transfer and runs its callback as of_file_async_poll()
+ * does, without consuming the completion that poll reports.  A transfer that
+ * never finishes is failed with OF_ERR_TIMEOUT. */
+void of_file_async_wait_dma(void);
+
 /* App-visible CRAM0 staging memory for async file reads.  This prevents apps
  * from hardcoding CRAM0 addresses while keeping the bridge DMA target in the
  * region the hardware supports. */

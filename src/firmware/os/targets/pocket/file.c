@@ -1115,7 +1115,12 @@ static void async_complete(uint32_t status) {
 
 /* Advance the deferred bounce copy by at most max_bytes (0 = no cap, i.e.
  * finish it).  IRQ-protected: the 1 kHz tick (timer IRQ) and app-context
- * drains both land here.  Finishing the copy fires the app callback. */
+ * drains both land here.  Finishing the copy fires the app callback.
+ *
+ * The bridge may own CRAM0 again by now: closing a save hands it back, and a
+ * sync read does so before async_gate() drains this copy.  Borrow it for the
+ * memcpy.  No DMA can be running meanwhile, since every command issue drains
+ * the copy first. */
 static void async_copy_slice(uint32_t max_bytes) {
     uint32_t irq = file_irq_save();
     if (!async_state.copy_pending) {
@@ -1128,8 +1133,18 @@ static void async_copy_slice(uint32_t max_bytes) {
     if (max_bytes && n > max_bytes)
         n = max_bytes;
 
+    uint32_t owner = CRAM0_MODE;
+    if (owner != CRAM0_MODE_CPU) {
+        CRAM0_MODE = CRAM0_MODE_CPU;
+        for (volatile int s = 0; s < 8; s++) {}
+    }
     memcpy((uint8_t *)async_state.dest + off,
            (const uint8_t *)async_state.dma_dest + off, n);
+    if (owner != CRAM0_MODE_CPU) {
+        fence();
+        CRAM0_MODE = owner;
+        for (volatile int s = 0; s < 8; s++) {}
+    }
     off += n;
     async_state.copy_off = off;
 
@@ -1237,6 +1252,29 @@ void of_file_async_irq_service(void) {
     async_complete(st);
 }
 
+/* Complete the in-flight transfer if the bridge reports it finished.
+ * IRQ-protected: the 1 kHz tick and the data-slot IRQ run the same
+ * completion — without the guard a tick landing between our status
+ * read and W1C write would double-complete. */
+static void async_try_complete(void) {
+    uint32_t irq = file_irq_save();
+    uint32_t st = DS_STATUS;
+    if (st & DS_STATUS_IRQ_PENDING) {
+        DS_STATUS = DS_STATUS_IRQ_PENDING;
+        if (async_state.active && !async_state.copy_pending)
+            async_complete(st);
+        else
+            IRQ_MASK &= ~IRQ_MASK_DATASLOT;
+    } else if (async_state.active && !async_state.copy_pending &&
+               (st & DS_STATUS_DONE) &&
+               ((st & (DS_STATUS_READY | DS_STATUS_WR_IDLE))
+                == (DS_STATUS_READY | DS_STATUS_WR_IDLE))) {
+        DS_STATUS = DS_STATUS_IRQ_PENDING;
+        async_complete(st);
+    }
+    file_irq_restore(irq);
+}
+
 int of_file_async_poll(void) {
     if (async_state.copy_pending)
         async_copy_drain();
@@ -1247,24 +1285,7 @@ int of_file_async_poll(void) {
     }
 
     if (async_state.active) {
-        /* IRQ-protected: the 1 kHz tick and the data-slot IRQ run the same
-         * completion — without the guard a tick landing between our status
-         * read and W1C write would double-complete. */
-        uint32_t irq = file_irq_save();
-        uint32_t st = DS_STATUS;
-        if (st & DS_STATUS_IRQ_PENDING) {
-            DS_STATUS = DS_STATUS_IRQ_PENDING;
-            if (async_state.active && !async_state.copy_pending)
-                async_complete(st);
-            else
-                IRQ_MASK &= ~IRQ_MASK_DATASLOT;
-        } else if ((st & DS_STATUS_DONE) &&
-                   ((st & (DS_STATUS_READY | DS_STATUS_WR_IDLE))
-                    == (DS_STATUS_READY | DS_STATUS_WR_IDLE))) {
-            DS_STATUS = DS_STATUS_IRQ_PENDING;
-            async_complete(st);
-        }
-        file_irq_restore(irq);
+        async_try_complete();
 
         if (async_state.copy_pending)
             async_copy_drain();
@@ -1326,6 +1347,28 @@ void of_file_async_tick(void) {
                        (unsigned)(st & 0xFF));
         IRQ_MASK &= ~IRQ_MASK_DATASLOT;
         async_finalize(OF_ERR_TIMEOUT);
+    }
+}
+
+/* See hal/file.h.  Callers are syscalls, which run with the 1 kHz tick masked,
+ * so this keeps its own copy of the tick's age-out. */
+void of_file_async_wait_dma(void) {
+    uint64_t start = read_cycles();
+
+    while (async_state.active && !async_state.copy_pending) {
+        async_try_complete();
+        if (read_cycles() - start < us_to_cycles(ASYNC_AGE_LIMIT_MS * 1000u))
+            continue;
+
+        uint32_t irq = file_irq_save();
+        if (async_state.active && !async_state.copy_pending) {
+            of_term_printf("[file] async DMA abandoned for a save (st=%02x)\n",
+                           (unsigned)(DS_STATUS & 0xFF));
+            IRQ_MASK &= ~IRQ_MASK_DATASLOT;
+            async_finalize(OF_ERR_TIMEOUT);
+        }
+        file_irq_restore(irq);
+        return;
     }
 }
 

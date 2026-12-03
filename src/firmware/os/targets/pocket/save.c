@@ -186,7 +186,7 @@ void of_save_init(void) {
     cram0_release_to_bridge();
 }
 
-void of_save_begin_cpu(void) {
+static void save_hold_cpu(void) {
     /* Re-assert UNCONDITIONALLY, not just on the 0->1 transition.  The hold
      * count is advisory: file.c re-points CRAM0_MODE directly at several
      * sites (async completion, bridge reads), so between an outer hold and an
@@ -198,6 +198,13 @@ void of_save_begin_cpu(void) {
      * Cost is one register write plus the settle loop. */
     cram0_cpu_hold_count++;
     cram0_acquire_cpu();
+}
+
+void of_save_begin_cpu(void) {
+    /* While an async read is in flight the bridge is writing CRAM0.  Taking
+     * the mux now would silently drop the rest of its data. */
+    of_file_async_wait_dma();
+    save_hold_cpu();
 }
 
 void of_save_end_cpu(void) {
@@ -230,7 +237,9 @@ static void cram0_wipe_words(uint32_t off, uint32_t len) {
 }
 
 void of_save_security_wipe(void) {
-    of_save_begin_cpu();
+    /* Runs from the shutdown interrupt: take CRAM0 at once, there is no point
+     * in waiting for a read nobody will use. */
+    save_hold_cpu();
     fence();
     /* Below the nonvolatile window: the stale boot-time copy of os.bin. */
     cram0_wipe_words(0, OF_TARGET_CRAM0_PRESAVE_OFFSET);
