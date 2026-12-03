@@ -106,6 +106,7 @@ volatile unsigned int __attribute__((section(".bss.boot"))) os_load_crc_retries;
 #define BOOT_GPU_TEX_FLUSH       BOOT_GPU_REG(0x28u)
 #define BOOT_GPU_CTRL_SOFT_RESET (1u << 1)
 #define BOOT_GPU_CTRL_RING_RESET (1u << 2)
+#define BOOT_GPU_STATUS_BUSY     (1u << 0)
 #define BOOT_GPU_STATUS_DMA_BUSY (1u << 2)
 
 #define BOOT_LINK_CTRL_RESET     (1u << 1)
@@ -348,9 +349,17 @@ static void boot_hw_stabilize(void) {
 
     LINK_CTRL = BOOT_LINK_CTRL_RESET;
 
+    /* Let earlier GPU work finish before the soft reset: resetting a GPU with
+     * memory requests in flight can leave the SDRAM arbiter waiting forever
+     * (see of_gpu_init in api/of_gpu.h).  Bounded for a hung GPU. */
+    uint32_t gpu_wait = BOOT_HW_IDLE_TIMEOUT;
+    while (BOOT_GPU_STATUS & BOOT_GPU_STATUS_BUSY) {
+        if (--gpu_wait == 0)
+            break;
+    }
     BOOT_GPU_CTRL = BOOT_GPU_CTRL_SOFT_RESET;
     boot_settle();
-    uint32_t gpu_wait = BOOT_HW_IDLE_TIMEOUT;
+    gpu_wait = BOOT_HW_IDLE_TIMEOUT;
     while (BOOT_GPU_STATUS & BOOT_GPU_STATUS_DMA_BUSY) {
         if (--gpu_wait == 0)
             break;
