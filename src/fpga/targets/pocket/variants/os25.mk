@@ -35,7 +35,16 @@ DEFS := INCLUDE_ANALOGIZER INCLUDE_HW_MIXER INCLUDE_TRANSLUC \
         INCLUDE_SPAN_DEDICATED_MULT INCLUDE_SDRAM_WRITE_PIPE \
         INCLUDE_SDRAM_MASKED_BURSTS INCLUDE_SDRAM_WHOLE_BURSTS \
         INCLUDE_GPU_CMAP_STORE INCLUDE_GPU_TEX_LINE64 \
-        INCLUDE_GPU_SPAN_EARLY_HANDOFF INCLUDE_GPU_SPAN_PREP
+        INCLUDE_GPU_SPAN_EARLY_HANDOFF INCLUDE_GPU_SPAN_PREP \
+        INCLUDE_SDRAM_WQ_MLAB INCLUDE_CPU_WRQ_MLAB GC_ADAPTIVE_ARB \
+        INCLUDE_GPU_CLAMP_PARALLEL INCLUDE_Z_COMPARE_PARALLEL
+
+# GC_ADAPTIVE_ARB: the CPU goes first at the SDRAM arbiter while the GPU command
+# ring is short, but never twice in a row while another master waits. Simulated
+# Doom II demo1 / demo3: -2.7 % / -4.1 % cycles per frame, identical pixels.
+# INCLUDE_SDRAM_WQ_MLAB, INCLUDE_CPU_WRQ_MLAB: the GPU and CPU write queues in
+# MLAB, same depth and latency. INCLUDE_GPU_CLAMP_PARALLEL and
+# INCLUDE_Z_COMPARE_PARALLEL: same results and cycles, shorter compare paths.
 
 # INCLUDE_GPU_SPAN_EARLY_HANDOFF: opaque depth-free parametric (long-form 0x48)
 # records take the compact-lane early record handoff, so the next record's

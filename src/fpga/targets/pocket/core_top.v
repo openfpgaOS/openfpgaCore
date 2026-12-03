@@ -2887,6 +2887,9 @@ assign video_hs = vidout_hs;
         0;
 `endif
     wire arb_s_bcommit;
+`ifdef GC_ADAPTIVE_ARB
+    wire gc_gpu_behind;
+`endif
     axi_sdram_arbiter #(
         .GPU_COMMIT_B(SDRAM_WRITE_PIPE),
         // INCLUDE_SDRAM_MASKED_BURSTS (os25): partial-strobe GPU framebuffer
@@ -2903,6 +2906,9 @@ assign video_hs = vidout_hs;
 `endif
     ) sdram_arb (
         .clk(clk_cpu),
+`ifdef GC_ADAPTIVE_ARB
+        .gpu_behind(gc_gpu_behind),
+`endif
         .reset_n(sdram_cpu_reset_n),
         // M0: GPU (merged read + write)
         .m0_arvalid(gpu_mem_rd_arvalid), .m0_arready(gpu_mem_rd_arready),
@@ -3755,6 +3761,9 @@ gpu_core #(
     .GPU_WRITE_COMBINE(`ifdef INCLUDE_GPU_RENDER_CACHE 0 `else 1 `endif)
 ) gpu (
     .clk(clk_cpu),
+`ifdef GC_ADAPTIVE_ARB
+    .gpu_behind(gc_gpu_behind),
+`endif
     .reset_n(reset_n_cpu_media),
     .gpu_enable(1'b1),
     // AXI4 read master (ring fetch + texture)

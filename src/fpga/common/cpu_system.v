@@ -309,9 +309,15 @@ localparam WR_FIFO_DEPTH = 4;
 localparam WR_PTR_W      = 2;  // log2(WR_FIFO_DEPTH)
 localparam WR_CNT_W      = 3;  // log2(WR_FIFO_DEPTH+1)
 
+`ifdef INCLUDE_CPU_WRQ_MLAB
+(* ramstyle = "MLAB, no_rw_check" *) reg [31:0] wr_addr_mem [0:WR_FIFO_DEPTH-1];
+(* ramstyle = "MLAB, no_rw_check" *) reg [31:0] wr_data_mem [0:WR_FIFO_DEPTH-1];
+(* ramstyle = "MLAB, no_rw_check" *) reg [3:0]  wr_mask_mem [0:WR_FIFO_DEPTH-1];
+`else
 reg [31:0] wr_addr_mem [0:WR_FIFO_DEPTH-1];
 reg [31:0] wr_data_mem [0:WR_FIFO_DEPTH-1];
 reg [3:0]  wr_mask_mem [0:WR_FIFO_DEPTH-1];
+`endif
 // Equality with the preceding queue entry is fixed when an entry is pushed.
 // Cache that comparison once instead of multiplexing and comparing three
 // pairs of 36-bit address/mask values on the AW path. The oldest entry's
@@ -437,9 +443,39 @@ wire [WR_PTR_W-1:0] eff_burst_awlen =
     lsu_aw_sent ? burst_awlen : presented_awlen;
 wire                w_is_last = (burst_w_idx == eff_burst_awlen);
 
+`ifdef INCLUDE_CPU_WRQ_MLAB
+// Payload reset is unnecessary: count/head validity masks empty entries.
+// Valid W reads occupied entries, enqueue writes the unoccupied tail; full
+// blocks enqueue, so no valid same-address read/write can occur.
+always @(posedge clk) begin
+    if (!reset && wr_push)
+        wr_data_mem[wr_tail] <= lsu_cmd_data;
+end
+
+// Valid head/W reads cannot alias the free tail. Empty-head metadata is
+// ignored; each non-head match flag is computed against the prior push,
+// held in registers instead of a second (tail-1) read port.
+always @(posedge clk) begin
+    if (!reset && wr_push) begin
+        wr_addr_mem[wr_tail] <= lsu_cmd_addr;
+        wr_mask_mem[wr_tail] <= lsu_cmd_mask;
+    end
+end
+
+// Write FIFO push/pop and burst tracking.
+reg [31:0] wr_previous_addr;
+reg [3:0] wr_previous_mask;
+always @(posedge clk) begin
+    if (!reset && wr_push) begin
+        wr_previous_addr <= lsu_cmd_addr;
+        wr_previous_mask <= lsu_cmd_mask;
+    end
+end
+`else
 // Write FIFO push/pop and burst tracking.
 integer wi;
 wire [WR_PTR_W-1:0] wr_previous = wr_tail - 2'd1;
+`endif
 always @(posedge clk or posedge reset) begin
     if (reset) begin
         wr_head     <= {WR_PTR_W{1'b0}};
@@ -452,19 +488,27 @@ always @(posedge clk or posedge reset) begin
         burst_w_idx <= {WR_PTR_W{1'b0}};
         awlen_held <= 1'b0;
         held_awlen <= 0;
+`ifndef INCLUDE_CPU_WRQ_MLAB
         for (wi = 0; wi < WR_FIFO_DEPTH; wi = wi + 1) begin
             wr_addr_mem[wi] <= 32'b0;
             wr_data_mem[wi] <= 32'b0;
             wr_mask_mem[wi] <= 4'b0;
         end
+`endif
     end else begin
         if (wr_push) begin
+`ifdef INCLUDE_CPU_WRQ_MLAB
+            wr_matches_prev[wr_tail] <=
+                (lsu_cmd_addr == wr_previous_addr) &&
+                (lsu_cmd_mask == wr_previous_mask);
+`else
             wr_matches_prev[wr_tail] <=
                 (lsu_cmd_addr == wr_addr_mem[wr_previous]) &&
                 (lsu_cmd_mask == wr_mask_mem[wr_previous]);
             wr_addr_mem[wr_tail] <= lsu_cmd_addr;
             wr_data_mem[wr_tail] <= lsu_cmd_data;
             wr_mask_mem[wr_tail] <= lsu_cmd_mask;
+`endif
             wr_tail              <= wr_tail + {{(WR_PTR_W-1){1'b0}}, 1'b1};
         end
 

@@ -368,6 +368,10 @@ module gpu_core #(
     output reg  [1:0]  gpu_swap_idx,
 
     input  wire        slave_swap_pending,    // CMD_FLIP backpressure from display slave
+`ifdef GC_ADAPTIVE_ARB
+    // High while the command ring is long: GPU priority; low: CPU priority.
+    output reg         gpu_behind,
+`endif
 `ifdef INCLUDE_GPU_RENDER_CACHE
     // Render cache barrier (gpu_color_depth_cache between the m_rd/m_wr ports
     // and the arbiter): fences, flips and clears wait for memory_barrier_done
@@ -580,6 +584,18 @@ wire cpu_ring_req = INCLUDE_CPU_RING && cpu_ring_mode && reg_wr
                   && (reg_addr == 4'd1) && active;
 wire [11:0] cpu_ring_next = ring_wr_addr + 12'd1;
 wire cpu_ring_full = (cpu_ring_next == upload_rdptr);
+`ifdef GC_ADAPTIVE_ARB
+wire [11:0] gc_ring_used = ring_wr_addr - upload_rdptr;
+`ifndef GC_BEHIND_SET
+`define GC_BEHIND_SET   12'd3072
+`define GC_BEHIND_CLEAR 12'd2048
+`endif
+always @(posedge clk) begin
+    if (!reset_n || soft_reset || ring_reset) gpu_behind <= 1'b0;
+    else if (gc_ring_used > `GC_BEHIND_SET) gpu_behind <= 1'b1;
+    else if (gc_ring_used < `GC_BEHIND_CLEAR) gpu_behind <= 1'b0;
+end
+`endif
 wire cpu_ring_write = cpu_ring_req && !cpu_ring_full && !dma_busy;
 
 // Canonical altsyncram-inferable single-port write to ring_bram.  Commands are

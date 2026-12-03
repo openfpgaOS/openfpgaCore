@@ -123,6 +123,8 @@ FETCH_READ_HOLD=0        # Preserve stalled reads using a registered selector.
 ALIGNER_PC_HOLD=0        # Preserve the buffered PC with a registered enable.
 FETCH_READY_FACTOR=0     # Factor the late dispatch hazard out of fetch control.
 FPU_MATCH_REG=0          # Precompute FPU register matches alongside pipeline IDs.
+INT_MATCH_REG=0          # Precompute integer register matches alongside pipeline IDs.
+ALIGNER_BUFFER_HOLD=0    # Register the aligner buffer capture enable (os25 skid front end; not the data word).
 FETCH_PIPELINE_HOLD=0    # Preserve fetch payloads with registered capture selectors.
 OS20_TIMING=0            # Qualified dual-issue frontend and FPU selection rewrites.
 FETCH_L1_PREFETCH=nl     # I$ hardware prefetch: nl (next line) or none.
@@ -369,6 +371,12 @@ if [ "$FETCH_READY_FACTOR" = 1 ]; then
 fi
 if [ "$FPU_MATCH_REG" = 1 ]; then
     perl "$SCRIPT_DIR/retime_fpu_matches.pl" "$OUTPUT"
+fi
+if [ "$INT_MATCH_REG" = 1 ]; then
+    perl "$SCRIPT_DIR/retime_int_matches.pl" "$OUTPUT"
+fi
+if [ "$ALIGNER_BUFFER_HOLD" = 1 ]; then
+    perl "$SCRIPT_DIR/retime_aligner_buffer.pl" "$OUTPUT" meta
 fi
 if [ "$FETCH_PIPELINE_HOLD" = 1 ]; then
     perl "$SCRIPT_DIR/retime_fetch_pipeline.pl" "$OUTPUT"
