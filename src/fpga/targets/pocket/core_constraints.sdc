@@ -225,15 +225,8 @@ if {[get_collection_size $fast_bridge_mem] > 0} {
 # slip / I$-delivered wrong immediates, 2026-07-28); a set_max_delay 4.0
 # proved physically unreachable (IO->LAB route + 0.9 ns clock skew).
 
-# CRAM0 async-mode pin timing (F5, bridge-corruption mitigation 2026-06).
-# cram0_clk is now tied LOW in core_top.v: the chip runs exclusively in
-# async page mode (BCR 0x9D1F, burst_rd tied off) and the CellularRAM spec
-# requires CLK held low for async operation — including during the
-# CRE-controlled BCR write.  The old cram0_clk_pin generated clock
-# (sourced from clk_74a when the pin free-ran) no longer exists, so the
-# set_output_delay/set_input_delay block that referenced it is retired
-# with it; left in place it would only raise unmatched-clock warnings and
-# hide real issues.
+# CRAM0 pin timing.  Builds without INCLUDE_CRAM0_BURST run the chip in async
+# page mode (BCR 0x9D1F); cram0_clk free-runs and no access uses it.
 #
 # The async protocol's setup/hold is met STRUCTURALLY, not by single-cycle
 # pin timing: cram0_phy.sv stretches every ADV#/WE#/OE#/data edge across
@@ -241,10 +234,28 @@ if {[get_collection_size $fast_bridge_mem] > 0} {
 # datasheet minimums plus a +2 ns guardband), and read data is sampled
 # tens of ns after OE# asserts.  Declare the pin paths false so the fitter
 # does not burn effort on a protocol that is cycle-quantized by design.
-# Re-evaluate if sync-burst reads return: restore the generated clock and
-# real IO delays together with the clk_74a drive in core_top.v.
+# INCLUDE_CRAM0_BURST reads are synchronous and get real pin timing instead.
+set cram0_burst 0
+foreach_in_collection assignment [get_all_global_assignments -name VERILOG_MACRO] {
+    if {[lindex $assignment 2] eq "INCLUDE_CRAM0_BURST"} { set cram0_burst 1 }
+}
+if {$cram0_burst} {
+    # The CRAM1 controller and PHY on clk_74a. Same chip, same edges and same
+    # budgets as the cram1 block below, 13.47 ns period.
+    create_generated_clock -name cram0_clk_pin \
+        -source [get_ports clk_74a] [get_ports cram0_clk]
+    set_input_delay -clock cram0_clk_pin -max 7.6 [get_ports {cram0_dq[*] cram0_wait}]
+    set_input_delay -clock cram0_clk_pin -min 1.8 [get_ports {cram0_dq[*] cram0_wait}]
+    set_multicycle_path -setup -end -from [get_ports {cram0_dq[*] cram0_wait}] 2
+    set_multicycle_path -hold -end -from [get_ports {cram0_dq[*] cram0_wait}] 1
+    set_output_delay -clock cram0_clk_pin -max 3.6 \
+        [get_ports {cram0_a[*] cram0_dq[*] cram0_adv_n cram0_ce0_n cram0_ce1_n cram0_oe_n cram0_we_n cram0_cre cram0_ub_n cram0_lb_n}]
+    set_output_delay -clock cram0_clk_pin -min -2.2 \
+        [get_ports {cram0_a[*] cram0_dq[*] cram0_adv_n cram0_ce0_n cram0_ce1_n cram0_oe_n cram0_we_n cram0_cre cram0_ub_n cram0_lb_n}]
+} else {
 set_false_path -to [get_ports {cram0_a[*] cram0_dq[*] cram0_adv_n cram0_cre cram0_ce0_n cram0_ce1_n cram0_oe_n cram0_we_n cram0_ub_n cram0_lb_n cram0_clk}]
 set_false_path -from [get_ports {cram0_dq[*] cram0_wait}]
+}
 
 # CRAM1 fast textures use synchronous burst reads on INCLUDE_TEX_MEM builds.
 # AS1C8M16PL-70BIN, Tables 5/14: variable latency code 4 supports 133 MHz.

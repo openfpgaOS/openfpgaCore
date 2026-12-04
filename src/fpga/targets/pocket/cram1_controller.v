@@ -1,4 +1,5 @@
 // CRAM1 Controller — 32-bit word interface on a single 16-bit PSRAM chip
+// (INCLUDE_CRAM0_BURST builds use a second instance for CRAM0, on clk_74a)
 //
 // READ PATHS — both go through the chip's sync-burst engine because
 // the CRAM0 history (project note: cram_async_in_sync_bcr) proved
@@ -23,6 +24,9 @@
 `default_nettype none
 
 module cram1_controller #(
+`ifdef INCLUDE_CRAM0_BURST
+    parameter WE_AFTER_ADDRESS = 0,    // see cram1_phy.sv
+`endif
     parameter CLOCK_SPEED = 74.25
 ) (
     input wire clk,
@@ -169,6 +173,9 @@ wire [21:0] addr_lo = {latched_addr[20:0], 1'b0};
 wire [21:0] addr_hi = {latched_addr[20:0], 1'b1};
 
 cram1_phy #(
+`ifdef INCLUDE_CRAM0_BURST
+    .WE_AFTER_ADDRESS(WE_AFTER_ADDRESS),
+`endif
     .CLOCK_SPEED(CLOCK_SPEED)
 ) phy (
     .clk(clk),

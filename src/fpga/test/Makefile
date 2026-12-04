@@ -644,6 +644,28 @@ gpu-math:
 lsu-coalescer-proof:
 	python3 ../../../tools/check_lsu_coalescer.py
 
+# CRAM0 (file loading, saves): the CRAM0 path of os30/core_top.v as it is, with
+# and without burst reads, against the pin-level chip model.  Refresh delays 0
+# and 4 for the burst build.  CRAM0_ROUNDS=20000 is the long run.
+.PHONY: cram0-burst cram0-async
+CRAM0_ROUNDS ?= 1000
+CRAM0_TB_SRCS = tb_cram0_burst.v $(TARGET_DIR)/cram0_cdc.v $(TARGET_DIR)/cram0_cdc_burst.v \
+	$(TARGET_DIR)/cram0_controller.v $(TARGET_DIR)/third_party/cram0_phy.sv \
+	$(TARGET_DIR)/cram1_controller.v $(TARGET_DIR)/cram1_phy.sv cram_chip_model.v altddio_out_stub.v
+cram0-burst: obj_dir_cram0_burst0/Vtb_cram0_burst obj_dir_cram0_burst4/Vtb_cram0_burst
+	./obj_dir_cram0_burst0/Vtb_cram0_burst $(CRAM0_ROUNDS)
+	./obj_dir_cram0_burst4/Vtb_cram0_burst $(CRAM0_ROUNDS)
+cram0-async: obj_dir_cram0_async/Vtb_cram0_burst
+	./obj_dir_cram0_async/Vtb_cram0_burst $(CRAM0_ROUNDS)
+obj_dir_cram0_burst0/Vtb_cram0_burst: CRAM0_TB_FLAGS = +define+INCLUDE_CRAM0_BURST -GREFRESH=0
+obj_dir_cram0_burst4/Vtb_cram0_burst: CRAM0_TB_FLAGS = +define+INCLUDE_CRAM0_BURST -GREFRESH=4
+obj_dir_cram0_%/Vtb_cram0_burst: $(CRAM0_TB_SRCS) $(TARGET_DIR)/os30/core_top.v tb_cram0_burst_main.cpp tb_cram0_burst_section.py
+	@mkdir -p $(@D)
+	python3 tb_cram0_burst_section.py $(TARGET_DIR)/os30/core_top.v $(@D)
+	$(VERILATOR) --cc --exe --build -O3 --x-initial unique -Wno-fatal -Wno-lint -Wno-MULTIDRIVEN \
+		$(CRAM0_TB_FLAGS) --top-module tb_cram0_burst --Mdir $(@D) -I$(@D) -I$(TARGET_DIR) -I$(COMMON_DIR) -I. \
+		$(CRAM0_TB_SRCS) $(@D)/fifo.v tb_cram0_burst_main.cpp
+
 .PHONY: lsu-shim
 lsu-shim: obj_dir_lsu_shim/Vlsu_axi_shim
 	./obj_dir_lsu_shim/Vlsu_axi_shim

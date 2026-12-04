@@ -75,8 +75,8 @@ end
 
 // Memory: 2 banks, 20-bit addressing per bank (1M × 16 = 2MB per bank)
 localparam BANK_BITS = 20;
-reg [15:0] mem0 [0:(1<<BANK_BITS)-1];
-reg [15:0] mem1 [0:(1<<BANK_BITS)-1];
+reg [15:0] mem0 [0:(1<<BANK_BITS)-1] /*verilator public_flat_rw*/;
+reg [15:0] mem1 [0:(1<<BANK_BITS)-1] /*verilator public_flat_rw*/;
 
 // BCR configuration (parsed from config write)
 reg        bcr_sync_mode;       // Bit 15 = 0 → sync burst enabled
@@ -262,6 +262,13 @@ always @(posedge clk) begin
     end
 
     ST_READ_ASYNC: begin
+        // WE# may fall after the address phase (CRAM0's write waveform).
+        if (!cram_we_n && chip_active) begin
+            latched_is_write <= 1'b1;
+            captured_ub <= 1'b0;
+            captured_lb <= 1'b0;
+            state <= ST_WRITE;
+        end else
         // Output data combinationally when OE# is low (no registered delay)
         // to compensate for the cram_dq_r IOB register in psram.sv.
         // Real CRAM chips also output combinationally after access time.

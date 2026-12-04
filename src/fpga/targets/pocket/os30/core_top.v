@@ -659,15 +659,11 @@ localparam [3:0] BCR_ST_DONE        = 4'd8;
 // write completes. 511 cycles @ 74.25 MHz is about 6.9 us.
 localparam [8:0] BCR_SETTLE_CYCLES = 9'd511;
 
-// AS1C8M16PL BCR: async page mode at clk_74a.
+// AS1C8M16PL BCR. Without INCLUDE_CRAM0_BURST every access is an async
+// single-word one, so the chip stays in async page mode: async reads return
+// the CRAM fill pattern or hang while it is in sync-burst mode.
 //
-// The firmware/bridge CPU alias uses the async single-word path. Hardware
-// testing showed the 0x30000000 CPU alias returning the CRAM fill pattern
-// while the chip was configured for sync-burst mode, even though the BCR
-// write itself completed. Keep the part in async page mode until the sync
-// burst path owns all CRAM0 accesses that happen after BCR init.
-//
-// BCR encoding:
+// BCR encoding of 0x9D1F:
 //   bit 15    = 1   async page mode
 //   bit 14    = 0   fixed initial latency
 //   bits 13-11= 011 latency code
@@ -679,7 +675,15 @@ localparam [8:0] BCR_SETTLE_CYCLES = 9'd511;
 //   bits 5-4  = 01  drive strength 1/2
 //   bit 3     = 1   no-wrap burst
 //   bits 2-0  = 111 continuous burst
+`ifdef INCLUDE_CRAM0_BURST
+// Burst reads: the same mode and controller as CRAM1 (cram1_controller). There
+// every read, including the bridge's save read-back, is a synchronous burst;
+// writes stay asynchronous, which this mode allows. The chip keeps the mode
+// until the next core writes its own.
+localparam [15:0] BCR_VALUE = 16'h241F;  // sync burst, variable latency 4
+`else
 localparam [15:0] BCR_VALUE = 16'h9D1F;  // async page mode
+`endif
 
 initial begin
     bcr_init_state     = BCR_ST_WAIT_PLL;
@@ -780,6 +784,14 @@ wire [3:0]  cpu_cram0_word_wstrb;
 wire [31:0] cpu_cram0_word_rdata;
 wire        cpu_cram0_word_busy;
 wire        cpu_cram0_word_rdata_valid;
+`ifdef INCLUDE_CRAM0_BURST
+wire        cpu_cram0_burst_rd;
+wire [4:0]  cpu_cram0_burst_len;
+wire [31:0] ctrl_burst_q;
+wire        ctrl_burst_q_valid;
+wire        ctrl_burst_busy;
+assign      cpu_cram0_word_rd = 1'b0;   // CPU reads use the burst port
+`endif
 
 // Bridge-native word-interface (clk_74a).  Bridge writes/reads whose
 // top byte == 0x20 land here; the bridge_addr/bridge_wr_data/bridge_rd
@@ -813,10 +825,19 @@ reg         bridge_wr_seen_busy = 1'b0;
 reg         bridge_wr_overrun = 1'b0;
 
 wire        bridge_wr_busy = (bridge_wr_fifo_count != 11'd0) | bridge_wr_inflight;
+`ifdef INCLUDE_CRAM0_BURST
+// The burst controller queues a command for one clock before it starts; take
+// that clock back by issuing the next word in the clock this one completes.
+wire        bridge_wr_issue = !cram0_mode_74a &&
+                              !bridge_wr_fifo_empty &&
+                              (!bridge_wr_inflight || bridge_wr_seen_busy) &&
+                              !ctrl_word_busy;
+`else
 wire        bridge_wr_issue = !cram0_mode_74a &&
                               !bridge_wr_fifo_empty &&
                               !bridge_wr_inflight &&
                               !ctrl_word_busy;
+`endif
 wire        bridge_wr_accept = !cram0_mode_74a &&
                                bridge_cram0_wr_pulse &&
                                (!bridge_wr_fifo_full || bridge_wr_issue);
@@ -1077,6 +1098,53 @@ assign cram1_lb_n  = 1'b1;
 // ============================================================
 // PSRAM Controller for CRAM0 (16 MB, bridge scratch — clk_74a)
 // ============================================================
+`ifdef INCLUDE_CRAM0_BURST
+wire [15:0] cram0_dq_out;
+wire        cram0_dq_oe;
+assign cram0_dq = cram0_dq_oe ? cram0_dq_out : 16'hZZZZ;
+cram1_controller #(
+    .WE_AFTER_ADDRESS(1),
+    .CLOCK_SPEED(74.25)
+) psram0 (
+    .clk(clk_74a),
+    .reset_n(pll_ram_locked_74a),
+    .word_rd(mux_word_rd),
+    .word_wr(mux_word_wr),
+    .word_addr(mux_word_addr),
+    .word_data(mux_word_wdata),
+    .word_wstrb(mux_word_wstrb),
+    .word_q(ctrl_word_rdata),
+    .word_busy(ctrl_word_busy),
+    .word_q_valid(ctrl_word_rdata_valid),
+    // A burst asked for while the bridge owns CRAM0 is dropped here and ends
+    // in cram0_cdc_burst's watchdog, like any CPU access without ownership.
+    .burst_rd(cpu_cram0_burst_rd && cram0_mode_74a),
+    .burst_addr(cpu_cram0_word_addr),
+    .burst_len(cpu_cram0_burst_len),
+    .burst_q(ctrl_burst_q),
+    .burst_q_valid(ctrl_burst_q_valid),
+    .burst_busy(ctrl_burst_busy),
+    .config_en(bcr_init_config_en),
+    .config_data(BCR_VALUE),
+    .config_bank_sel(bcr_init_bank_sel),
+    .raw_busy(cpu_psram_raw_busy),
+    .bcr_init_done(),
+    .cram_a(cram0_a),
+    .cram_dq_out(cram0_dq_out),
+    .cram_dq_oe(cram0_dq_oe),
+    .cram_dq_in(cram0_dq),
+    .cram_wait(cram0_wait),
+    .cram_clk(cram0_clk),
+    .cram_adv_n(cram0_adv_n),
+    .cram_cre(cram0_cre),
+    .cram_ce0_n(cram0_ce0_n),
+    .cram_ce1_n(cram0_ce1_n),
+    .cram_oe_n(cram0_oe_n),
+    .cram_we_n(cram0_we_n),
+    .cram_ub_n(cram0_ub_n),
+    .cram_lb_n(cram0_lb_n)
+);
+`else
 cram0_controller #(
     .CLOCK_SPEED(74.25)
 ) psram0 (
@@ -1111,10 +1179,53 @@ cram0_controller #(
     .config_bank_sel(bcr_init_bank_sel),
     .raw_busy(cpu_psram_raw_busy)
 );
+`endif
 
 // ============================================================
 // CRAM0 CDC - CPU-side AXI slave (clk_cpu) → word-iface (clk_74a)
 // ============================================================
+`ifdef INCLUDE_CRAM0_BURST
+cram0_cdc_burst cpu_cram0_axi (
+    .cpu_owner      (cram0_mode_cpu),
+    .clk_cpu        (clk_cpu),
+    .reset_n_cpu    (reset_n_cpu_cram),
+
+    .s_axi_arvalid  (cpu_cram0_bus_arvalid),
+    .s_axi_arready  (cpu_cram0_bus_arready),
+    .s_axi_araddr   (cpu_cram0_bus_araddr),
+    .s_axi_arlen    (cpu_cram0_bus_arlen),
+    .s_axi_rvalid   (cpu_cram0_bus_rvalid),
+    .s_axi_rready   (cpu_cram0_bus_rready),
+    .s_axi_rdata    (cpu_cram0_bus_rdata),
+    .s_axi_rresp    (cpu_cram0_bus_rresp),
+    .s_axi_rlast    (cpu_cram0_bus_rlast),
+    .s_axi_awvalid  (cpu_cram0_bus_awvalid),
+    .s_axi_awready  (cpu_cram0_bus_awready),
+    .s_axi_awaddr   (cpu_cram0_bus_awaddr),
+    .s_axi_awlen    (cpu_cram0_bus_awlen),
+    .s_axi_wvalid   (cpu_cram0_bus_wvalid),
+    .s_axi_wready   (cpu_cram0_bus_wready),
+    .s_axi_wdata    (cpu_cram0_bus_wdata),
+    .s_axi_wstrb    (cpu_cram0_bus_wstrb),
+    .s_axi_wlast    (cpu_cram0_bus_wlast),
+    .s_axi_bvalid   (cpu_cram0_bus_bvalid),
+    .s_axi_bready   (1'b1),
+    .s_axi_bresp    (cpu_cram0_bus_bresp),
+
+    .clk_bridge     (clk_74a),
+    .reset_n_bridge (pll_ram_locked_74a),
+    .b_word_wr      (cpu_cram0_word_wr),
+    .b_word_addr    (cpu_cram0_word_addr),
+    .b_word_wdata   (cpu_cram0_word_wdata),
+    .b_word_wstrb   (cpu_cram0_word_wstrb),
+    .b_word_busy    (cpu_cram0_word_busy),
+    .b_burst_rd     (cpu_cram0_burst_rd),
+    .b_burst_len    (cpu_cram0_burst_len),
+    .b_burst_q      (ctrl_burst_q),
+    .b_burst_q_valid(ctrl_burst_q_valid),
+    .b_burst_busy   (ctrl_burst_busy)
+);
+`else
 cram0_cdc cpu_cram0_axi (
     .clk_cpu        (clk_cpu),
     .reset_n_cpu    (reset_n_cpu_cram),
@@ -1152,6 +1263,7 @@ cram0_cdc cpu_cram0_axi (
     .b_word_busy    (cpu_cram0_word_busy),
     .b_word_rdata_valid (cpu_cram0_word_rdata_valid)
 );
+`endif
 
 // SRAM controller (256 KB) - tristate handled at top level
 wire [16:0] sram_a_w;
@@ -1797,7 +1909,11 @@ reg  bridge_wr_seen_74a;
 always @(posedge clk_74a) begin
     if (bridge_cram0_wr_pulse || bridge_cram0_rd_pulse)
         bridge_wr_seen_74a <= 1'b1;
+`ifdef INCLUDE_CRAM0_BURST
+    else if (!ctrl_word_busy && !ctrl_burst_busy && !bridge_wr && !bridge_rd)
+`else
     else if (!ctrl_word_busy && !bridge_wr && !bridge_rd)
+`endif
         bridge_wr_seen_74a <= 1'b0;
 end
 
@@ -1808,6 +1924,9 @@ end
 // asserts).  Overrun is surfaced as an observable diagnostic instead.
 wire bridge_active_74a = bridge_wr_seen_74a
                        | ctrl_word_busy
+`ifdef INCLUDE_CRAM0_BURST
+                       | ctrl_burst_busy
+`endif
                        | bridge_wr_busy
                        | bridge_wr_issue
                        | bridge_cram0_wr_pulse
@@ -4164,13 +4283,14 @@ mf_pllram_133 mp_ram (
 assign clk_cpu = clk_ram_controller;
 `endif
 
-// cram0_clk: chip currently runs in async page mode (BCR_VALUE = 16'h9D1F
-// above, burst_rd tied 1'b0 at the controller instance) with the clock pin
-// free-running on clk_74a.  (F5, 2026-06: tying the pin LOW for strict async
-// operation was tried then reverted — tie-low was suspected in a field
-// regression.)  If sync-burst reads ever return, a synchronous BCR mode needs
-// a real CK (restore the generated clock + IO delays in core_constraints.sdc).
-assign cram0_clk = clk_74a;  // F5 revert (A/B): restore legacy free-running clock
+// cram0_clk: in async page mode (BCR_VALUE 16'h9D1F) the pin free-runs on
+// clk_74a.  (F5, 2026-06: tying it LOW for strict async operation was tried and
+// reverted; it was suspected in a field regression.)  With INCLUDE_CRAM0_BURST
+// the PHY drives the pin and forwards clock pulses during reads only; its pin
+// timing is in core_constraints.sdc.
+`ifndef INCLUDE_CRAM0_BURST
+assign cram0_clk = clk_74a;
+`endif
 
 // SDRAM controller
 io_sdram #(

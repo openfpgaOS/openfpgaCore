@@ -1,9 +1,0 @@
-# os30 Half-Life profile, OS30_HALFLIFE_SPEED=1: the fitter settings of the
-# deployed Half-Life core (retained Quake2 release qsf), appended after
-# os30.qsf and os30-halflife.qsf.  Settings only; same netlist RTL.
-set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"
-set_global_assignment -name OPTIMIZATION_TECHNIQUE AREA
-set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION ON
-set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC OFF
-set_global_assignment -name PHYSICAL_SYNTHESIS_EFFORT NORMAL
-set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON -to ic|cpu|cpu

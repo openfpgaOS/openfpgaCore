@@ -365,7 +365,8 @@ BITSTREAM ?= $(VARIANT)
 # different netlists and close at different seeds, so each gets its own
 # file.  `make build` reads it; `make sweep` searches and writes the
 # winner back into it.  Set one by hand by editing the file.
-SEED_FILE := seeds/$(VARIANT).seed
+# A variant profile with its own netlist names its own file.
+SEED_FILE ?= seeds/$(VARIANT).seed
 SEED      := $(strip $(shell cat $(SEED_FILE) 2>/dev/null))
 
 # Generate the per-variant project: rewrite every source path in the master

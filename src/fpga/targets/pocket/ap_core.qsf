@@ -917,6 +917,7 @@ set_global_assignment -name VERILOG_FILE frac_cen.v
 set_global_assignment -name VERILOG_FILE link_lite.v
 set_global_assignment -name VERILOG_FILE cram0_controller.v
 set_global_assignment -name VERILOG_FILE cram0_cdc.v
+set_global_assignment -name VERILOG_FILE cram0_cdc_burst.v
 set_global_assignment -name SYSTEMVERILOG_FILE third_party/cram0_phy.sv
 # CRAM1: dedicated GPU sync-burst texture memory (Pocket-only fast texture
 # memory).  Pocket-specific, so these live in targets/pocket/ (not common/).

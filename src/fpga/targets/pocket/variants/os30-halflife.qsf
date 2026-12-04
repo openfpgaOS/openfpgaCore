@@ -1,7 +1,27 @@
 # os30 Half-Life profile (variants/os30.mk, OS30_HALFLIFE=1): settings appended
 # after ap_core.qsf and os30.qsf.  Not a variant (no .mk), never used otherwise.
 
-# The SDRAM write-burst buffer uses one M10K instead of MLAB, as in the
-# deployed Half-Life core; its registered read and old-data behaviour are kept.
+# The SDRAM write-burst buffer uses one M10K instead of MLAB; its registered
+# read and old-data behaviour are kept.
 # (The inline ramstyle attribute crashes Quartus 25.1std Verific.)
 set_instance_assignment -name RAMSTYLE_ATTRIBUTE M10K -to *sdram_axi_slave|wbuf*
+
+# Timing exceptions proven from the RTL (see core_constraints.sdc): no RTL reads
+# these names; the SDC applies the exceptions when they are present.
+set_global_assignment -name VERILOG_MACRO OS30_PERIPH_RD_MULTICYCLE
+set_global_assignment -name VERILOG_MACRO OS30_MIXER_GXM_MULTICYCLE
+set_global_assignment -name VERILOG_MACRO OS30_DQ_DDIO_H_FALSE_PATH
+
+# CRAM0 burst reads (INCLUDE_CRAM0_BURST): output registers in the I/O cells,
+# as ap_core.qsf does for CRAM1. The input side is an altddio_in.
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to cram0_dq[*]
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to cram0_dq[*]
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to cram0_a[*]
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to cram0_adv_n
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to cram0_cre
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to cram0_ce0_n
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to cram0_ce1_n
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to cram0_oe_n
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to cram0_we_n
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to cram0_ub_n
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to cram0_lb_n

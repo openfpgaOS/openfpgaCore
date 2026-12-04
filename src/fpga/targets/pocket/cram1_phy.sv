@@ -50,6 +50,12 @@ module cram1_phy #(
     parameter MAX_ACCESS_TIME_FROM_ADV = 70, // Maximum time (ns) for valid data to appear after adv_n goes low
 
     // -- Sync burst --
+`ifdef INCLUDE_CRAM0_BURST
+    // 1: WE# falls only after the address phase, with the data already on
+    // DQ. This is the write CRAM0 uses and that fixed its saves on hardware
+    // (cram0_phy.sv); CRAM1's texture uploads keep WE# low throughout.
+    parameter WE_AFTER_ADDRESS = 0,
+`endif
     parameter SYNC_LATENCY = 4  // Variable-latency code 4; WAIT also covers refresh stalls
 ) (
     input wire clk,
@@ -331,7 +337,11 @@ module cram1_phy #(
           latched_data_in <= data_in;
 
           // Enable write
+`ifdef INCLUDE_CRAM0_BURST
+          cram_we_n_q <= (WE_AFTER_ADDRESS != 0);
+`else
           cram_we_n_q <= 0;
+`endif
 
           // Enable address latching
           cram_adv_n_q <= 0;
@@ -403,11 +413,20 @@ module cram1_phy #(
       STATE_WRITE_ADDR_LATCH_END: begin
         // No longer sending address data on cram_dq
         data_out_en <= 0;
+`ifdef INCLUDE_CRAM0_BURST
+        if (WE_AFTER_ADDRESS != 0) begin
+          data_out_en <= 1;             // data set up before WE# falls
+          cram_data   <= latched_data_in;
+        end
+`endif
       end
       STATE_WRITE_DATA_START: begin
         // Provide data to write
         data_out_en <= 1;
         cram_data   <= latched_data_in;
+`ifdef INCLUDE_CRAM0_BURST
+        cram_we_n_q <= 0;
+`endif
       end
       STATE_WRITE_DATA_END: begin
         state <= STATE_NONE;
