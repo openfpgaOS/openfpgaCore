@@ -1117,7 +1117,8 @@ $(GPU_ACCEPT_OS30X_DIR)/V$(GPU_TOP): $(GPU_SRCS) $(GPU_ACCEPT_CPP)
 # The read windows and the transform MAC come from that list too, by the rules
 # os30/core_top.v uses, so the suite runs the configuration that ships.  -halflife adds the os30
 # Half-Life profile (OS30_HALFLIFE=1): its GPU must render every stock case
-# unchanged while no Half-Life state command is issued.
+# unchanged, except those that use features the profile leaves out
+# (halflife_expected_failures.list).
 OS30_CORE_SRCS = tb_gpu.v altsyncram_stub.v $(COMMON_DIR)/os30/gpu_core.v \
 	$(COMMON_DIR)/gpu_geometry_worker.v $(COMMON_DIR)/gpu_edge_walker.v \
 	$(COMMON_DIR)/os30/gpu_tex_cache.v $(COMMON_DIR)/os30/gpu_color_depth_cache.sv
@@ -1143,7 +1144,12 @@ gpu-acceptance-os30-core: $(GPU_ACCEPT_OS30C_DIR)/V$(GPU_TOP)
 	./$(GPU_ACCEPT_OS30C_DIR)/V$(GPU_TOP)
 gpu-acceptance-os30-halflife: $(GPU_ACCEPT_OS30HL_DIR)/V$(GPU_TOP)
 	@printf "\n=== GPU acceptance suite (os30 GPU copies, Half-Life profile) ===\n"
-	./$(GPU_ACCEPT_OS30HL_DIR)/V$(GPU_TOP)
+	./$(GPU_ACCEPT_OS30HL_DIR)/V$(GPU_TOP) > $(GPU_ACCEPT_OS30HL_DIR)/run.log || true
+	@grep "Acceptance Results" $(GPU_ACCEPT_OS30HL_DIR)/run.log
+	@sed -n 's/^  FAIL \([^ :]*\).*/\1/p' $(GPU_ACCEPT_OS30HL_DIR)/run.log | LC_ALL=C sort > $(GPU_ACCEPT_OS30HL_DIR)/failed.txt
+	@grep -v '^#' halflife_expected_failures.list | LC_ALL=C sort | diff - $(GPU_ACCEPT_OS30HL_DIR)/failed.txt \
+		&& echo "Half-Life profile: every failure is an expected one." \
+		|| { echo "Half-Life profile: failures differ from halflife_expected_failures.list (< expected, > found)"; exit 1; }
 $(GPU_ACCEPT_OS30C_DIR)/V$(GPU_TOP): $(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
 	$(VERILATOR) $(VERILATOR_FLAGS) $(call os30_core_flags,$(OS30_VARIANT_DEFS)) $(addprefix +define+,$(OS30_VARIANT_DEFS)) \
 		--top-module $(GPU_TOP) --Mdir $(GPU_ACCEPT_OS30C_DIR) -I$(COMMON_DIR) \

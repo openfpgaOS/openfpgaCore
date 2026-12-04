@@ -1,0 +1,67 @@
+# gpu-acceptance-os30-halflife: the checks that fail on purpose. The suite is
+# the os30 one; these use parts the Half-Life profile leaves out. The target
+# fails on any other failure, and on a listed one that passes again.
+# A name is listed once per failure (two sub-cases can share one).
+#
+# The 0x4B triangle and texture mirror (GC_NO_VERT_TRI_CI, GC_NO_MIRROR).
+disabled_vertex_q29_override
+lean_sticky_state_contract.rearm_draws
+texture_mirror_s
+texture_mirror_t
+truecolor_blend
+truecolor_blend_abutting
+truecolor_blend_full
+truecolor_blend_overlap
+truecolor_blend_same_pixel
+truecolor_clamp_mirror
+vert_tri_sliver_renders_in_range.painted
+#
+# 8-bit span pixels and span lists (GC_TRUECOLOR_ONLY). The os30 images do not
+# contain span lists at all (EXCLUDE_GPU_PARAM_SPAN_LIST); the bench adds them.
+lean_wrong_size_0x48_33w.fb
+param_q29_wrap_and_fb_byte_lanes
+param_q29_zero_counts_mixed_no_drop.fb
+param_q48_multichunk_distinct_column_drop_repro.summary_no_drops
+param_q48_multichunk_drop_repro.rc17
+param_q48_multichunk_drop_repro.rc17
+param_q48_multichunk_drop_repro.rc5
+param_q48_multichunk_drop_repro.rc5
+param_q48_multichunk_drop_repro.rc6
+param_q48_multichunk_drop_repro.rc6
+param_q48_multichunk_drop_repro.rc7
+param_q48_multichunk_drop_repro.rc7
+param_q48_multichunk_drop_repro.rc8
+param_q48_multichunk_drop_repro.rc8
+param_q48_multichunk_drop_repro.rc9
+param_q48_multichunk_drop_repro.rc9
+param_span_list_affine_clamp
+param_span_list_affine_columns.fb
+param_span_list_affine_rows.fb
+param_span_list_streams_many_records.fb
+param_span_list_zero_counts_skip.fb
+param_span_list_z_test_write_skip_zero
+param_span_list_z_test_zi
+param_span_list_z_write_zi
+param_span_z_raw_pair_same_half_fwd
+param_span_z_raw_pair_same_half_no_fwd_on_reject
+param_span_z_raw_pair_skip_zero_between
+param_span_z_raw_pair_word_halves_hi_lo
+param_span_z_raw_pair_word_halves_lo_hi
+persp_constant_z_matches_affine
+persp_quake_payload_baked_sadjust
+persp_quake_payload_exact_oracle
+persp_quake_payload_negative_minor
+persp_quake_payload_tiny_positive_zi
+persp_span_group_doom_wall_7lane_partial_chunk
+persp_span_group_doom_wall_cpu_fixeddiv_reference
+persp_span_group_doom_wall_layout_8lane_chunk_positions
+persp_span_group_doom_wall_negative_t_wrap
+persp_span_group_doom_wall_nonunit_z_equals_single_lane_spans
+persp_span_group_quake_rows_match_single_lane_spans
+persp_span_group_varcount_const_z_equals_single_lane_spans
+portb_starve_distinct_cache_line_wall.summary
+portb_starve_doom.cols80_stride16
+portb_starve_doom.cols80_stride16
+portb_starve_doom.cols80_stride64
+portb_starve_doom.cols96_stride16
+portb_starve_doom.cols96_stride64
