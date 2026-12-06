@@ -619,7 +619,7 @@ SYSTEM_FLAGS = -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-CASEINCOMPLETE \
 # ============================================================
 # Targets
 # ============================================================
-.PHONY: all sdram sdram-serialize sdram-native2 sdram-wcont0 sdram-all sdram-cont sram scanout scanout-lean analogchain gpu gpu-persp gpu-floor gpu-gpudemo gpu-acceptance gpu-acceptance-single gpu-acceptance-os30 gpu-acceptance-zraw gpu-acceptance-burst2 gpu-acceptance-all gpu-acceptance-nomac gpu-elab-nomac-noclip gpu-chain \
+.PHONY: all sdram sdram-serialize sdram-native2 sdram-wcont0 sdram-all sdram-cont sram scanout scanout-lean scanout-halign analogchain gpu gpu-persp gpu-floor gpu-gpudemo gpu-acceptance gpu-acceptance-single gpu-acceptance-os30 gpu-acceptance-zraw gpu-acceptance-burst2 gpu-acceptance-all gpu-acceptance-nomac gpu-elab-nomac-noclip gpu-chain \
         gpu-wrpath gpu-wstall scanout-race scanout-race-pocket axi-periph bridge-cmd bridge-rx audio audio-mixer arbiter system system-mister run run-sram build clean \
         cram1-tex-chain cram1-cmap-chain gpu-cram1-repro
 
@@ -803,6 +803,39 @@ $(SCANOUT_LEAN_DIR)/V$(SCANOUT_TOP): $(SCANOUT_SRCS) $(SCANOUT_CPP)
 		--top-module $(SCANOUT_TOP) --Mdir $(SCANOUT_LEAN_DIR) \
 		-I$(COMMON_DIR) \
 		$(SCANOUT_SRCS) $(SCANOUT_CPP)
+
+# Pocket LCD horizontal alignment: the scanout inside a copy of core_top's
+# DE window and fb_pixel_safe -> vidout_rgb path.  With LCD_H_READ_LEAD = 2
+# (what both Pocket core_tops set) the first DE slot must carry source
+# column 0 and the last the last column.  The LCD_H_READ_LEAD = 0 build is
+# the negative control: it must show the two-column shift the lead fixes.
+SCANOUT_HALIGN_SRCS = \
+	tb_scanout_halign.v \
+	altsyncram_stub.v \
+	$(COMMON_DIR)/video_CRT_scanout_indexed_BRAM.v
+SCANOUT_HALIGN_CPP = tb_scanout_halign_main.cpp
+SCANOUT_HALIGN_TOP = tb_scanout_halign
+SCANOUT_HALIGN_DIR = obj_dir_scanout_halign
+SCANOUT_HALIGN_LEAD0_DIR = obj_dir_scanout_halign_lead0
+
+scanout-halign: $(SCANOUT_HALIGN_DIR)/V$(SCANOUT_HALIGN_TOP) \
+                $(SCANOUT_HALIGN_LEAD0_DIR)/V$(SCANOUT_HALIGN_TOP)
+	@printf "\n=== Pocket LCD horizontal alignment (LCD_H_READ_LEAD=2) ===\n"
+	./$(SCANOUT_HALIGN_DIR)/V$(SCANOUT_HALIGN_TOP)
+	@printf "\n=== Negative control (LCD_H_READ_LEAD=0 must shift 2) ===\n"
+	./$(SCANOUT_HALIGN_LEAD0_DIR)/V$(SCANOUT_HALIGN_TOP) --expect-shift 2
+
+$(SCANOUT_HALIGN_DIR)/V$(SCANOUT_HALIGN_TOP): $(SCANOUT_HALIGN_SRCS) $(SCANOUT_HALIGN_CPP)
+	$(VERILATOR) $(VERILATOR_FLAGS_NOTRACE) \
+		--top-module $(SCANOUT_HALIGN_TOP) --Mdir $(SCANOUT_HALIGN_DIR) \
+		-I$(COMMON_DIR) \
+		$(SCANOUT_HALIGN_SRCS) $(SCANOUT_HALIGN_CPP)
+
+$(SCANOUT_HALIGN_LEAD0_DIR)/V$(SCANOUT_HALIGN_TOP): $(SCANOUT_HALIGN_SRCS) $(SCANOUT_HALIGN_CPP)
+	$(VERILATOR) $(VERILATOR_FLAGS_NOTRACE) -GLCD_H_READ_LEAD=0 \
+		--top-module $(SCANOUT_HALIGN_TOP) --Mdir $(SCANOUT_HALIGN_LEAD0_DIR) \
+		-I$(COMMON_DIR) \
+		$(SCANOUT_HALIGN_SRCS) $(SCANOUT_HALIGN_CPP)
 
 # ============================================================
 # Analogizer chain — scanout -> real Analogizer -> cart pins (VGA)
