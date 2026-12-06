@@ -257,7 +257,15 @@ DEFS += INCLUDE_SDRAM_WQ_MLAB INCLUDE_CPU_WRQ_MLAB
 # Exact compact-v7 same-triangle span lookahead (private integration candidate).
 DEFS += INCLUDE_SPAN_LOOKAHEAD
 
-# Saved seed (seeds/os30.seed), 2026-11-22: 8, for single-cycle shifts + early
+# Saved seed (seeds/os30.seed), 2026-12-06: 22, re-swept after the Pocket LCD
+# read lead (LCD_H_READ_LEAD, set to 2 in os30/core_top.v too). Seeds 1-32
+# at 100 MHz: seed 22 setup -0.816 ns, TNS -97.9 ns (main clock, both slow
+# corners), worst hold +0.015 ns; 16,099 ALMs, 298 M10K, 42 DSP. Next best:
+# seed 18 -0.969 ns (hold +0.094), seed 16 -0.980 ns (+0.075). The old seed
+# 8 now gives -1.228 ns; 3 of the 32 seeds fail hold, mean setup -1.27 ns.
+# Timing is not closed at 100 MHz.
+#
+# Previous saved seed, 2026-11-22: 8, for single-cycle shifts + early
 # BTB (configs/os30.cfg), raw-load engine excluded, MLAB write queues and depth
 # prefetch.  Seeds 1-12 at the configured 100 MHz: seed 8 setup -0.364 ns
 # (restricted Fmax 96.49 MHz, main-clock TNS -6.99 ns), worst hold +0.025 ns,

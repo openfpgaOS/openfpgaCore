@@ -62,6 +62,11 @@ DEFS := INCLUDE_ANALOGIZER INCLUDE_HW_MIXER INCLUDE_TRANSLUC \
 # Fetch/FPU, clamp staging and audio/RAM trials did not improve this fit.
 # 2026-11-17, /4 mixer mix-down and scanout sub-bursts: seed 25 estimates
 # 96.16 MHz, setup -0.399 ns, worst hold +0.102 ns; 15,525 ALMs, 296 M10Ks.
+# 2026-12-06, re-swept after the Pocket LCD read lead (LCD_H_READ_LEAD):
+# seed 11 of seeds 5-20 (seeds/os25.seed) estimates 95.78 MHz, setup
+# -0.478 ns, TNS -21.7 ns (main clock, both slow corners), worst hold
+# +0.076 ns; 15,758 ALMs, 299 M10K, 28 DSP. The old seed 15 now gives
+# -0.814 ns; 4 of the 16 seeds fail hold, mean setup -0.97 ns.
 
 # CPU uploads reuse the existing GPU command ring and avoid SDRAM DMA reads.
 # Gather masked framebuffer writes into SDRAM bursts; no triangle/depth
