@@ -47,7 +47,18 @@ module video_CRT_scanout_indexed_BRAM #(
     // Off by default because MiSTer shares this module but arbitrates the
     // burst port between scanout and the frame DMA (video_burst_arb), where
     // sub-bursts would let the DMA in mid-line; enable per target.
-    parameter FETCH_CHUNK_WORDS = 0
+    parameter FETCH_CHUNK_WORDS = 0,
+
+    // How many clk_video pixels before the active window the LCD line read
+    // starts.  A pixel leaves this module three clk_analog stages after its
+    // read is issued, and the target may add its own output register on top.
+    // If the target opens DE at VID_H_ACTIVE_START without accounting for
+    // that, the picture arrives late: the first columns of every line are
+    // black and the last ones are cut off.  The lead makes up for it without
+    // moving DE or sync, so the timing a scaler locks to stays as it is.
+    //
+    // 0 by default: each target sets what its own output path needs.
+    parameter [9:0] LCD_H_READ_LEAD = 10'd0
 ) (
     // Video clock domain (12.288 MHz)
     input wire clk_video,
@@ -160,6 +171,8 @@ module video_CRT_scanout_indexed_BRAM #(
     localparam VID_V_SYNC   = 3;
     localparam VID_H_SYNC   = 58;
     localparam [9:0] VID_H_ACTIVE_START = 10'd120;
+    // The LCD read window; the analog raster keeps VID_H_ACTIVE_START.
+    localparam [9:0] LCD_H_READ_START = VID_H_ACTIVE_START - LCD_H_READ_LEAD;
     // Line-fetch lead: fetch runs ACTIVE-FETCH scanlines ahead of readout.
     // 2026-08-03: reverted to the original 1-line lead.  Widening it fixed
     // the app framebuffer at 90 MHz but broke the display two ways -- moving
@@ -206,7 +219,7 @@ module video_CRT_scanout_indexed_BRAM #(
     wire [10:0] vid_v_active_start =
         {1'b0, VID_V_ACTIVE_BASE} + {1'b0, vid_v_center_offset};
     wire [10:0] vid_h_active_end =
-        {1'b0, VID_H_ACTIVE_START} + {1'b0, out_width_safe};
+        {1'b0, LCD_H_READ_START} + {1'b0, out_width_safe};
     wire [10:0] vid_v_fetch_end =
         vid_v_fetch_start + {1'b0, out_height_safe};
     wire [10:0] vid_v_active_end =
@@ -577,7 +590,7 @@ module video_CRT_scanout_indexed_BRAM #(
 
     wire [9:0] lcd_visible_y = y_count - vid_v_active_start[9:0];
     wire [1:0] lcd_line_bank = lcd_visible_y[1:0];
-    wire lcd_in_hactive = (x_count >= VID_H_ACTIVE_START) &&
+    wire lcd_in_hactive = (x_count >= LCD_H_READ_START) &&
                           ({1'b0, x_count} < vid_h_active_end);
     wire lcd_in_vactive = ({1'b0, y_count} >= vid_v_active_start) &&
                           ({1'b0, y_count} < vid_v_active_end);
