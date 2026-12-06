@@ -94,3 +94,15 @@ DEFS := INCLUDE_ANALOGIZER INCLUDE_HW_MIXER INCLUDE_TRANSLUC \
 # Consecutive GPU framebuffer words that carry partial byte enables join the
 # arbiter's native SDRAM burst like full words (DQM applies the byte enables),
 # and a burst is drained once its final beat is queued instead of 2 + 6.
+
+# CPU/GPU/SDRAM clock: 95 MHz (megafunctions/mf_pllram_95.v, listed in
+# variants/os25.qsf).  100 MHz does not close timing on this variant; the
+# SDRAM chip clock keeps the 216-degree phase of the 100 MHz tuning, refresh
+# is rescaled (core_top.v), and CLK_FREQ_HZ (sysreg 0xD4) reports 95 MHz so
+# the shared os.bin derives its timers from it.
+# Saved seed (seeds/os25.seed), 2026-12-06: 9 of seeds 1-24 at 95 MHz,
+# setup +0.065 ns, TNS 0, worst hold +0.061 ns, no negative slack on any
+# clock or corner; 15,774 ALMs, 299 M10K, 28 DSP. It is the only seed of
+# the 24 that closes (next: seed 16 -0.022 ns, seed 5 -0.078 ns; mean
+# -0.40 ns, 2 fail hold), so re-sweep whenever os25 logic changes.
+DEFS += INCLUDE_CLK95

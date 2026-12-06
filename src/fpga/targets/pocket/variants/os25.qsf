@@ -1,0 +1,6 @@
+# os25-only settings.  Other variants use the ap_core.qsf defaults.
+#
+# 95 MHz CPU/RAM PLL (INCLUDE_CLK95 in variants/os25.mk).  Listed here, not in
+# ap_core.qsf, so the other variants' source lists and seed fingerprints stay
+# as they are.
+set_global_assignment -name VERILOG_FILE megafunctions/mf_pllram_95.v
