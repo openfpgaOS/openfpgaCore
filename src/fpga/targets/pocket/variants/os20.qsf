@@ -4,3 +4,7 @@ set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_EFFORT EXTRA
 set_global_assignment -name SDC_FILE variants/os20.sdc
+# 95 MHz CPU/RAM PLL (INCLUDE_CLK95 in variants/os20.mk).  Listed here, not in
+# ap_core.qsf, so the other variants' source lists and seed fingerprints stay
+# as they are.
+set_global_assignment -name VERILOG_FILE megafunctions/mf_pllram_95.v

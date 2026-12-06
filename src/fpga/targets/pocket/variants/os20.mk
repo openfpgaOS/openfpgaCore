@@ -1,5 +1,5 @@
-# os20 — 2D / dual-issue Pocket variant, 100 MHz CPU/GPU/SDRAM.
-# The default PLL and CLK_FREQ_HZ sysreg select 100 MHz; firmware derives
+# os20 — 2D / dual-issue Pocket variant, 95 MHz CPU/GPU/SDRAM (INCLUDE_CLK95,
+# end of file). The PLL and CLK_FREQ_HZ sysreg select 95 MHz; firmware derives
 # timers from that register. CPU geometry lives in configs/os20.cfg.
 # GPU cuts plus radix4/physical optimizations, /4 mixer mix-down, SDRAM
 # open-row tracking and scanout sub-bursts: seed 25 estimates 94.66 MHz,
@@ -19,3 +19,15 @@
 DEFS := INCLUDE_ANALOGIZER INCLUDE_HW_MIXER INCLUDE_TRANSLUC \
         INCLUDE_PALETTE INCLUDE_4PLAYER INCLUDE_BANK_ROW_TRACK \
         EXCLUDE_GPU_PERSPECTIVE EXCLUDE_GPU_DEPTH INCLUDE_GPU_CLAMP_PIPE
+
+# CPU/GPU/SDRAM clock: 95 MHz (megafunctions/mf_pllram_95.v, listed in
+# variants/os20.qsf).  100 MHz does not close timing on this variant; the
+# SDRAM chip clock keeps the 216-degree phase of the 100 MHz tuning, refresh
+# is rescaled (core_top.v), and CLK_FREQ_HZ (sysreg 0xD4) reports 95 MHz so
+# the shared os.bin derives its timers from it.
+# Saved seed (seeds/os20.seed), 2026-12-06: 33 of seeds 1-48 at 95 MHz,
+# setup -0.024 ns on one endpoint at the slow 85C corner only (slow 0C
+# +0.123 ns), TNS about 0, worst hold +0.023 ns; 16,166 ALMs, 294 M10K,
+# 22 DSP; estimated 94.83 MHz. Accepted as good enough: none of the 48
+# seeds closes (next: seed 19 -0.098 ns; mean -0.52 ns, 12 fail hold).
+DEFS += INCLUDE_CLK95
