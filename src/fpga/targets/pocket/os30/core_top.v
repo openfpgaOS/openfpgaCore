@@ -3495,6 +3495,12 @@ assign video_hs = vidout_hs;
         // does, so a CPU refill waits behind one chunk instead of a line.
         ,.FETCH_CHUNK_WORDS(40)
 `endif
+        // DE below opens at CRT_H_SYNC + CRT_H_BPORCH = 120, and a pixel
+        // read at x_count reaches vidout_rgb two clk_vid pixels later (the
+        // module's pipeline, then fb_pixel_safe), as on plain core_top.v.
+        // Without a lead, columns 0 and 1 are black on every line and the
+        // last two source columns are missing.
+        ,.LCD_H_READ_LEAD(10'd2)
     ) scanout (
         .fetch_diag(scanout_fetch_diag),
         .clk_video(clk_vid),
