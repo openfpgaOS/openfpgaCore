@@ -1,0 +1,3 @@
+# os30 OS30_CLK95=1 profile: the 95 MHz CPU/RAM PLL (INCLUDE_CLK95).  Listed
+# here, not in ap_core.qsf or os30.qsf, so plain os30 is unchanged.
+set_global_assignment -name VERILOG_FILE megafunctions/mf_pllram_95.v

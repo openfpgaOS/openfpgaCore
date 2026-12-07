@@ -1885,6 +1885,8 @@ always @(*) begin
             6'd53: sysreg_rdata = CLK_HZ; // 83 MHz CPU/peripheral counters
 `elsif INCLUDE_CLK90
             6'd53: sysreg_rdata = CLK_HZ;   // CLK_FREQ_HZ (0xD4), 90 MHz build
+`elsif INCLUDE_CLK95
+            6'd53: sysreg_rdata = CLK_HZ;   // CLK_FREQ_HZ (0xD4), 95 MHz build
 `elsif INCLUDE_CLK96
             // CLK_FREQ_HZ (0xD4).  Emitted ONLY for reduced-clock builds so
             // every existing 100 MHz variant keeps a bit-identical netlist;

@@ -1365,7 +1365,7 @@ wire [7:0]  uart_rx_byte;
 assign uart_tx_serial=1'b1; assign uart_tx_active=1'b0; assign uart_tx_done=uart_tx_dv;
 assign uart_rx_dv=1'b0; assign uart_rx_byte=8'd0;
 `else
-uart_tx #(.CLKS_PER_BIT(`ifdef INCLUDE_OS30_SDRAM166 42 `elsif INCLUDE_CLK90 45 `elsif INCLUDE_CLK96 48 `else 50 `endif)) uart_tx_inst (
+uart_tx #(.CLKS_PER_BIT(`ifdef INCLUDE_OS30_SDRAM166 42 `elsif INCLUDE_CLK90 45 `elsif INCLUDE_CLK96 48 `elsif INCLUDE_CLK95 48 `else 50 `endif)) uart_tx_inst (
     .i_Clock(clk_cpu),
     .i_Tx_DV(uart_tx_dv),
     .i_Tx_Byte(uart_tx_byte),
@@ -1374,7 +1374,7 @@ uart_tx #(.CLKS_PER_BIT(`ifdef INCLUDE_OS30_SDRAM166 42 `elsif INCLUDE_CLK90 45 
     .o_Tx_Done(uart_tx_done)
 );
 
-uart_rx #(.CLKS_PER_BIT(`ifdef INCLUDE_OS30_SDRAM166 42 `elsif INCLUDE_CLK90 45 `elsif INCLUDE_CLK96 48 `else 50 `endif)) uart_rx_inst (
+uart_rx #(.CLKS_PER_BIT(`ifdef INCLUDE_OS30_SDRAM166 42 `elsif INCLUDE_CLK90 45 `elsif INCLUDE_CLK96 48 `elsif INCLUDE_CLK95 48 `else 50 `endif)) uart_rx_inst (
     .i_Clock(clk_cpu),
     .i_Rx_Serial(uart_rx_serial),  // Gated: idle-high when SNAC active
     .o_Rx_DV(uart_rx_dv),
@@ -2863,7 +2863,7 @@ assign video_hs = vidout_hs;
         // must track the mp_ram PLL selection above.  Firmware reads it at
         // boot (fallback: compile-time OF_TARGET_CPU_FREQ_HZ when 0), so
         // ONE os.bin serves 100, 96 and 90 MHz bitstreams alike.
-        .CLK_HZ(`ifdef INCLUDE_OS30_SDRAM166 32'd83_000_000 `elsif INCLUDE_CLK90 32'd90_000_000 `elsif INCLUDE_CLK96 32'd96_000_000 `else 32'd100_000_000 `endif),
+        .CLK_HZ(`ifdef INCLUDE_OS30_SDRAM166 32'd83_000_000 `elsif INCLUDE_CLK90 32'd90_000_000 `elsif INCLUDE_CLK96 32'd96_000_000 `elsif INCLUDE_CLK95 32'd95_000_000 `else 32'd100_000_000 `endif),
         // ANALOGIZER (HW_FEATURES bit 3): the SNAC instances inside
         // axi_periph_slave.v gate on this; clear → they constant-fold away.
         .INCLUDE_ANALOGIZER(`ifdef INCLUDE_ANALOGIZER 1 `else 0 `endif),
@@ -4259,7 +4259,8 @@ mf_pllbase mp1 (
 );
 
 // INCLUDE_OS30_SDRAM166 selects related 83 MHz CPU/GPU and 166 MHz RAM.
-// CPU/RAM clock: 100 MHz (mf_pllram_133) by default; INCLUDE_CLK96 selects
+// CPU/RAM clock: 100 MHz (mf_pllram_133) by default; INCLUDE_CLK95 selects
+// the 95 MHz PLL, INCLUDE_CLK96 selects
 // the 96 MHz PLL (reduced-clock variants, e.g. os20 — dual-issue closes
 // timing at 96 where 100 sits at WNS −1.0).  Same instance name so the SDC
 // derived-clock paths (ic|mp_ram|altera_pll_i|...) hold for both.  The
@@ -4274,6 +4275,8 @@ mf_pllram_166 mp_ram (
 mf_pllram_90 mp_ram (
 `elsif INCLUDE_CLK96
 mf_pllram_96 mp_ram (
+`elsif INCLUDE_CLK95
+mf_pllram_95 mp_ram (
 `else
 mf_pllram_133 mp_ram (
 `endif
@@ -4331,6 +4334,9 @@ io_sdram #(
     // 90 MHz: rescale the refresh divider (736 x 11.11 ns = 8.18 us would
     // violate tREFI 7.8125 us; 660 x 11.11 ns = 7.33 us, margin 6.1%).
     , .REFRESH_INTERVAL(10'd660)
+`elsif INCLUDE_CLK95
+    // 95 MHz: 700 x 10.526 ns = 7.37 us (736 would be 7.75 us, margin 0.8%).
+    , .REFRESH_INTERVAL(10'd700)
 `endif
 ) isr0 (
     .controller_clk ( clk_ram_controller ),

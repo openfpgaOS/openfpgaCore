@@ -218,6 +218,20 @@ ifeq ($(OS30_SDRAM166),1)
 DEFS += INCLUDE_OS30_SDRAM166
 endif
 
+# Opt-in: CPU, GPU and SDRAM at 95 MHz (INCLUDE_CLK95, mf_pllram_95), with
+# its own settings file (the PLL source) and seed, so a plain os30 build,
+# its source list and its seed fingerprint stay as they are.
+#   make sweep VARIANT=os30 OS30_CLK95=1 SWEEP_MIN=.. SWEEP_MAX=..
+# Seed 13 of seeds 1-24 (seeds/os30-clk95.seed), 2026-12-06: setup -0.383 ns,
+# TNS -3.3 ns (main clock, both slow corners), worst hold +0.114 ns; 16,004
+# ALMs, 298 M10K, 42 DSP; estimated 92.9 MHz. Timing is not closed at 95 MHz
+# either; the mean over the 24 seeds is -1.07 ns (at 100 MHz: -1.27 ns).
+ifeq ($(OS30_CLK95),1)
+DEFS += INCLUDE_CLK95
+PROFILE_QSF := variants/os30-clk95.qsf
+SEED_FILE   := seeds/os30-clk95.seed
+endif
+
 # Opt-in experiment, never selected by a normal build or sweep: CPU/GPU stay
 # at 100 MHz, SDRAM runs at OS30_SDRAM_FAST=133|150|166 MHz from the same
 # VCO behind axi_sdram_clock_bridge.  CLK_FREQ_HZ stays 100 MHz.  SDRAM pin
