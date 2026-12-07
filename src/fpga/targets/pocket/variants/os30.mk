@@ -45,8 +45,8 @@
 # src/fpga/vendor/vexriscv/configs/os30.cfg; its committed fitter seed in
 # seeds/os30.seed.
 
-# CPU/SDRAM runs at 100 MHz without INCLUDE_CLK90 or INCLUDE_CLK96.
-# This clock setting is experimental and has not passed timing.
+# CPU/SDRAM runs at 95 MHz (INCLUDE_CLK95, see the clock block below), where
+# it closes timing.
 # The shared os.bin adapts through the runtime CLK_FREQ_HZ sysreg (0xD4).
 # INCLUDE_CB_WINDOW2 (2026-07-26): the truecolor-blend dst read window at
 # 2 words instead of 4.  A/B/C fits at the stored seed: W=4 17,899 ALM
@@ -218,19 +218,21 @@ ifeq ($(OS30_SDRAM166),1)
 DEFS += INCLUDE_OS30_SDRAM166
 endif
 
-# Opt-in: CPU, GPU and SDRAM at 95 MHz (INCLUDE_CLK95, mf_pllram_95), with
-# its own settings file (the PLL source) and seed, so a plain os30 build,
-# its source list and its seed fingerprint stay as they are.
-#   make sweep VARIANT=os30 OS30_CLK95=1 SWEEP_MIN=.. SWEEP_MAX=..
-# Seed 7 of seeds 1-24 (seeds/os30-clk95.seed), 2026-12-07: setup +0.180 ns,
+# Clock: 95 MHz by default (INCLUDE_CLK95, mf_pllram_95), the floor the
+# Pocket cores run at.  OS30_CLK95=0 builds the earlier 100 MHz os30, which
+# does not close timing, with seeds/os30-clk100.seed.  The Half-Life profile
+# and the SDRAM clock experiments keep their own clocks and seeds.
+#   make sweep VARIANT=os30 SWEEP_MIN=.. SWEEP_MAX=..
+# Seed 7 of seeds 1-24 (seeds/os30.seed), 2026-12-07: setup +0.180 ns,
 # TNS 0, worst hold +0.095 ns, no negative slack on any clock or corner;
 # 16,488 ALMs, 297 M10K, 42 DSP. 6 of the 24 seeds close (also 1, 23, 16, 9,
 # 17), mean -0.22 ns, 1 fails hold. Without the macros and fitter settings
 # below (variants/os30-clk95.qsf) the best of the same seeds was -0.383 ns
 # and the mean -1.07 ns.
+OS30_CLK95 ?= $(if $(filter 1,$(OS30_HALFLIFE) $(OS30_SDRAM166))$(OS30_SDRAM_FAST),0,1)
 ifeq ($(OS30_CLK95),1)
 DEFS += INCLUDE_CLK95
-# Timing only, same pixels (cd src/fpga/test && make gpu-acceptance-os30-clk95):
+# Timing only, same pixels (cd src/fpga/test && make gpu-acceptance-os30-core):
 # the span count words in registers instead of an M10K (GS_SPCOUNT_REG), the
 # edge walker's clip compare from precomputed increments
 # (INCLUDE_EW_CLAMP_SELECT), registered span-count flags
@@ -238,7 +240,8 @@ DEFS += INCLUDE_CLK95
 # Half-Life profile it changes 10 truecolor/RGB acceptance results.
 DEFS += GS_SPCOUNT_REG INCLUDE_EW_CLAMP_SELECT INCLUDE_SP_COUNT_FLAGS
 PROFILE_QSF := variants/os30-clk95.qsf
-SEED_FILE   := seeds/os30-clk95.seed
+else ifneq ($(OS30_HALFLIFE),1)
+SEED_FILE   := seeds/os30-clk100.seed
 endif
 
 # Opt-in experiment, never selected by a normal build or sweep: CPU/GPU stay
@@ -280,7 +283,7 @@ DEFS += INCLUDE_SDRAM_WQ_MLAB INCLUDE_CPU_WRQ_MLAB
 # Exact compact-v7 same-triangle span lookahead (private integration candidate).
 DEFS += INCLUDE_SPAN_LOOKAHEAD
 
-# Saved seed (seeds/os30.seed), 2026-12-06: 22, re-swept after the Pocket LCD
+# 100 MHz seed (seeds/os30-clk100.seed, OS30_CLK95=0), 2026-12-06: 22, re-swept after the Pocket LCD
 # read lead (LCD_H_READ_LEAD, set to 2 in os30/core_top.v too). Seeds 1-32
 # at 100 MHz: seed 22 setup -0.816 ns, TNS -97.9 ns (main clock, both slow
 # corners), worst hold +0.015 ns; 16,099 ALMs, 298 M10K, 42 DSP. Next best:
