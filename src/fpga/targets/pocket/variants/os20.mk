@@ -28,6 +28,9 @@ DEFS := INCLUDE_ANALOGIZER INCLUDE_HW_MIXER INCLUDE_TRANSLUC \
 # Saved seed (seeds/os20.seed), 2026-12-06: 33 of seeds 1-48 at 95 MHz,
 # setup -0.024 ns on one endpoint at the slow 85C corner only (slow 0C
 # +0.123 ns), TNS about 0, worst hold +0.023 ns; 16,166 ALMs, 294 M10K,
-# 22 DSP; estimated 94.83 MHz. Accepted as good enough: none of the 48
-# seeds closes (next: seed 19 -0.098 ns; mean -0.52 ns, 12 fail hold).
+# 22 DSP; estimated 94.83 MHz. Accepted as good enough: none of seeds 1-96
+# closes (seed 54 -0.010 ns fails hold; next valid: seed 59 -0.098 ns, seed
+# 19 -0.098 ns). The limit is one path inside the dual-issue CPU (lane 1
+# SRC1 -> lane 0 SRC2). Tightening the clock by 0.15 ns for the fitter only
+# made seeds 29-36 worse (mean -0.43 -> -0.56 ns).
 DEFS += INCLUDE_CLK95
