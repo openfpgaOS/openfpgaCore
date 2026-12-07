@@ -1169,12 +1169,19 @@ os30_core_flags = +define+GPU_TB_OS30_CORE -I$(TARGET_DIR) \
 	-GINCLUDE_PARAM_SPAN_Q29=0 -GGPU_WRITE_COMBINE=0
 OS30_VARIANT_DEFS = $(shell $(MAKE) --no-print-directory -s -C $(TARGET_DIR) print-defs VARIANT=os30)
 OS30_HL_VARIANT_DEFS = $(shell $(MAKE) --no-print-directory -s -C $(TARGET_DIR) print-defs VARIANT=os30 OS30_HALFLIFE=1)
+OS30_CLK95_VARIANT_DEFS = $(shell $(MAKE) --no-print-directory -s -C $(TARGET_DIR) print-defs VARIANT=os30 OS30_CLK95=1)
 GPU_ACCEPT_OS30C_DIR = obj_dir_gpu_acceptance_os30c
 GPU_ACCEPT_OS30HL_DIR = obj_dir_gpu_acceptance_os30hl
-.PHONY: gpu-acceptance-os30-core gpu-acceptance-os30-halflife
+GPU_ACCEPT_OS30C95_DIR = obj_dir_gpu_acceptance_os30c95
+.PHONY: gpu-acceptance-os30-core gpu-acceptance-os30-halflife gpu-acceptance-os30-clk95
 gpu-acceptance-os30-core: $(GPU_ACCEPT_OS30C_DIR)/V$(GPU_TOP)
 	@printf "\n=== GPU acceptance suite (os30 GPU copies, os30 macros) ===\n"
 	./$(GPU_ACCEPT_OS30C_DIR)/V$(GPU_TOP)
+# The OS30_CLK95=1 profile adds timing-only GPU macros; it must pass the same
+# suite as plain os30, with no failures.
+gpu-acceptance-os30-clk95: $(GPU_ACCEPT_OS30C95_DIR)/V$(GPU_TOP)
+	@printf "\n=== GPU acceptance suite (os30 GPU copies, OS30_CLK95 profile) ===\n"
+	./$(GPU_ACCEPT_OS30C95_DIR)/V$(GPU_TOP)
 gpu-acceptance-os30-halflife: $(GPU_ACCEPT_OS30HL_DIR)/V$(GPU_TOP)
 	@printf "\n=== GPU acceptance suite (os30 GPU copies, Half-Life profile) ===\n"
 	./$(GPU_ACCEPT_OS30HL_DIR)/V$(GPU_TOP) > $(GPU_ACCEPT_OS30HL_DIR)/run.log || true
@@ -1186,6 +1193,10 @@ gpu-acceptance-os30-halflife: $(GPU_ACCEPT_OS30HL_DIR)/V$(GPU_TOP)
 $(GPU_ACCEPT_OS30C_DIR)/V$(GPU_TOP): $(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
 	$(VERILATOR) $(VERILATOR_FLAGS) $(call os30_core_flags,$(OS30_VARIANT_DEFS)) $(addprefix +define+,$(OS30_VARIANT_DEFS)) \
 		--top-module $(GPU_TOP) --Mdir $(GPU_ACCEPT_OS30C_DIR) -I$(COMMON_DIR) \
+		$(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
+$(GPU_ACCEPT_OS30C95_DIR)/V$(GPU_TOP): $(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
+	$(VERILATOR) $(VERILATOR_FLAGS) $(call os30_core_flags,$(OS30_CLK95_VARIANT_DEFS)) $(addprefix +define+,$(OS30_CLK95_VARIANT_DEFS)) \
+		--top-module $(GPU_TOP) --Mdir $(GPU_ACCEPT_OS30C95_DIR) -I$(COMMON_DIR) \
 		$(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
 $(GPU_ACCEPT_OS30HL_DIR)/V$(GPU_TOP): $(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
 	$(VERILATOR) $(VERILATOR_FLAGS) $(call os30_core_flags,$(OS30_HL_VARIANT_DEFS)) $(addprefix +define+,$(OS30_HL_VARIANT_DEFS)) \

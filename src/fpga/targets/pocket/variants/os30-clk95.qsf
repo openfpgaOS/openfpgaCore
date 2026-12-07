@@ -1,3 +1,14 @@
-# os30 OS30_CLK95=1 profile: the 95 MHz CPU/RAM PLL (INCLUDE_CLK95).  Listed
-# here, not in ap_core.qsf or os30.qsf, so plain os30 is unchanged.
+# os30 OS30_CLK95=1 profile.  Plain os30 does not read this file.
+#
+# The 95 MHz CPU/RAM PLL (INCLUDE_CLK95).  Listed here, not in ap_core.qsf or
+# os30.qsf, so plain os30 is unchanged.
 set_global_assignment -name VERILOG_FILE megafunctions/mf_pllram_95.v
+
+# The shared speed-oriented settings (ap_core.qsf) instead of os30.qsf's
+# BALANCED / AREA / no register duplication.  On seeds 9-16 at 95 MHz they
+# move the mean setup slack from -1.05 to -0.26 ns; the design still fits
+# (about 16,450 of 18,480 ALMs).  The CPU keeps its SPEED instance setting
+# from os30.qsf.
+set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"
+set_global_assignment -name OPTIMIZATION_TECHNIQUE SPEED
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION ON

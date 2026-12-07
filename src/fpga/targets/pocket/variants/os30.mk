@@ -222,12 +222,21 @@ endif
 # its own settings file (the PLL source) and seed, so a plain os30 build,
 # its source list and its seed fingerprint stay as they are.
 #   make sweep VARIANT=os30 OS30_CLK95=1 SWEEP_MIN=.. SWEEP_MAX=..
-# Seed 13 of seeds 1-24 (seeds/os30-clk95.seed), 2026-12-06: setup -0.383 ns,
-# TNS -3.3 ns (main clock, both slow corners), worst hold +0.114 ns; 16,004
-# ALMs, 298 M10K, 42 DSP; estimated 92.9 MHz. Timing is not closed at 95 MHz
-# either; the mean over the 24 seeds is -1.07 ns (at 100 MHz: -1.27 ns).
+# Seed 7 of seeds 1-24 (seeds/os30-clk95.seed), 2026-12-07: setup +0.180 ns,
+# TNS 0, worst hold +0.095 ns, no negative slack on any clock or corner;
+# 16,488 ALMs, 297 M10K, 42 DSP. 6 of the 24 seeds close (also 1, 23, 16, 9,
+# 17), mean -0.22 ns, 1 fails hold. Without the macros and fitter settings
+# below (variants/os30-clk95.qsf) the best of the same seeds was -0.383 ns
+# and the mean -1.07 ns.
 ifeq ($(OS30_CLK95),1)
 DEFS += INCLUDE_CLK95
+# Timing only, same pixels (cd src/fpga/test && make gpu-acceptance-os30-clk95):
+# the span count words in registers instead of an M10K (GS_SPCOUNT_REG), the
+# edge walker's clip compare from precomputed increments
+# (INCLUDE_EW_CLAMP_SELECT), registered span-count flags
+# (INCLUDE_SP_COUNT_FLAGS).  GS_LIGHT_SCALE_REG is left out: outside the
+# Half-Life profile it changes 10 truecolor/RGB acceptance results.
+DEFS += GS_SPCOUNT_REG INCLUDE_EW_CLAMP_SELECT INCLUDE_SP_COUNT_FLAGS
 PROFILE_QSF := variants/os30-clk95.qsf
 SEED_FILE   := seeds/os30-clk95.seed
 endif
