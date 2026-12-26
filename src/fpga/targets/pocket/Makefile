@@ -70,6 +70,8 @@ endif
 # Opt-in: shorter memory path and the CPU for it, on top of the optimized profiles.
 ifeq ($(FASTPATH),1)
 include fastpath/fastpath.mk
+else ifneq ($(filter 1,$(SDRAM_142)),)
+$(error SDRAM_142=1 needs FASTPATH=1)
 endif
 VARIANT_DEFS := $(DEFS)
 

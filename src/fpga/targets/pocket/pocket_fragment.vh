@@ -15,6 +15,9 @@ reg [37:0] hlp_bias_s1;
 reg [15:0] hlp_bias_s2;
 reg [15:0] hlp_fog_r, hlp_fog_g, hlp_fog_b;
 reg [8:0] hlp_fog_offset;
+`ifdef INCLUDE_SCREEN_TINT
+reg [7:0] hlp_tint_keep;    // 255 - alpha of the tint
+`endif
 reg [15:0] hlp_fog_loaded;
 `ifdef INCLUDE_HLP_FOG_M10K
 // One M10K (512x18) instead of 16 MLABs. Table writes (0x61) and fragment
@@ -73,7 +76,16 @@ always @(posedge clk) begin
                 endcase
             end
             1: begin hlp_fog_r <= ring_rd_data[15:0]; hlp_fog_g <= ring_rd_data[31:16]; end
+`ifdef INCLUDE_GPU_FASTPATH
+            2: begin
+                hlp_fog_b <= ring_rd_data[15:0];
+`ifdef INCLUDE_SCREEN_TINT
+                hlp_tint_keep <= ring_rd_data[23:16];
+`endif
+            end
+`else
             2: hlp_fog_b <= ring_rd_data[15:0];
+`endif
         endcase
         if (hlp_table_word && pay_idx == 0) hlp_fog_offset <= {ring_rd_data[8:5], 5'b0};
         if (hlp_table_word && pay_idx == 32) hlp_fog_loaded[hlp_fog_offset[8:5]] <= 1'b1;
@@ -256,6 +268,37 @@ always @(posedge clk)begin
             hlp_finished_color<={hlp_norm_r[10:6],hlp_norm_g[11:6],hlp_norm_b[10:6]};
             hlp_finished_valid<=1;
         end
+    end
+end
+`endif
+
+`ifdef INCLUDE_SCREEN_TINT
+// Screen tint: one constant colour mixed over every pixel in the fog's place
+// (control bit 6, cores without fog). The state command carries source*alpha
+// per channel in the fog colour's registers, so a channel is one product and
+// one sum; the quotient is that of hlp_blend_finish for source-over. The sum
+// cannot exceed 255*maximum, so it needs no clamp.
+reg hlp_tint_on;
+reg [13:0] hlp_tint_r,hlp_tint_g,hlp_tint_b;
+function [5:0] hlp_tint_finish;
+    input [13:0] sum;
+    reg [8:0] carry;
+    begin
+        carry={3'd0,sum[13:8]}+{1'b0,sum[7:0]};
+        hlp_tint_finish=sum[13:8]+{5'd0,|carry[8:7]};
+    end
+endfunction
+wire [5:0] hlp_tint_fr=hlp_tint_finish(hlp_tint_r);
+wire [5:0] hlp_tint_fg=hlp_tint_finish(hlp_tint_g);
+wire [5:0] hlp_tint_fb=hlp_tint_finish(hlp_tint_b);
+wire [15:0] hlp_tint_color={hlp_tint_fr[4:0],hlp_tint_fg,hlp_tint_fb[4:0]};
+always @(posedge clk)begin
+    // Draw state is settled before fragments enter the pipeline.
+    hlp_tint_on<=hlp_control[7]&&hlp_control[6];
+    if(state==S_FRAG_PIPE&&!fp_pipe_stall)begin
+        hlp_tint_r<=p2h2_color[15:11]*hlp_tint_keep+hlp_fog_r[12:0];
+        hlp_tint_g<=p2h2_color[10:5]*hlp_tint_keep+hlp_fog_g[13:0];
+        hlp_tint_b<=p2h2_color[4:0]*hlp_tint_keep+hlp_fog_b[12:0];
     end
 end
 `endif

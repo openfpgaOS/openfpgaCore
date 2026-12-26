@@ -960,6 +960,9 @@ wire        cram1_up_busy;
 `ifdef INCLUDE_TEX_MEM
 // CRAM1 controller burst-read interface (adapter <-> controller)
 wire        c1_burst_rd;
+`ifdef INCLUDE_TEX_FAST_START
+wire        c1_burst_can, c1_burst_go;
+`endif
 wire [21:0] c1_burst_addr;
 wire [4:0]  c1_burst_len;
 wire [31:0] c1_burst_q;
@@ -993,6 +996,9 @@ cram1_controller #(.CLOCK_SPEED(`ifdef INCLUDE_OS30_SDRAM166 83.0 `else 100.0 `e
     .word_addr(cram1_up_addr), .word_data(cram1_up_wdata), .word_wstrb(4'b1111),
     .word_q(), .word_busy(cram1_up_busy), .word_q_valid(),
     // sync-burst read — GPU texture fills
+`ifdef INCLUDE_TEX_FAST_START
+    .burst_can(c1_burst_can), .burst_go(c1_burst_go),
+`endif
     .burst_rd(c1_burst_rd), .burst_addr(c1_burst_addr), .burst_len(c1_burst_len),
     .burst_q(c1_burst_q), .burst_q_valid(c1_burst_q_valid), .burst_busy(c1_burst_busy),
     // Variable latency, code 4: AS1C8M16PL Table 5 permits 133 MHz.
@@ -1033,6 +1039,9 @@ gpu_cram1_tex_adapter cram1_tex_adapter (
     .arvalid(c1_shared_arvalid), .arready(c1_shared_arready),
     .araddr(c1_shared_araddr), .arlen(c1_shared_arlen),
     .rvalid(c1_shared_rvalid), .rdata(c1_shared_rdata), .rlast(c1_shared_rlast),
+`ifdef INCLUDE_TEX_FAST_START
+    .burst_can(c1_burst_can), .burst_go(c1_burst_go),
+`endif
     .burst_rd(c1_burst_rd), .burst_addr(c1_burst_addr), .burst_len(c1_burst_len),
     .burst_q(c1_burst_q), .burst_q_valid(c1_burst_q_valid), .burst_busy(c1_burst_busy)
 );
@@ -3244,7 +3253,9 @@ assign video_hs = vidout_hs;
 `ifdef INCLUDE_FASTPATH
     localparam SDRAM_WRITE_PIPE =
 `ifdef INCLUDE_SDRAM_WRITE_PIPE
-  `ifdef OS30_SDRAM_BRIDGED
+  `ifdef INCLUDE_SDRAM_RATIO
+        1;   // this bridge carries the commit pulse
+  `elsif OS30_SDRAM_BRIDGED
         0;
   `else
         1;
@@ -3380,7 +3391,11 @@ assign video_hs = vidout_hs;
     wire mem_s_wlast;
     wire mem_s_bvalid;
     wire [1:0] mem_s_bresp;
+`ifdef INCLUDE_SDRAM_RATIO
+    wire mem_s_bready, mem_s_wcont, mem_s_bcommit;
+`else
     wire mem_s_bready, mem_s_wcont;
+`endif
     wire sdram_fast_reset_n, sdram_cpu_reset_n;
 `ifdef OS30_SDRAM_BRIDGED
     // PLL reset only: the memory fabric must finish saves across CPU resets.
@@ -3394,6 +3409,38 @@ assign video_hs = vidout_hs;
         else sdram_cpu_reset_sync <= {sdram_cpu_reset_sync[1:0], 1'b1};
     assign sdram_fast_reset_n = sdram_fast_reset_sync[2];
     assign sdram_cpu_reset_n = sdram_cpu_reset_sync[2];
+`ifdef INCLUDE_SDRAM_RATIO
+    wire scan_cfg_take;
+    // Both clocks from one PLL: single registers across, timed like any other path.
+    assign mem_s_bready = 1'b1;
+    sdram_ratio_bridge sdram_ratio (
+        .s_clk(clk_cpu), .m_clk(clk_ram_controller), .reset_n(pll_ram_locked),
+        .s_arvalid(arb_s_arvalid), .m_arvalid(mem_s_arvalid),
+        .s_arready(arb_s_arready), .m_arready(mem_s_arready),
+        .s_araddr(arb_s_araddr), .m_araddr(mem_s_araddr),
+        .s_arlen(arb_s_arlen), .m_arlen(mem_s_arlen),
+        .s_rvalid(arb_s_rvalid), .m_rvalid(mem_s_rvalid),
+        .s_rready(arb_s_rready), .m_rready(mem_s_rready),
+        .s_rdata(arb_s_rdata), .m_rdata(mem_s_rdata),
+        .s_rresp(arb_s_rresp), .m_rresp(mem_s_rresp),
+        .s_rlast(arb_s_rlast), .m_rlast(mem_s_rlast),
+        .s_awvalid(arb_s_awvalid), .m_awvalid(mem_s_awvalid),
+        .s_awready(arb_s_awready), .m_awready(mem_s_awready),
+        .s_awaddr(arb_s_awaddr), .m_awaddr(mem_s_awaddr),
+        .s_awlen(arb_s_awlen), .m_awlen(mem_s_awlen),
+        .s_wvalid(arb_s_wvalid), .m_wvalid(mem_s_wvalid),
+        .s_wready(arb_s_wready), .m_wready(mem_s_wready),
+        .s_wdata(arb_s_wdata), .m_wdata(mem_s_wdata),
+        .s_wstrb(arb_s_wstrb), .m_wstrb(mem_s_wstrb),
+        .s_wlast(arb_s_wlast), .m_wlast(mem_s_wlast),
+        .s_bvalid(arb_s_bvalid), .m_bvalid(mem_s_bvalid),
+        .s_bresp(arb_s_bresp), .m_bresp(mem_s_bresp),
+        .s_wcont(arb_s_wcont), .m_wcont(mem_s_wcont),
+        .s_bcommit(arb_s_bcommit), .m_bcommit(mem_s_bcommit),
+        // The picture output fetches on the fast clock itself.
+        .scan_req(1'b0), .m_scan_req(), .m_scan_done(1'b0), .scan_done(), .m_capture(scan_cfg_take)
+    );
+`else
     assign mem_s_wcont = 1'b0; // Clock crossing can insert WVALID bubbles.
     axi_sdram_clock_bridge sdram_clock_bridge (
         .s_clk(clk_cpu), .m_clk(clk_ram_controller), .reset_n(pll_ram_locked),
@@ -3419,6 +3466,7 @@ assign video_hs = vidout_hs;
         .s_bresp(arb_s_bresp), .m_bresp(mem_s_bresp),
         .s_bready(1'b1), .m_bready(mem_s_bready)
     );
+`endif
 `else
     assign mem_s_arvalid = arb_s_arvalid;
     assign arb_s_arready = mem_s_arready;
@@ -3486,7 +3534,9 @@ assign video_hs = vidout_hs;
         .s_axi_bready(mem_s_bready),
         .s_axi_bresp(mem_s_bresp),
         .s_axi_wcont(mem_s_wcont),
-`ifdef INCLUDE_FASTPATH
+`ifdef INCLUDE_SDRAM_RATIO
+        .s_axi_bcommit(mem_s_bcommit),
+`elsif INCLUDE_FASTPATH
         .s_axi_bcommit(arb_s_bcommit),
 `endif
         .sdram_rd(sdram_slave_rd),
@@ -3594,6 +3644,24 @@ assign video_hs = vidout_hs;
     wire        video_burst_data_valid;
     wire        video_burst_data_done;
     
+    // Picture settings: CPU clock registers, read by the scanout on the SDRAM clock.
+`ifdef INCLUDE_SDRAM_RATIO
+    wire [24:0] scan_fb_display_addr;
+    wire [2:0] scan_color_mode;
+    wire [9:0] scan_fb_width;
+    wire [9:0] scan_fb_height;
+    wire [15:0] scan_fb_stride;
+    wire [24:0] scan_analog_src_fb_addr;
+    wire [2:0] scan_analog_src_color_mode;
+    wire [9:0] scan_analog_src_fb_width;
+    wire [9:0] scan_analog_src_fb_height;
+    wire [15:0] scan_analog_src_fb_stride;
+    // One register on the fast clock takes all of them at the same edge, not at one that comes too soon after the CPU clock.
+    (* preserve, dont_replicate *) reg [127:0] scan_cfg;
+    always @(posedge clk_ram_controller) if (scan_cfg_take) scan_cfg <= {fb_display_addr, color_mode, fb_width, fb_height, fb_stride, analog_src_fb_addr, analog_src_color_mode, analog_src_fb_width, analog_src_fb_height, analog_src_fb_stride};
+    assign {scan_fb_display_addr, scan_color_mode, scan_fb_width, scan_fb_height, scan_fb_stride, scan_analog_src_fb_addr, scan_analog_src_color_mode, scan_analog_src_fb_width, scan_analog_src_fb_height, scan_analog_src_fb_stride} = scan_cfg;
+`endif
+
     video_CRT_scanout_indexed_BRAM #(
         // No Analogizer ⇒ no consumer for the analog raster: prune the
         // dedicated 240p fetch, the analog leg of the shared output
@@ -3654,11 +3722,19 @@ assign video_hs = vidout_hs;
         .analog_vblank(analogizer_scan_vblank),
         .analog_hsync(analogizer_scan_hsync),
         .analog_vsync(analogizer_scan_vsync),
+`ifdef INCLUDE_SDRAM_RATIO
+        .fb_base_addr(scan_fb_display_addr),
+        .color_mode(scan_color_mode),
+        .fb_width(scan_fb_width),
+        .fb_height(scan_fb_height),
+        .fb_stride(scan_fb_stride),
+`else
         .fb_base_addr(fb_display_addr),
         .color_mode(color_mode),
         .fb_width(fb_width),
         .fb_height(fb_height),
         .fb_stride(fb_stride),
+`endif
         .out_width(crt_h_active),
         .out_height(crt_v_active),
         // Analog framebuffer params, driven from the dedicated analog-fb
@@ -3666,11 +3742,19 @@ assign video_hs = vidout_hs;
         // buffer, geometry = the app's geometry held independently of the LCD.
         // In Pocket LCD = On/Off this equals the app the LCD shows; in Terminal
         // the LCD switches to the console while the analog keeps the app.
+`ifdef INCLUDE_SDRAM_RATIO
+        .analog_fb_base_addr(scan_analog_src_fb_addr),
+        .analog_color_mode(scan_analog_src_color_mode),
+        .analog_fb_width(scan_analog_src_fb_width),
+        .analog_fb_height(scan_analog_src_fb_height),
+        .analog_fb_stride(scan_analog_src_fb_stride),
+`else
         .analog_fb_base_addr(analog_src_fb_addr),
         .analog_color_mode(analog_src_color_mode),
         .analog_fb_width(analog_src_fb_width),
         .analog_fb_height(analog_src_fb_height),
         .analog_fb_stride(analog_src_fb_stride),
+`endif
         // Output geometry = the LCD output size (crt_h/v_active), NOT the app's
         // native FB size. The analog vertical scaler then upscales the native
         // app (e.g. 320x240) to fill the 480p frame, exactly like the LCD/vidout
@@ -4215,6 +4299,10 @@ gpu_core #(
     .memory_barrier_done(gpu_cache_barrier_done),
     .memory_barrier_req(gpu_cache_barrier_req),
     .cache_clear_bypass(gpu_cache_clear_bypass),
+`ifdef INCLUDE_RC_FAST_CLEAR
+    .cache_fc_start(gpu_cache_fc_start), .cache_fc_run(gpu_cache_fc_run), .cache_fc_base(gpu_cache_fc_base),
+    .cache_fc_value(gpu_cache_fc_value), .cache_fc_done(gpu_cache_fc_done),
+`endif
     .cache_soft_reset(gpu_cache_soft_reset),
     .cache_tex_flush(gpu_cache_tex_flush),
     .busy(gpu_busy_core),
@@ -4278,6 +4366,11 @@ wire        gpu_busy_core;
 wire [31:0] gpu_reg_rdata_core;
 wire        gpu_cache_barrier_done, gpu_cache_barrier_req, gpu_cache_clear_bypass;
 wire        gpu_cache_soft_reset, gpu_cache_tex_flush;
+`ifdef INCLUDE_RC_FAST_CLEAR
+wire        gpu_cache_fc_start, gpu_cache_fc_run, gpu_cache_fc_done;
+wire [25:0] gpu_cache_fc_base;
+wire [7:0]  gpu_cache_fc_value;
+`endif
 wire        gpu_cache_busy, gpu_cache_has_lines, gpu_cache_flush_done;
 wire [25:0] gpu_cache_m_araddr, gpu_cache_m_awaddr;
 reg         gpu_cache_idle_flush;
@@ -4306,6 +4399,10 @@ gpu_color_depth_cache #(
     .clk(clk_cpu), .reset_n(reset_n_cpu_media && !gpu_cache_soft_reset), .bus_reset_n(reset_n_cpu_media),
     .range0_lo(26'd0), .range0_hi(26'd0), .range1_lo(26'd0), .range1_hi(26'd0),
     .write_no_allocate(gpu_cache_clear_bypass),
+`ifdef INCLUDE_RC_FAST_CLEAR
+    .fc_start(gpu_cache_fc_start), .fc_run(gpu_cache_fc_run), .fc_base_in(gpu_cache_fc_base),
+    .fc_value_in(gpu_cache_fc_value), .fc_done(gpu_cache_fc_done),
+`endif
     .flush_req((gpu_cache_barrier_req && gpu_cache_has_lines) || gpu_cache_idle_flush
                || gpu_cache_tex_flush_pending),
     .flush_done(gpu_cache_flush_done), .busy(gpu_cache_busy), .has_lines(gpu_cache_has_lines),
@@ -4447,7 +4544,12 @@ io_sdram #(
     // 133/150 MHz.  Refresh every 7.36 us as at 100 MHz.
     , .FAST_166(1)
     , .REFRESH_INTERVAL((`OS30_SDRAM_FAST_MHZ == 166) ? 1227 :
+`ifdef INCLUDE_SDRAM_RATIO
+                        (`OS30_SDRAM_FAST_MHZ == 150) ? 1104 :
+                        (`OS30_SDRAM_FAST_MHZ == 142) ? 1050 : 981)
+`else
                         (`OS30_SDRAM_FAST_MHZ == 150) ? 1104 : 981)
+`endif
     , .FAST_RD_HALF(`OS30_SDRAM_FAST_RD_HALF)
     , .FAST_CLKOUT(`OS30_SDRAM_FAST_CLKOUT)
 `elsif INCLUDE_OS30_SDRAM166

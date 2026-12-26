@@ -5,6 +5,8 @@
 //   MHZ=133  133.333 MHz  (3:4, VCO 800 MHz)
 //   MHZ=150  150.000 MHz  (2:3, VCO 600/1200 MHz)
 //   MHZ=166  166.667 MHz  (3:5, VCO 1000 MHz)
+// With INCLUDE_SDRAM_RATIO the CPU and GPU run at 95 MHz:
+//   MHZ=142  142.500 MHz  (2:3)
 // PHASE_PS is the out1 (pin clock) phase; only used when io_sdram forwards
 // out1 (FAST_CLKOUT 0/1).  Empty module text unless the define is set, so
 // every other build preprocesses to the same tokens.
@@ -41,6 +43,9 @@ module mf_pllram_fast #(
     localparam [8*10-1:0] PHASE1 = ps_string(PHASE_PS);
     localparam FAST_FREQ = (MHZ == 166) ? "166.666666 MHz" :
                            (MHZ == 150) ? "150.000000 MHz" :
+`ifdef INCLUDE_SDRAM_RATIO
+                           (MHZ == 142) ? "142.500000 MHz" :
+`endif
                                           "133.333333 MHz";
 
     altera_pll #(
@@ -54,7 +59,11 @@ module mf_pllram_fast #(
         .output_clock_frequency1(FAST_FREQ),
         .phase_shift1(PHASE1),
         .duty_cycle1(50),
+`ifdef INCLUDE_SDRAM_RATIO
+        .output_clock_frequency2((MHZ == 142) ? "95.000000 MHz" : "100.000000 MHz"),
+`else
         .output_clock_frequency2("100.000000 MHz"),
+`endif
         .phase_shift2("0 ps"),
         .duty_cycle2(50),
         .output_clock_frequency3("0 MHz"),

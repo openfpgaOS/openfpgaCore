@@ -2364,15 +2364,35 @@ static inline void of_gpu_clear_rect(uint32_t start_byte_addr,
  * bits [31:16].  When stride==0 the GPU falls back to the SET_FB-
  * resident global stride (matches plain of_gpu_clear_rect).  See
  * docs/cr-gpu-clear-rect-stride.md for the rationale. */
+static inline void of_gpu_clear_rect_flags(uint32_t start_byte_addr,
+                                            uint16_t w, uint16_t h,
+                                            uint16_t stride,
+                                            uint32_t color_flags) {
+    _gpu_cmd_header(GPU_CMD_CLEAR_RECT, 3);
+    _gpu_ring_write(start_byte_addr);
+    _gpu_ring_write(((uint32_t)w << 16) | (uint32_t)h);
+    _gpu_ring_write(((uint32_t)stride << 16) | color_flags);
+}
+
 static inline void of_gpu_clear_rect_strided(uint32_t start_byte_addr,
                                               uint16_t w, uint16_t h,
                                               uint16_t stride,
                                               uint8_t color) {
-    _gpu_cmd_header(GPU_CMD_CLEAR_RECT, 3);
-    _gpu_ring_write(start_byte_addr);
-    _gpu_ring_write(((uint32_t)w << 16) | (uint32_t)h);
-    _gpu_ring_write(((uint32_t)stride << 16) | (uint32_t)color);
+    of_gpu_clear_rect_flags(start_byte_addr, w, h, stride, color);
 }
+
+/* Flag for of_gpu_clear_rect_flags(), added to the 8-bit colour: only the GPU
+ * reads this buffer (a depth buffer).  The os30 render cache
+ * (INCLUDE_RC_FAST_CLEAR) then keeps one bit per 64-byte line and leaves the
+ * SDRAM alone.  Older cores ignore the flag and clear as before.
+ *  - The fast way needs a start address and stride that are multiples of 64,
+ *    w == stride < 1024 bytes and h < 256.  Other rectangles are cleared as
+ *    before.
+ *  - The CPU must not read the buffer afterwards.
+ *  - One buffer at a time: the next flagged clear ends the one before.
+ *  - Before the GPU uses the memory for something else, clear it without the
+ *    flag or reset the GPU. */
+#define OF_GPU_CLEAR_GPU_ONLY 0x100u
 
 static inline void
 _gpu_emit_param_span_list(const of_gpu_param_span_list_t *p,
@@ -3544,6 +3564,12 @@ static inline void of_gpu_clear_rect_strided(uint32_t addr, uint16_t w,
                                              uint16_t h, uint16_t stride,
                                              uint8_t color) {
     (void)addr; (void)w; (void)h; (void)stride; (void)color;
+}
+#define OF_GPU_CLEAR_GPU_ONLY 0x100u
+static inline void of_gpu_clear_rect_flags(uint32_t addr, uint16_t w,
+                                           uint16_t h, uint16_t stride,
+                                           uint32_t color_flags) {
+    (void)addr; (void)w; (void)h; (void)stride; (void)color_flags;
 }
 static inline void of_gpu_draw_affine_span_group(const of_gpu_affine_span_group_t *g) {
     (void)g;

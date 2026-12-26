@@ -41,6 +41,13 @@ module gpu_color_depth_cache #(
     input wire clk, reset_n, bus_reset_n,
     input wire [ADDR_W-1:0] range0_lo, range0_hi, range1_lo, range1_hi,
     input wire write_no_allocate,
+`ifdef INCLUDE_RC_FAST_CLEAR
+    // Fast clear: fc_start with base and value, then fc_run for one clock per line of the region.
+    input wire fc_start, fc_run,
+    input wire [ADDR_W-1:0] fc_base_in,
+    input wire [7:0] fc_value_in,
+    output reg fc_done,
+`endif
     input wire flush_req,
     output wire flush_done, busy, has_lines,
     input wire s_arvalid,
@@ -93,9 +100,16 @@ localparam INIT=0, IDLE=1, LOOK_WAIT=2, LOOK=3, R_WAIT=4, R_WORD=5,
            WB_FIRST=14, WB_AW=15, WB_DATA=16,
            BY_AR=18, BY_R=19, BY_AW=20, BY_W=21, BY_B=22,
            MAINT_WAIT=23, MAINT=24, MAINT_DONE=25, R_ACCEPT=26, FILL_CHECK=27;
+`ifdef INCLUDE_RC_FAST_CLEAR
+localparam FC_BY=28, FC_BY2=29;
+`endif
 reg [4:0] state;
 reg [ADDR_W-1:0] addr;
 reg [8:0] left;
+`ifdef INCLUDE_RC_FIRST_LEN
+// Timing: length of the accepted burst. A whole bypass has not counted left down before BY_AR and BY_AW.
+reg [7:0] first_len;
+`endif
 reg read_op, bypass_whole, maintenance, replacing_valid, fill_new;
 reg [INDEX_BITS-1:0] walk, slot;
 reg [INDEX_BITS:0] live_lines;
@@ -103,6 +117,24 @@ reg [WORD_BITS-1:0] beat, dirty_first, dirty_last, wb_pos, wb_last;
 reg [TAG_BITS-1:0] victim_tag;
 reg bounds_fresh;
 reg fwd_stop;       // early restart reached a word the fill does not cover
+`ifdef INCLUDE_RC_QUICK_CLEAR
+// The groups of four words are cleared in the order last dirty group+1 ... last dirty group. clr is the group cleared last.
+reg [WORD_BITS-3:0] clr;
+wire [WORD_BITS-3:0] clr_next=clr+1'b1, clr_end=dirty_last[WORD_BITS-1:2];
+wire clr_done=clr_next==clr_end;
+// Behind the reader of a writeback: groups after the last dirty word or completely read. A line with the clear value waits for WCLEAR.
+`ifdef INCLUDE_RC_EARLY_FILL
+wire clr_free=!read_op && !clr_done && (clr_next>clr_end || clr_next<wb_pos[WORD_BITS-1:2]);
+// Read miss on a dirty line: the fill is requested before the old line is written back.
+reg wb_pending;     // the replaced line is dirty and has not left yet
+reg fill_act;       // beats of a fill are still to come
+reg fill_redo;      // a beat came before its old word had left: empty the line, then look the request up again
+wire fill_early=fill_act && (state==WB_FIRST || state==WB_AW || state==WB_DATA);
+wire fill_safe=!fill_redo && beat<wb_pos;
+`else
+wire clr_free=!clr_done && (clr_next>clr_end || clr_next<wb_pos[WORD_BITS-1:2]);
+`endif
+`endif
 reg [WORD_BITS-1:0] current_first, current_last;
 // Two recently used lines avoid a tag-RAM lookup on alternating color/depth
 // accesses. Entries are invalidated on replacement and on maintenance entry.
@@ -122,6 +154,9 @@ wire same_line=(word_index!=WORD_BITS'(WORDS-1)) && cacheable(next_addr);
 // the RAM address; selecting with live data_ra would misalign prefetches.
 wire [39:0] data_q;
 reg data_we;
+`ifdef INCLUDE_RC_QUICK_CLEAR
+reg data_wall;      // write four neighbouring words at once: data_wa[1:0] is ignored
+`endif
 reg [DATA_BITS-1:0] data_ra, data_wa;
 reg [39:0] data_w;
 genvar b;
@@ -140,10 +175,26 @@ end else begin: data_banked
     localparam BANK_BITS=DATA_BITS-11, BANKS=1<<BANK_BITS;
     wire [39:0] bank_q [0:BANKS-1];
     reg [BANK_BITS-1:0] read_bank;
+`ifdef INCLUDE_RC_QUICK_CLEAR
+    // Neighbouring words lie in different banks.
+    always @(posedge clk) read_bank<=data_ra[BANK_BITS-1:0];
+    wire [10:0] bank_wa=data_wa[DATA_BITS-1:BANK_BITS], bank_ra=data_ra[DATA_BITS-1:BANK_BITS];
+`else
     always @(posedge clk) read_bank<=data_ra[DATA_BITS-1:11];
+`endif
     for(b=0;b<BANKS;b=b+1) begin: bank
         (* ramstyle = "M10K, no_rw_check" *) reg [39:0] data_mem [0:2047];
         reg [39:0] q;
+`ifdef INCLUDE_RC_QUICK_CLEAR
+        wire write_here=data_we && (data_wall || data_wa[BANK_BITS-1:0]==BANK_BITS'(b));
+        always @(posedge clk) begin
+            if(write_here) data_mem[bank_wa]<=data_w;
+            q<=data_mem[bank_ra];
+`ifdef CACHE_POISON_COLLISIONS
+            if(write_here && bank_wa==bank_ra) q<=~data_w;
+`endif
+        end
+`else
         wire write_here=data_we && data_wa[DATA_BITS-1:11]==BANK_BITS'(b);
         always @(posedge clk) begin
             if(write_here) data_mem[data_wa[10:0]]<=data_w;
@@ -152,6 +203,7 @@ end else begin: data_banked
             if(write_here && data_wa[10:0]==data_ra[10:0]) q<=~data_w;
 `endif
         end
+`endif
         assign bank_q[b]=q;
     end
     assign data_q=bank_q[read_bank];
@@ -233,6 +285,58 @@ generate for(w=0;w<WAYS;w=w+1) begin: tag_bank
     assign meta_q[w*META_BITS+:META_BITS]=q;
 end endgenerate
 wire [META_BITS-1:0] walk_meta=meta_q[walk[WAY_BITS-1:0]*META_BITS+:META_BITS];
+`ifdef INCLUDE_RC_FAST_CLEAR
+// One bit per line of the cleared region: the SDRAM does not have the clear value yet. addr is stable from the state
+// after its acceptance until the miss is served: fc_off is ready one clock later, fc_hit two clocks later, that is in
+// ALLOC for reads (REGISTER_READ_LOOKUP only) and in WCLEAR for all. The walk writes all bits, so none survives from an
+// older region.
+generate if(!REGISTER_READ_LOOKUP) begin: fc_config
+    fast_clear_needs_REGISTER_READ_LOOKUP error();
+end endgenerate
+localparam FC_BITS=12;
+(* ramstyle = "M10K, no_rw_check" *) reg fc_mem [0:(1<<FC_BITS)-1];
+reg fc_on, fc_walk, fc_q, fc_in;
+reg [ADDR_W-LINE_BITS-1:0] fc_base, fc_off;
+reg [FC_BITS-1:0] fc_idx;
+reg [7:0] fc_value;
+wire fc_near=fc_off[ADDR_W-LINE_BITS-1:FC_BITS]==0;
+// A burst of up to one line that starts in the line before the region may end inside it.
+`ifdef INCLUDE_RC_FIRST_LEN
+wire fc_touch=fc_near || &fc_off || first_len>=8'(WORDS);
+`else
+wire fc_touch=fc_near || &fc_off || left>9'(WORDS);
+`endif
+wire fc_hit=fc_in && fc_q;
+`ifdef INCLUDE_RC_QUICK_CLEAR
+wire fc_take=state==WCLEAR && fc_hit && clr_done;
+`else
+wire fc_take=state==WCLEAR && fc_hit && beat==WORD_BITS'(WORDS-1);
+`endif
+wire fc_we=fc_walk || fc_take;
+wire [FC_BITS-1:0] fc_wa=fc_walk ? fc_idx : fc_off[FC_BITS-1:0];
+always @(posedge clk) begin
+    if(fc_we) fc_mem[fc_wa]<=fc_walk && fc_run;
+    fc_q<=fc_mem[fc_off[FC_BITS-1:0]];
+`ifdef CACHE_POISON_COLLISIONS
+    if(fc_we && fc_wa==fc_off[FC_BITS-1:0]) fc_q<=~(fc_walk && fc_run);
+`endif
+    fc_off<=addr[ADDR_W-1:LINE_BITS]-fc_base;
+    fc_in<=fc_on && fc_near;
+    fc_done<=fc_walk && fc_idx=={FC_BITS{1'b1}};
+    if(fc_start) begin fc_base<=fc_base_in[ADDR_W-1:LINE_BITS]; fc_value<=fc_value_in; fc_idx<=0; end
+    else if(fc_walk) fc_idx<=fc_idx+1'b1;
+    if(!reset_n) begin fc_on<=0; fc_walk<=0; end
+    else if(fc_start) begin fc_on<=1; fc_walk<=1; end
+    else if(fc_idx=={FC_BITS{1'b1}}) fc_walk<=0;
+end
+`endif
+`ifdef INCLUDE_RC_QUICK_CLEAR
+`ifdef INCLUDE_RC_FAST_CLEAR
+wire clr_go=clr_free && !fc_hit;
+`else
+wire clr_go=clr_free;
+`endif
+`endif
 reg hit, empty;
 reg [INDEX_BITS-1:0] selected;
 reg [META_BITS-1:0] selected_meta;
@@ -315,11 +419,30 @@ always @* begin
 end
 // A bypass burst is posted when it spans at most one line's worth of words.
 wire [8:0] by_len=bypass_whole ? left : 9'd1;
+`ifdef INCLUDE_RC_FIRST_LEN
+wire [7:0] by_len1=bypass_whole ? first_len : 8'd0;     // by_len-1
+wire by_post=by_len1<8'(WORDS);
+wire by_cross=(9'(word_index)+9'(by_len1))>=9'(WORDS);
+`define RC_BY_LEN1 by_len1
+`ifdef VERILATOR
+always @(posedge clk) if(reset_n && (state==BY_AR || state==BY_AW || state==FC_BY2) && by_len1!=8'(by_len-9'd1)) $fatal(1, "MISMATCH first_len");
+`endif
+`else
 wire by_post=by_len<=9'(WORDS);
 wire by_cross=(9'(word_index)+by_len-9'd1)>=9'(WORDS);
+`define RC_BY_LEN1 bypass_whole ? 8'(left-1) : 0
+`endif
 reg by_posted;
 // Early restart: forward the current requested word while its fill beat lands.
+`ifdef INCLUDE_RC_EARLY_FILL
+wire fwd_now=((state==FILL_R && !fill_redo) || (fill_early && fill_safe)) && m_rvalid && left!=0 && !fwd_stop && beat==word_index;
+// Room for the two bursts of a whole line among the posted writes, so also in the write queue behind them.
+wire [WB_PTR-1:0] wb_tail_1=wb_tail+1'b1;
+wire wb_room=!wb_valid[wb_tail] && !wb_valid[wb_tail_1];
+wire early_ok=wb_room;   // room for both groups of the old line: the fill may go first
+`else
 wire fwd_now=state==FILL_R && m_rvalid && left!=0 && !fwd_stop && beat==word_index;
+`endif
 always @(posedge clk) begin
     if(!bus_reset_n) begin
         wb_valid<=0; wb_head<=0; wb_tail<=0;
@@ -338,8 +461,13 @@ end
 assign has_lines=(live_lines!=0);
 assign busy=(state!=IDLE && state!=MAINT_DONE) || wb_any;
 assign flush_done=state==MAINT_DONE && !wb_any;
+`ifdef INCLUDE_RC_READ_FIRST
+assign s_awready=state==IDLE && !flush_req && !s_arvalid;
+assign s_arready=state==IDLE && !flush_req;
+`else
 assign s_awready=state==IDLE && !flush_req;
 assign s_arready=state==IDLE && !flush_req && !s_awvalid;
+`endif
 // A full word replaces all 40 data/valid/dirty bits. W_WAIT already
 // owns its slot and metadata, so its stale data_q is irrelevant for this beat.
 wire write_get=(state==W_GET) || (SPECULATE_WRITE_HOT0 && state==W_WAIT && s_wstrb==4'hf);
@@ -354,8 +482,8 @@ always @* begin
             m_arvalid=!fill_blocked; m_araddr={addr[ADDR_W-1:LINE_BITS],{LINE_BITS{1'b0}}};
             m_arlen=8'(WORDS-1);
         end
-        BY_AR: begin m_arvalid=!wb_any; m_arlen=bypass_whole ? 8'(left-1) : 0; end
-        BY_AW: begin m_awvalid=by_post ? !wb_full : !wb_any; m_awlen=bypass_whole ? 8'(left-1) : 0; end
+        BY_AR: begin m_arvalid=!wb_any; m_arlen=`RC_BY_LEN1; end
+        BY_AW: begin m_awvalid=by_post ? !wb_full : !wb_any; m_awlen=`RC_BY_LEN1; end
         BY_W: begin m_wvalid=s_wvalid; m_wlast=bypass_whole ? left==1 : 1'b1; end
         WB_AW: begin
             m_awvalid=!wb_full;
@@ -373,6 +501,9 @@ end
 // proving mutually exclusive assignments scattered through the control FSM.
 always @* begin
     data_we=0; data_wa={slot,word_index}; data_w=data_q;
+`ifdef INCLUDE_RC_QUICK_CLEAR
+    data_wall=0;
+`endif
     data_ra={slot,word_index};
     meta_we=0; meta_wa=slot; meta_w=0;
     case(state)
@@ -390,7 +521,26 @@ always @* begin
 `endif
         LOOK: data_ra={selected,word_index};
         ALLOC: begin meta_we=1; meta_w={tag,{(2*WORD_BITS){1'b0}},2'b01}; end
+`ifdef INCLUDE_RC_FAST_CLEAR
+        WCLEAR: begin
+            // A cleared line becomes valid and dirty as a whole: the SDRAM still has older data everywhere.
+`ifdef INCLUDE_RC_QUICK_CLEAR
+            data_we=1; data_wall=1; data_wa={slot,clr_next,2'b00}; data_w=fc_hit ? {8'hff,{4{fc_value}}} : 40'd0;
+            // Written once, in the first of four clocks, so that W_WAIT reads the new bounds without a collision.
+            if(fc_hit && clr==clr_end) begin meta_we=1; meta_w={tag,{WORD_BITS{1'b1}},{WORD_BITS{1'b0}},2'b11}; end
+`else
+            data_we=1; data_wa={slot,beat}; data_w=fc_hit ? {8'hff,{4{fc_value}}} : 40'd0;
+            // Written once, in the first clock, so that W_WAIT reads the new bounds without a collision.
+            if(fc_hit && beat==0) begin meta_we=1; meta_w={tag,{WORD_BITS{1'b1}},{WORD_BITS{1'b0}},2'b11}; end
+`endif
+        end
+`else
+`ifdef INCLUDE_RC_QUICK_CLEAR
+        WCLEAR: begin data_we=1; data_wall=1; data_wa={slot,clr_next,2'b00}; data_w=0; end
+`else
         WCLEAR: begin data_we=1; data_wa={slot,beat}; data_w=0; end
+`endif
+`endif
         W_WAIT, W_GET: begin
             if(write_get && s_wvalid) begin
                 data_we=1;
@@ -420,9 +570,35 @@ always @* begin
                 data_ra={slot,beat+WORD_BITS'(1)};
             end
         end
+`ifdef INCLUDE_RC_EARLY_FILL
+        WB_FIRST: begin
+            data_ra={slot,dirty_first};
+            data_we=fill_act && m_rvalid && fill_safe; data_wa={slot,beat}; data_w={8'h0f,m_rdata};
+        end
+`else
         WB_FIRST: data_ra={slot,dirty_first};
+`endif
+`ifdef INCLUDE_RC_QUICK_CLEAR
+        // The writes are harmless for a line with the clear value: WCLEAR writes it again.
+`ifdef INCLUDE_RC_EARLY_FILL
+        WB_AW: begin
+            data_ra={slot,wb_pos};
+            if(fill_act) begin data_we=m_rvalid && fill_safe; data_wa={slot,beat}; data_w={8'h0f,m_rdata}; end
+            else begin data_we=clr_free; data_wall=1; data_wa={slot,clr_next,2'b00}; data_w=0; end
+        end
+`else
+        WB_AW: begin data_ra={slot,wb_pos}; data_we=clr_free; data_wall=1; data_wa={slot,clr_next,2'b00}; data_w=0; end
+`endif
+`else
         WB_AW: data_ra={slot,wb_pos};
+`endif
         WB_DATA: begin
+`ifdef INCLUDE_RC_EARLY_FILL
+            if(fill_act) begin data_we=m_rvalid && fill_safe; data_wa={slot,beat}; data_w={8'h0f,m_rdata}; end
+            else begin data_we=clr_free; data_wall=1; data_wa={slot,clr_next,2'b00}; data_w=0; end
+`elsif INCLUDE_RC_QUICK_CLEAR
+            data_we=clr_free; data_wall=1; data_wa={slot,clr_next,2'b00}; data_w=0;
+`endif
             data_ra={slot,wb_pos};
             if(m_wready && wb_pos!=wb_last) data_ra={slot,wb_pos+WORD_BITS'(1)};
         end
@@ -442,6 +618,9 @@ always @(posedge clk) begin
         state<=INIT; walk<=0; slot<=0; live_lines<=0;
         addr<=0; left<=0; read_op<=0; bypass_whole<=0; maintenance<=0;
         replacing_valid<=0; fill_new<=0; beat<=0; dirty_first<=0; dirty_last<=0;
+`ifdef INCLUDE_RC_EARLY_FILL
+        wb_pending<=0; fill_act<=0; fill_redo<=0;
+`endif
         by_posted<=0; fwd_stop<=0;
         wb_pos<=0; wb_last<=0; victim_tag<=0;
         bounds_fresh<=1; current_first<=0; current_last<=0;
@@ -451,6 +630,22 @@ always @(posedge clk) begin
     end else begin
 `endif
         s_rvalid<=0; s_rlast<=0; s_bvalid<=0;
+`ifdef INCLUDE_RC_EARLY_FILL
+        if(m_rvalid && m_rlast) fill_act<=0;
+        // The beats of a fill that land while the old line still leaves.
+        if(fill_early && m_rvalid) begin
+            beat<=beat+1'b1;
+            if(!fill_safe) fill_redo<=1;
+            if(fwd_now) begin
+                s_rvalid<=1; s_rdata<=data_w[31:0]; s_rlast<=left==1;
+                if(left==1) left<=0;
+                else begin
+                    addr<=next_addr; left<=left-1;
+                    if(!same_line) fwd_stop<=1;
+                end
+            end
+        end
+`endif
         case(state)
             INIT: begin
                 if(walk==INDEX_BITS'(LINES-1)) state<=IDLE;
@@ -462,7 +657,11 @@ always @(posedge clk) begin
                     walk<=0; maintenance<=1; state<=MAINT_WAIT;
                     hot0_valid<=0; hot1_valid<=0;
                 end
+`ifdef INCLUDE_RC_READ_FIRST
+                else if(s_awvalid && !s_arvalid) begin
+`else
                 else if(s_awvalid) begin
+`endif
                     // The accepted AW owns this candidate slot. On a miss,
                     // LOOK replaces it before any data/metadata consumer;
                     // bypass states never consume it. Flush still wins above.
@@ -471,8 +670,15 @@ always @(posedge clk) begin
                     slot<=(hot0_valid && hot0_line==s_awaddr[ADDR_W-1:LINE_BITS])
                         ? hot0_slot : hot1_slot;
                     addr<=s_awaddr; left<={1'b0,s_awlen}+9'd1; read_op<=0;
+`ifdef INCLUDE_RC_FIRST_LEN
+                    first_len<=s_awlen;
+`endif
                     if(!overlaps(s_awaddr,s_awlen) || (!has_lines && (write_no_allocate || s_awlen>=7))) begin
+`ifdef INCLUDE_RC_FAST_CLEAR
+                        bypass_whole<=1; state<=fc_on ? FC_BY : BY_AW;
+`else
                         bypass_whole<=1; state<=BY_AW;
+`endif
                     end else begin
                         bypass_whole<=0; bounds_fresh<=1;
 `ifdef INCLUDE_FASTPATH
@@ -488,6 +694,9 @@ always @(posedge clk) begin
                     end
                 end else if(s_arvalid) begin
                     addr<=s_araddr; left<={1'b0,s_arlen}+9'd1; read_op<=1;
+`ifdef INCLUDE_RC_FIRST_LEN
+                    first_len<=s_arlen;
+`endif
                     if(!overlaps(s_araddr,s_arlen)) begin bypass_whole<=1; state<=BY_AR; end
                     else begin
                         bypass_whole<=0;
@@ -529,8 +738,15 @@ always @(posedge clk) begin
                         victim_tag<=selected_meta[META_BITS-1:META_TAG];
                         dirty_first<=selected_meta[2+:WORD_BITS];
                         dirty_last<=selected_meta[2+WORD_BITS+:WORD_BITS];
+`ifdef INCLUDE_RC_QUICK_CLEAR
+                        clr<=selected_meta[2+WORD_BITS+2+:WORD_BITS-2];
+`endif
+`ifdef INCLUDE_RC_EARLY_FILL
+                        wb_pending<=selected_meta[0] && selected_meta[1]; state<=ALLOC;
+`else
                         if(selected_meta[0] && selected_meta[1]) state<=WB_FIRST;
                         else state<=ALLOC;
+`endif
                     end
                 end
             end
@@ -540,12 +756,44 @@ always @(posedge clk) begin
                 hot1_line<=hot0_line; hot1_slot<=hot0_slot;
                 hot0_valid<=1; hot0_line<=addr[ADDR_W-1:LINE_BITS]; hot0_slot<=slot;
                 beat<=0; fill_new<=1;
+`ifdef INCLUDE_RC_EARLY_FILL
+                fill_redo<=0;
+`ifdef INCLUDE_RC_FAST_CLEAR
+                if(read_op && !fc_hit && (!wb_pending || early_ok)) state<=REGISTER_FILL_HAZARD ? FILL_CHECK : FILL_AR;
+`else
+                if(read_op && (!wb_pending || early_ok)) state<=REGISTER_FILL_HAZARD ? FILL_CHECK : FILL_AR;
+`endif
+                else state<=wb_pending ? WB_FIRST : WCLEAR;
+`elsif INCLUDE_RC_FAST_CLEAR
+                state<=(read_op && !fc_hit) ? (REGISTER_FILL_HAZARD ? FILL_CHECK : FILL_AR) : WCLEAR;
+`else
                 state<=read_op ? (REGISTER_FILL_HAZARD ? FILL_CHECK : FILL_AR) : WCLEAR;
+`endif
             end
             WCLEAR: begin
+`ifdef INCLUDE_RC_QUICK_CLEAR
+                clr<=clr_next;
+`ifdef INCLUDE_RC_EARLY_FILL
+                // An emptied line: wait for the end of its fill, then look up what is left of the request.
+                if(clr_done && !(fill_redo && fill_act)) begin
+                    fill_redo<=0;
+                    state<=fill_redo ? (left==0 ? IDLE : LOOK_WAIT) : read_op ? R_WAIT : W_WAIT;
+                end
+`elsif INCLUDE_RC_FAST_CLEAR
+                if(clr_done) state<=read_op ? R_WAIT : W_WAIT;
+`else
+                if(clr_done) state<=W_WAIT;
+`endif
+            end
+`else
+`ifdef INCLUDE_RC_FAST_CLEAR
+                if(beat==WORD_BITS'(WORDS-1)) state<=read_op ? R_WAIT : W_WAIT;
+`else
                 if(beat==WORD_BITS'(WORDS-1)) state<=W_WAIT;
+`endif
                 else beat<=beat+1'b1;
             end
+`endif
             W_WAIT, W_GET: begin
                 // W_WAIT without an accepted full beat fetches current data;
                 // an accepted same-line beat fetches the next word instead.
@@ -574,9 +822,25 @@ always @(posedge clk) begin
                     end
                 end
             end
+`ifdef INCLUDE_RC_FAST_CLEAR
+            // A write burst that would go around the cache must not do so near the cleared region.
+            FC_BY: state<=FC_BY2;
+            FC_BY2: if(fc_touch) begin bypass_whole<=0; bounds_fresh<=1; state<=LOOK; end else state<=BY_AW;
+`endif
             FILL_CHECK: state<=FILL_AR;
+`ifdef INCLUDE_RC_EARLY_FILL
+            FILL_AR: begin
+                wb_pos<=dirty_first; wb_last<=chunk_end(dirty_first,dirty_last);
+                if(m_arready && !fill_blocked) begin
+                    beat<=0; fwd_stop<=0; fill_act<=1; state<=wb_pending ? WB_AW : FILL_R;
+                end
+            end
+            FILL_R: if(fill_redo) state<=WCLEAR;
+            else if(m_rvalid) begin
+`else
             FILL_AR: if(m_arready && !fill_blocked) begin beat<=0; fwd_stop<=0; state<=FILL_R; end
             FILL_R: if(m_rvalid) begin
+`endif
                 // Early restart: each requested word goes upstream as its beat
                 // arrives (the merged value written below), not after the fill.
                 if(m_rlast!=(beat==WORD_BITS'(WORDS-1))) protocol_error<=1;
@@ -596,8 +860,18 @@ always @(posedge clk) begin
                 else beat<=beat+1'b1;
             end
             WB_FIRST: begin wb_pos<=dirty_first; wb_last<=chunk_end(dirty_first,dirty_last); state<=WB_AW; end
+`ifdef INCLUDE_RC_QUICK_CLEAR
+            WB_AW: begin
+                if(clr_go) clr<=clr_next;
+                if(m_awready && !wb_full) state<=WB_DATA;
+            end
+            WB_DATA: begin
+              if(clr_go) clr<=clr_next;
+              if(m_wready) begin
+`else
             WB_AW: if(m_awready && !wb_full) state<=WB_DATA;
             WB_DATA: if(m_wready) begin
+`endif
                 if(wb_pos!=wb_last) wb_pos<=wb_pos+1'b1;
                 else begin
                     // Posted: the next chunk, the refill or the next flush line
@@ -608,8 +882,25 @@ always @(posedge clk) begin
                         live_lines<=live_lines-1;
                         if(walk==INDEX_BITS'(LINES-1)) state<=MAINT_DONE;
                         else begin walk<=walk+1'b1; state<=MAINT_WAIT; end
+`ifdef INCLUDE_RC_EARLY_FILL
+                    end else begin
+                        // Early fill: its remaining beats, or the end of a failed one. Otherwise the new line starts now.
+                        wb_pending<=0;
+                        if(fill_act || fill_redo) state<=FILL_R;
+`ifdef INCLUDE_RC_FAST_CLEAR
+                        else if(read_op && !fc_hit) state<=REGISTER_FILL_HAZARD ? FILL_CHECK : FILL_AR;
+`else
+                        else if(read_op) state<=REGISTER_FILL_HAZARD ? FILL_CHECK : FILL_AR;
+`endif
+                        else state<=WCLEAR;
+                    end
+`else
                     end else state<=ALLOC;
+`endif
                 end
+`ifdef INCLUDE_RC_QUICK_CLEAR
+              end
+`endif
             end
             BY_AR: if(m_arready && !wb_any) state<=BY_R;
             BY_R: if(m_rvalid) begin
@@ -653,6 +944,9 @@ always @(posedge clk) begin
     if (!reset_n) begin
         state<=INIT; walk<=0; live_lines<=0;
         maintenance<=0;
+`ifdef INCLUDE_RC_EARLY_FILL
+        wb_pending<=0; fill_act<=0; fill_redo<=0;
+`endif
         by_posted<=0; fwd_stop<=0;
         hot0_valid<=0; hot1_valid<=0;
         s_rvalid<=0; s_rlast<=0; s_bvalid<=0;
@@ -664,6 +958,9 @@ initial begin
     if(WAYS<2 || (WAYS & (WAYS-1))!=0 || SET_BITS<1 || WORD_BITS<1 || WORD_BITS>8 || TAG_BITS<1)
         $fatal(1,"unsupported cache geometry");
     if(MAX_WRITE_WORDS<1 || MAX_WRITE_WORDS>256) $fatal(1,"unsupported write burst limit");
+`ifdef INCLUDE_RC_QUICK_CLEAR
+    if(DATA_BITS!=13 || WORD_BITS<3) $fatal(1,"INCLUDE_RC_QUICK_CLEAR needs four data banks");
+`endif
 end
 endmodule
 `default_nettype wire

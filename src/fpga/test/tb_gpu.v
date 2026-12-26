@@ -223,6 +223,17 @@ function [31:0] reference_recip;
         reference_recip = product[47:16] + ((!q29 && bias) ? 32'd1 : 32'd0);
     end
 endfunction
+`ifdef INCLUDE_PERSP_PAIR
+// Two points go through the setup unit one clock apart. persp_x_r holds the
+// first one's |1/z| in PSS_TOP8 and the second one's from PSS_NR_MUL_X on.
+reg [31:0] pss_check_first;
+wire       pss_check_now = (gpu.persp_pss == gpu.PSS_MUL) || (gpu.persp_pss == gpu.PSS_MUL_W);
+wire [31:0] pss_check_abs = (gpu.persp_pss == gpu.PSS_MUL) ? pss_check_first : gpu.persp_x_r;
+always @(posedge clk) if (gpu.persp_pss == gpu.PSS_TOP8) pss_check_first <= gpu.persp_x_r;
+`elsif INCLUDE_GPU_FASTPATH
+wire       pss_check_now = (gpu.persp_pss == gpu.PSS_MUL);
+wire [31:0] pss_check_abs = gpu.persp_zinv_abs_r;
+`endif
 always @(posedge clk) begin
     if (!reset_n) begin
         dbg_pss_requests <= 0;
@@ -235,18 +246,33 @@ always @(posedge clk) begin
             if (gpu.sp_persp_q29_mode && gpu.pss_recip_cache_hit)
                 dbg_pss_cache_hits <= dbg_pss_cache_hits + 1;
         end
+`ifdef INCLUDE_GPU_FASTPATH
+        if (pss_check_now) begin
+            if (gpu.recip_q16_r !== reference_recip(pss_check_abs,
+`else
         if (gpu.persp_pss == gpu.PSS_MUL) begin
             if (gpu.recip_q16_r !== reference_recip(gpu.persp_zinv_abs_r,
+`endif
                       gpu.sp_persp_q29_mode,
                       gpu.sp_zinv_step_zero && gpu.sp_zinv != 32'h10000))
                 $fatal(1, "Reciprocal arithmetic mismatch");
+`ifdef INCLUDE_GPU_FASTPATH
+            if (gpu.persp_pass == gpu.PSS_PASS_ANCHOR && gpu.persp_pss == gpu.PSS_MUL)
+                dbg_pss_digest <= (dbg_pss_digest
+                                ^ {pss_check_abs, gpu.recip_q16_r})
+`else
             if (gpu.persp_pass == gpu.PSS_PASS_ANCHOR)
                 dbg_pss_digest <= (dbg_pss_digest
                                 ^ {gpu.persp_zinv_abs_r, gpu.recip_q16_r})
+`endif
                                 * 64'h100000001b3;
             if ($test$plusargs("gpu_pss_trace"))
                 $display("RECIP %d %08x %08x %d %d %d", dbg_pss_requests,
+`ifdef INCLUDE_GPU_FASTPATH
+                         pss_check_abs, gpu.recip_q16_r,
+`else
                          gpu.persp_zinv_abs_r, gpu.recip_q16_r,
+`endif
                          gpu.sp_persp_q29_mode, gpu.persp_pass, gpu.sp_count);
         end
     end
@@ -254,8 +280,17 @@ end
 // Credit conservation is checked at every clock, including backend stalls
 // and reset recovery. Reservations include the DSP/pending-lookup slots.
 generate if (GPU_STREAM_PIPE) begin : stream_checks
+`ifdef INCLUDE_TEX_QUEUE_DEEP
+    localparam TQ_REQ = 8, TQ_RES = 16;
+`elsif INCLUDE_GPU_FASTPATH
+    localparam TQ_REQ = 4, TQ_RES = 4;
+`endif
     always @(posedge clk) if (reset_n && !gpu.soft_reset) begin
+`ifdef INCLUDE_GPU_FASTPATH
+        if (gpu.tex_stream.req_reserved > TQ_REQ || gpu.tex_stream.res_reserved > TQ_RES)
+`else
         if (gpu.tex_stream.req_reserved > 4 || gpu.tex_stream.res_reserved > 4)
+`endif
             $fatal(1, "Texture queue reservation overflow");
         if ({1'b0, gpu.tex_stream.req_reserved}
             != ({1'b0, gpu.tex_stream.req_count} + {3'd0, gpu.p0_valid}))
@@ -263,9 +298,15 @@ generate if (GPU_STREAM_PIPE) begin : stream_checks
         if ({1'b0, gpu.tex_stream.res_reserved}
             != ({1'b0, gpu.tex_stream.res_count} + {3'd0, gpu.tex_stream.lookup_pending}))
             $fatal(1, "Texture response credit mismatch");
+`ifdef INCLUDE_GPU_FASTPATH
+        if ((gpu.tex_stream.req_push && gpu.tex_stream.req_count == TQ_REQ)
+            || (gpu.tex_stream.req_pop && gpu.tex_stream.req_count == 0)
+            || (gpu.tex_stream.res_push && gpu.tex_stream.res_count == TQ_RES)
+`else
         if ((gpu.tex_stream.req_push && gpu.tex_stream.req_count == 4)
             || (gpu.tex_stream.req_pop && gpu.tex_stream.req_count == 0)
             || (gpu.tex_stream.res_push && gpu.tex_stream.res_count == 4)
+`endif
             || (gpu.stream_result_pop && gpu.tex_stream.res_count == 0))
             $fatal(1, "Texture queue overflow/underflow");
     end
@@ -433,6 +474,14 @@ gpu_core #(
     .cache_clear_bypass(gpu_cache_clear_bypass),
     .cache_soft_reset(gpu_cache_soft_reset),
     .cache_tex_flush(gpu_cache_tex_flush),
+`ifdef INCLUDE_FASTPATH
+`ifdef GPU_TB_OS30_CORE
+`ifdef INCLUDE_RC_FAST_CLEAR
+    .cache_fc_start(gpu_cache_fc_start), .cache_fc_run(gpu_cache_fc_run), .cache_fc_base(gpu_cache_fc_base),
+    .cache_fc_value(gpu_cache_fc_value), .cache_fc_done(gpu_cache_fc_done),
+`endif
+`endif
+`endif
 `endif
     // MMIO
     .reg_wr(reg_wr),
@@ -468,6 +517,11 @@ wire        gpu_busy_core;
 wire [31:0] gpu_reg_rdata_core;
 wire        gpu_cache_barrier_done, gpu_cache_barrier_req, gpu_cache_clear_bypass;
 wire        gpu_cache_soft_reset, gpu_cache_tex_flush;
+`ifdef INCLUDE_RC_FAST_CLEAR
+wire        gpu_cache_fc_start, gpu_cache_fc_run, gpu_cache_fc_done;
+wire [25:0] gpu_cache_fc_base;
+wire [7:0]  gpu_cache_fc_value;
+`endif
 wire        gpu_cache_busy, gpu_cache_has_lines, gpu_cache_flush_done, gpu_cache_protocol_error;
 wire [25:0] gpu_cache_m_araddr, gpu_cache_m_awaddr;
 reg         gpu_cache_idle_flush;
@@ -500,6 +554,10 @@ gpu_color_depth_cache #(
     .clk(clk), .reset_n(reset_n && !gpu_cache_soft_reset), .bus_reset_n(reset_n),
     .range0_lo(26'd0), .range0_hi(26'd0), .range1_lo(26'd0), .range1_hi(26'd0),
     .write_no_allocate(gpu_cache_clear_bypass),
+`ifdef INCLUDE_RC_FAST_CLEAR
+    .fc_start(gpu_cache_fc_start), .fc_run(gpu_cache_fc_run), .fc_base_in(gpu_cache_fc_base),
+    .fc_value_in(gpu_cache_fc_value), .fc_done(gpu_cache_fc_done),
+`endif
     .flush_req((gpu_cache_barrier_req && gpu_cache_has_lines) || gpu_cache_idle_flush
                || gpu_cache_tex_flush_pending),
     .flush_done(gpu_cache_flush_done), .busy(gpu_cache_busy), .has_lines(gpu_cache_has_lines),

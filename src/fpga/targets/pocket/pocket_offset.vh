@@ -15,7 +15,11 @@ reg [32:0] hlp_offset_mag_r;
 reg hlp_offset_neg;
 `endif
 reg [2:0] hlp_offset_valid;
+`ifdef INCLUDE_DERIVE_PIPELINE
+wire hlp_offset_capture = dp_on && dp_v2 && dp_slot == 3'd4 && dv_attr == 4'd6;
+`else
 wire hlp_offset_capture = state == S_TRI_DERIVE && dstate == DRV_ORG_FORM && dv_attr == 4'd6;
+`endif
 wire [31:0] hlp_offset_slope = hlp_offset_abs_x > hlp_offset_abs_y ? hlp_offset_abs_x : hlp_offset_abs_y;
 wire [32:0] hlp_offset_magnitude = (hlp_offset_factor == 4'sd1 || hlp_offset_factor == -4'sd1)
     ? {2'b0,hlp_offset_slope[31:1]} :

@@ -137,6 +137,11 @@
 +      HistoryPlugin_logic_onFetch_ports_1_valid ? os30_gshare_hash_branch :
 +      (os30_btb_hit ? os30_gshare_hash_hit : os30_gshare_hash_miss);
    assign fetch_logic_ctrls_0_down_GSharePlugin_logic_BYPASS_valid = GSharePlugin_logic_mem_write_valid;
+@@ -11686,3 +11746,3 @@
+ 
+-  assign when_GSharePlugin_l102 = (fetch_logic_ctrls_1_down_GSharePlugin_logic_BYPASS_valid && (fetch_logic_ctrls_1_down_GSharePlugin_logic_BYPASS_payload_address == fetch_logic_ctrls_1_down_GSharePlugin_logic_HASH));
++  assign when_GSharePlugin_l102 = 1'b0;   // only a prediction: a counter read in the cycle it is written may be the old one (slow path to the next fetch address)
+   always @(*) begin
 @@ -11862,3 +11922,3 @@
  
 -  assign execute_ctrl1_down_early0_SrcPlugin_SRC1_lane0 = _zz_execute_ctrl1_down_early0_SrcPlugin_SRC1_lane0;

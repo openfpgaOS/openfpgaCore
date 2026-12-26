@@ -1320,6 +1320,16 @@ module video_CRT_scanout_indexed_BRAM #(
         end
     endfunction
 
+`ifdef INCLUDE_SCAN_CALC_PIPE
+    // Timing: the product gets its own clock, so ST_CALC takes two (one more per line).
+    reg [24:0] calc_offset;
+    reg        calc_ready;
+    always @(posedge clk_sdram) begin
+        calc_offset <= line_offset_for_stride(calc_line, calc_stride);
+        calc_ready  <= state == ST_CALC && !calc_ready;
+    end
+`endif
+
     always @(posedge clk_sdram or negedge reset_n) begin
         if (!reset_n) begin
             state <= ST_IDLE;
@@ -1410,9 +1420,14 @@ module video_CRT_scanout_indexed_BRAM #(
                 // Shared dispatch cycle: one multiply+add+len cone serves
                 // both LCD and analog line fetches.  burst_addr/burst_len
                 // latch on the same edge burst_rd asserts, as before.
+`ifdef INCLUDE_SCAN_CALC_PIPE
+                ST_CALC: if (calc_ready) begin
+                    burst_addr <= calc_base + calc_offset;
+`else
                 ST_CALC: begin
                     burst_addr <= calc_base +
                         line_offset_for_stride(calc_line, calc_stride);
+`endif
                     if (FETCH_CHUNK_WORDS == 0) begin
                         burst_len <= burst_len_for_mode(calc_mode, calc_width);
                         burst_rd <= 1;

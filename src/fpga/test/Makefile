@@ -1311,6 +1311,31 @@ gpu-blend-os30-optimized: $(GPU_BLEND_OS30_DIR)/V$(GPU_TOP)
 	./$< +os30_blend
 	./$< +os30_blend +gpu_rd_latency=13 +gpu_rd_beat_gap=2 +gpu_wr_latency=15
 
+# Marked depth clears against normal ones, random commands on the os30 profile with the GPU options of FASTPATH=1.
+GPU_FAST_CLEAR_OS30_DIR = obj_dir_gpu_fast_clear_os30
+GPU_FAST_CLEAR_OS30_DEFS = INCLUDE_FASTPATH INCLUDE_RC_FAST_CLEAR INCLUDE_DATA_NO_RESET INCLUDE_GPU_STALL_REGS \
+	INCLUDE_SHORT_PATHS INCLUDE_SHORT_PATHS2 INCLUDE_LEAN_QUEUES
+.PHONY: gpu-fast-clear-os30
+gpu-fast-clear-os30: $(GPU_FAST_CLEAR_OS30_DIR)/V$(GPU_TOP)
+	./$< +rc_fast=150 +rc_seed=1
+	./$< +rc_fast=150 +rc_seed=2 +gpu_rd_latency=13 +gpu_rd_beat_gap=2 +gpu_wr_latency=15
+$(GPU_FAST_CLEAR_OS30_DIR)/V$(GPU_TOP): $(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP) gpu_rc_fast_clear.h
+	$(VERILATOR) $(VERILATOR_FLAGS) $(call os30_core_flags,$(OS30_OPTIMIZED_DEFS),0) $(addprefix +define+,$(OS30_OPTIMIZED_DEFS)) \
+		-GINCLUDE_CPU_RING=1 -GINCLUDE_COMMAND_DMA=0 -GINCLUDE_PARAM_SPAN_LIST=0 \
+		-CFLAGS "-DGPU_TEST_NO_COMMAND_DMA -DGPU_TEST_NO_PARAM_SPAN_LIST -DGPU_TEST_GEOMETRY" \
+		$(addprefix +define+,$(GPU_FAST_CLEAR_OS30_DEFS)) --top-module $(GPU_TOP) --Mdir $(GPU_FAST_CLEAR_OS30_DIR) -I$(COMMON_DIR) \
+		$(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
+
+# The acceptance and blend tests of the os30 profile with all GPU options of FASTPATH=1. The texture memory chain with the
+# faster path: make clean, then cram1-tex-chain with VERILATOR="verilator +define+INCLUDE_TEX_FAST_START +define+INCLUDE_TEX_FAST_DATA".
+GPU_FASTPATH_OS30_DEFS = $(GPU_FAST_CLEAR_OS30_DEFS) INCLUDE_GPU_FASTPATH INCLUDE_SCREEN_TINT INCLUDE_RC_QUICK_CLEAR INCLUDE_RC_EARLY_FILL \
+	INCLUDE_RC_READ_FIRST INCLUDE_GPU_READ_PASS INCLUDE_TEX_FAST_START INCLUDE_TEX_FAST_DATA INCLUDE_TEX_QUEUE_DEEP \
+	INCLUDE_GEOM_PIPE INCLUDE_VTX_THROUGH INCLUDE_DERIVE_PIPELINE INCLUDE_TRI_EARLY INCLUDE_SPAN_EARLY INCLUDE_EW_SKIP_ZEROS \
+	INCLUDE_EW_EARLY INCLUDE_PERSP_PAIR
+.PHONY: gpu-fastpath-os30
+gpu-fastpath-os30:
+	$(MAKE) gpu-acceptance-os30-optimized GPU_BLEND_OS30_DIR=obj_dir_gpu_fastpath_os30 VERILATOR="$(VERILATOR) $(addprefix +define+,$(GPU_FASTPATH_OS30_DEFS))"
+
 # The CPU-ring bench disables span lists. Only the first group of the
 # Half-Life exclusions (0x4B and texture mirror) applies to this build.
 .PHONY: gpu-acceptance-os30-optimized

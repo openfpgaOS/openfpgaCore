@@ -242,6 +242,9 @@ gpu_core #(
 // ============================================================
 // adapter <-> controller burst
 wire        burst_rd; wire [21:0] burst_addr; wire [4:0] burst_len;
+`ifdef INCLUDE_TEX_FAST_START
+wire burst_can, burst_go;
+`endif
 wire [31:0] burst_q; wire burst_q_valid, burst_busy;
 
 // controller <-> chip pins
@@ -266,6 +269,9 @@ gpu_cram1_tex_adapter adapter (
     .arvalid(gpu_tex_mem_arvalid), .arready(gpu_tex_mem_arready),
     .araddr(gpu_tex_mem_araddr), .arlen(gpu_tex_mem_arlen),
     .rvalid(gpu_tex_mem_rvalid), .rdata(gpu_tex_mem_rdata), .rlast(gpu_tex_mem_rlast),
+`ifdef INCLUDE_TEX_FAST_START
+    .burst_can(burst_can), .burst_go(burst_go),
+`endif
     .burst_rd(burst_rd), .burst_addr(burst_addr), .burst_len(burst_len),
     .burst_q(burst_q), .burst_q_valid(burst_q_valid), .burst_busy(burst_busy)
 );
@@ -275,6 +281,9 @@ cram1_controller #(.CLOCK_SPEED(100.0)) ctrl (
     .word_rd(1'b0), .word_wr(1'b0), .word_addr(22'd0),
     .word_data(32'd0), .word_wstrb(4'hF),
     .word_q(cword_q), .word_busy(cword_busy), .word_q_valid(cword_q_valid),
+`ifdef INCLUDE_TEX_FAST_START
+    .burst_can(burst_can), .burst_go(burst_go),
+`endif
     .burst_rd(burst_rd), .burst_addr(burst_addr), .burst_len(burst_len),
     .burst_q(burst_q), .burst_q_valid(burst_q_valid), .burst_busy(burst_busy),
     .config_en(config_en), .config_data(16'h241F), .config_bank_sel(config_bank_sel),

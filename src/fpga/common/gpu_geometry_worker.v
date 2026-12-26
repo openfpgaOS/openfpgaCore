@@ -71,6 +71,41 @@ reg signed [15:0] sx, sy;
 reg [38:0] quotient;
 reg [31:0] divisor, remainder;
 reg [5:0] iterations;
+`ifdef INCLUDE_GEOM_PIPE
+// Overlapped vertex arithmetic with unchanged results. The matrix takes one
+// product per clock, twelve in all: the row with the depth first, so that the
+// divider runs beside the other two. A row's fourth product is its offset
+// times 2^16 (2^22 for wide positions), which needs no adder of its own.
+//   mac    0  1  2  3 | 4  5  6  7 | 8  9 10 11 |12 13 14
+//   mul_*  cw row     | cx row     | cy row     |          operands loaded
+//   stored                    cw          cx          cy   accumulator read
+// The projection has steps of its own, and the seven output words leave from
+// its step 6 on, while the next vertex is being read: every register is sent
+// before the next vertex can overwrite it.
+//   step   0  1  2  3  4  5  6  7  8  9 10 11 12
+//   mul_*  cx cy    xs ys                               operands loaded
+//   word                     0  1  2  3  4  5  6
+reg       mac_on;
+reg [3:0] mac;
+reg       projecting;
+reg [2:0] step;
+reg       sending;
+reg [2:0] word;
+`ifdef INCLUDE_HLP_WIDE
+wire wide = mode == WIDE;
+wire [31:0] row_sum = wide ? accumulator[53:22] : accumulator[47:16];
+`else
+wire wide = 1'b0;
+wire [31:0] row_sum = accumulator[47:16];
+`endif
+wire vertex_mode = mode == RAW || mode == CLIP || wide;
+wire [3:0] mac_next = mac_on ? mac + 1'b1 : 4'd0;
+// The clamped divisor is at least 4096 or 65536 if one of its two sources is.
+// Then the quotient begins with 12 or 16 zeros, and the remainder up to there
+// is just the dividend's 1 and the 11 or 15 zeros behind it.
+wire divisor_17 = (!cw[31] && cw[30:16] != 0) || (!nearclip[31] && nearclip[30:16] != 0);
+wire divisor_13 = (!cw[31] && cw[15:12] != 0) || (!nearclip[31] && nearclip[15:12] != 0);
+`endif
 reg surface_valid;
 reg [31:0] triangle, point0, point_q;
 (* ramstyle = "M10K" *) reg [31:0] points [0:31];
@@ -81,7 +116,9 @@ wire signed [16:0] dx2 = $signed({point_q[15],point_q[15:0]})
 wire signed [16:0] dy2 = $signed({point_q[31],point_q[31:16]})
                              - $signed({point0[31],point0[31:16]});
 wire signed [34:0] determinant = $signed(accumulator[34:0]) - $signed(product[34:0]);
-`ifdef INCLUDE_GEOM_CULL_PIPE
+`ifdef INCLUDE_GEOM_PIPE
+reg det_zero_q, det_neg_q;
+`elsif INCLUDE_GEOM_CULL_PIPE
 // Timing only, same output: the determinant's zero/sign tests are registered
 // in CULL_J and the cull decision is taken in CULL_K, one cycle later, so the
 // multiplier output no longer reaches the state register in one cycle.
@@ -106,7 +143,11 @@ wire take_input = enable && !input_empty
 // Look ahead on consumption so the synchronous RAM delivers the next word
 // on the following cycle. Empty cycles continue refreshing the current head.
 assign input_addr = input_rdptr + {{(ADDR_BITS-1){1'b0}},take_input};
+`ifdef INCLUDE_GEOM_PIPE
+assign busy = !input_empty || state != HEADER || sending;
+`else
 assign busy = !input_empty || state != HEADER;
+`endif
 // Explicit finite decode: Quartus implements even an 8-bit "% 5" here as
 // a long subtract chain. These are the only valid 1..32 vertex payloads.
 function valid_raw;
@@ -195,14 +236,38 @@ always @(*) begin
         default: ;
     endcase
 `endif
+`ifdef INCLUDE_GEOM_PIPE
+    // Space was reserved before the vertex was read. SPACE waits for the last
+    // word before it lets anything else into the queue.
+    if (sending) begin
+        emit = enable;
+        case (word)
+            0: emit_data = 32'h5c000006;
+            1: emit_data = {rgb, 11'd0, slot};
+            2: emit_data = {sy, sx};
+            3: emit_data = zi;
+            4: emit_data = u;
+            5: emit_data = v;
+            default: emit_data = depth;
+        endcase
+    end
+`endif
 end
 always @(posedge clk) begin
     output_data <= queue[output_addr[QUEUE_BITS-1:0]];
     if (emit && reset_n && !soft_reset && !ring_reset)
         queue[write_ptr[QUEUE_BITS-1:0]] <= emit_data;
+`ifdef INCLUDE_GEOM_PIPE
+    matrix_q <= matrix[{mac_next[3:2] == 0, mac_next[3], mac_next[1:0]}];
+`else
     matrix_q <= matrix[{row,column}];
+`endif
     point_q <= points[point_addr];
+`ifdef INCLUDE_GEOM_PIPE
+    if (enable && sending && word == 2 && surface_valid)
+`else
     if (emit && state == EMIT && index == 2 && surface_valid)
+`endif
         points[slot] <= {sy,sx};
     if (take_input && state == COPY && mode == OBJECT && index < 12)
         matrix[index[3:0]] <= input_data;
@@ -216,6 +281,9 @@ always @(posedge clk) begin
         input_rdptr <= (reset_n && soft_reset && !ring_reset) ? input_wrptr : 0;
         write_ptr <= 0; output_wrptr <= 0; state <= HEADER;
         mode <= PASS; index <= 0; remaining <= 0; needed <= 0;
+`ifdef INCLUDE_GEOM_PIPE
+        mac_on <= 1'b0; mac <= 0; projecting <= 1'b0; sending <= 1'b0;
+`endif
         if (!reset_n || soft_reset) surface_valid <= 0;
         // A viewport must normally be bound before any vertex is submitted.
         if (!reset_n) begin xc <= 0; yc <= 0; xs <= 0; ys <= 0; nearclip <= 0; end
@@ -244,19 +312,40 @@ always @(posedge clk) begin
                     // Publish each completed vertex separately. This permits
                     // 32-vertex batches without reserving an expanded batch
                     // in the output ring or waiting for all vertices to finish.
+`ifdef INCLUDE_GEOM_PIPE
+                    needed <= 14;   // and what is still to leave of the vertex before
+`else
                     needed <= 7;
+`endif
 `ifdef INCLUDE_HLP_WIDE
                 end else if (header[31:24] == 8'h5d && valid_wide(header[12:0])) begin
+`ifdef INCLUDE_GEOM_PIPE
+                    mode <= WIDE; needed <= 14;   // and what is still to leave of the vertex before
+`else
                     mode <= WIDE; needed <= 7;
 `endif
+`endif
                 end else if (header[31:24] == 8'h56 && header[12:0] == 8) begin
+`ifdef INCLUDE_GEOM_PIPE
+                    mode <= CLIP; needed <= 14;   // and what is still to leave of the vertex before
+`else
                     mode <= CLIP; needed <= 7;
+`endif
                 end else if (header[31:24] == 8'h5b && header[12:0] == 1) begin
                     mode <= CULL; needed <= 2;
                 end
             end
+`ifdef INCLUDE_GEOM_PIPE
+            // A vertex may follow while the words of the one before still leave.
+            SPACE: if (free_words >= needed && (!sending || vertex_mode))
+`else
             SPACE: if (free_words >= needed)
+`endif
+`ifdef INCLUDE_GEOM_PIPE
+                state <= remaining == 0 ? HEADER
+`else
                 state <= remaining == 0 ? COMMIT
+`endif
                        : (mode == RAW ||
 `ifdef INCLUDE_HLP_WIDE
                          mode == WIDE ||
@@ -272,13 +361,21 @@ always @(posedge clk) begin
                     default: ;
                 endcase
                 remaining <= remaining - 1'b1; index <= index + 1'b1;
+`ifdef INCLUDE_GEOM_PIPE
+                if (remaining == 1) state <= HEADER;
+`else
                 if (remaining == 1) state <= COMMIT;
+`endif
             end
             LOAD: if (!input_empty) begin
                 remaining <= remaining - 1'b1; index <= index + 1'b1;
                 if (mode == CULL) begin
                     triangle <= input_data; point_addr <= input_data[4:0];
+`ifdef INCLUDE_GEOM_PIPE
+                    state <= (!surface_valid || input_data[16:15] == 3) ? HEADER
+`else
                     state <= (!surface_valid || input_data[16:15] == 3) ? COMMIT
+`endif
                            : input_data[16:15] == 0 ? TRI_HEADER : CULL_A;
 `ifdef INCLUDE_HLP_WIDE
                 end else if (mode == WIDE) begin
@@ -287,9 +384,17 @@ always @(posedge clk) begin
                         0: begin slot <= input_data[4:0]; rgb <= input_data[31:16]; end
                         1: vx <= input_data;
                         2: vy <= input_data;
+`ifdef INCLUDE_GEOM_PIPE
+                        3: begin vz <= input_data; mac_on <= 1'b1; end
+`else
                         3: vz <= input_data;
+`endif
                         4: u <= input_data;
+`ifdef INCLUDE_GEOM_PIPE
+                        5: begin v <= input_data; state <= MAC_ADDR; end
+`else
                         5: begin v <= input_data; row <= 0; column <= 0; state <= MAC_ADDR; end
+`endif
                         default: ;
                     endcase
 `endif
@@ -299,9 +404,16 @@ always @(posedge clk) begin
                         1: begin vx <= {{16{input_data[15]}},input_data[15:0]};
                                  vy <= {{16{input_data[31]}},input_data[31:16]}; end
                         2: begin vz <= {{16{input_data[15]}},input_data[15:0]};
+`ifdef INCLUDE_GEOM_PIPE
+                                 mac_on <= 1'b1;
+`endif
                                  rgb <= input_data[31:16]; end
                         3: u <= input_data;
+`ifdef INCLUDE_GEOM_PIPE
+                        4: begin v <= input_data; state <= MAC_ADDR; end
+`else
                         4: begin v <= input_data; row <= 0; column <= 0; state <= MAC_ADDR; end
+`endif
                         default: ;
                     endcase
                 end else begin
@@ -318,6 +430,9 @@ always @(posedge clk) begin
                     endcase
                 end
             end
+`ifdef INCLUDE_GEOM_PIPE
+            MAC_ADDR: if (!mac_on || mac[3] || mac[2:1] == 2'd3) state <= DIV_INIT;   // cw is there or being stored
+`else
             MAC_ADDR: state <= MAC_LOAD;
             MAC_LOAD: begin
                 if (column == 3) state <= ROW;
@@ -360,8 +475,16 @@ cw <= (accumulator >>> 16) + matrix_q;
                 row <= row+1'b1; column <= 0;
                 state <= row == 2 ? DIV_INIT : MAC_ADDR;
             end
+`endif
             DIV_INIT: begin
                 divisor <= cw < nearclip ? nearclip : cw;
+`ifdef INCLUDE_GEOM_PIPE
+                remainder <= divisor_17 ? 32'h8000 : divisor_13 ? 32'h800 : 0;
+                quotient <= (divisor_17 || divisor_13) ? 39'd0 : 39'h4000000000;
+                iterations <= mode == CLIP ? (divisor_17 ? 17 : divisor_13 ? 21 : 33)
+                                           : (divisor_17 ? 23 : divisor_13 ? 27 : 39);
+                index <= 0; state <= DIV_RUN;
+`else
                 remainder <= 0; quotient <= 39'h4000000000;
                 iterations <= 
 `ifdef INCLUDE_HLP_WIDE
@@ -370,6 +493,7 @@ cw <= (accumulator >>> 16) + matrix_q;
 mode == RAW ?
 `endif
  39 : 33; state <= DIV_RUN;
+`endif
             end
             DIV_RUN: begin
                 quotient <= next_quotient; remainder <= next_remainder;
@@ -390,8 +514,17 @@ if (mode == RAW) depth
 `endif
  <= next_quotient[31:0];
                     state <= RX_START;
+`ifdef INCLUDE_GEOM_PIPE
+                    projecting <= 1'b1; step <= 0;
+`endif
                 end
             end
+`ifdef INCLUDE_GEOM_PIPE
+            // Step 8 stores the position under its slot for the winding test:
+            // the next vertex may bring another slot at the end of that clock.
+            RX_START: if (step == 6 && remaining != 0) state <= SPACE;
+                      else if (step == 7) state <= HEADER;
+`else
             RX_START: begin mul_a <= cx; 
 `ifdef INCLUDE_HLP_WIDE
 mul_b <= mode == WIDE ? depth : zi;
@@ -439,6 +572,22 @@ ratio <= product[47:16];
                     state <= COMMIT;
                 end
             end
+`endif
+`ifdef INCLUDE_GEOM_PIPE
+            CULL_A: begin point_addr <= triangle[9:5]; state <= CULL_B; end
+            CULL_B: begin point0 <= point_q; point_addr <= triangle[14:10]; state <= CULL_C; end
+            CULL_C: begin dx1 <= dx2; dy1 <= dy2; state <= CULL_D; end
+            CULL_D: begin mul_a <= dx1; mul_b <= dy2; vx <= dx2; state <= CULL_E; end
+            CULL_E: begin mul_a <= vx; mul_b <= dy1; state <= CULL_F; end
+            CULL_F: begin accumulator <= product; state <= CULL_G; end
+            CULL_G: begin
+                det_zero_q <= determinant == 0; det_neg_q <= determinant[34];
+                state <= CULL_H;
+            end
+            CULL_H: state <= (det_zero_q
+                            || (triangle[15] && det_neg_q)
+                            || (triangle[16] && !det_neg_q)) ? HEADER : TRI_HEADER;
+`else
             CULL_A: state <= CULL_B;
             CULL_B: begin point0 <= point_q; point_addr <= triangle[9:5]; state <= CULL_C; end
             CULL_C: state <= CULL_D;
@@ -461,8 +610,13 @@ ratio <= product[47:16];
                             || (triangle[15] && determinant[34])
                             || (triangle[16] && !determinant[34])) ? COMMIT : TRI_HEADER;
 `endif
+`endif
             TRI_HEADER: state <= TRI_WORD;
+`ifdef INCLUDE_GEOM_PIPE
+            TRI_WORD: state <= HEADER;
+`else
             TRI_WORD: state <= COMMIT;
+`endif
             COMMIT: begin
                 output_wrptr <= write_ptr;
                 
@@ -475,6 +629,34 @@ state <= mode == RAW && remaining != 0 ? SPACE : HEADER;
             end
             default: state <= HEADER;
         endcase
+`ifdef INCLUDE_GEOM_PIPE
+        mac <= mac == 14 ? 4'd0 : mac_next;
+        if (mac == 14) mac_on <= 1'b0;
+        if (mac_on) begin
+            mul_a <= matrix_q;
+            mul_b <= mac[1:0] == 0 ? vx : mac[1:0] == 1 ? vy : mac[1:0] == 2 ? vz
+                   : wide ? 32'h400000 : 32'h10000;
+            accumulator <= (mac[1:0] == 2 ? 54'sd0 : accumulator) + product;
+            if (mac == 6)  cw <= row_sum;
+            if (mac == 10) cx <= row_sum;
+            if (mac == 14) cy <= row_sum;
+        end
+        if (projecting) begin   // both coordinates, one clock apart
+            step  <= step + 1'b1;
+            mul_a <= step == 0 ? cx : step == 1 ? cy : step == 3 ? xs : ys;
+            mul_b <= step[2:1] != 0 ? ratio : wide ? depth : zi;
+            ratio <= wide ? product[53:22] : product[47:16];
+            projected <= step == 5 ? ($signed({{32{xc[31]}},xc}) <<< 4) + (product >>> 12)
+                                   : $signed({{32{yc[31]}},yc}) - (product >>> 16);
+            if (step == 5) begin sending <= 1'b1; word <= 0; end   // word 2 leaves after step 7
+            if (step == 6) sx <= sat16(projected);
+            if (step == 7) begin sy <= sat16(projected); projecting <= 1'b0; end
+        end
+        if (sending) begin
+            word <= word + 1'b1;
+            if (word == 6) sending <= 1'b0;
+        end
+`endif
     end
 `ifdef INCLUDE_DATA_NO_RESET
     // Reset last: control registers only.  mode, index, remaining and needed are
@@ -482,6 +664,9 @@ state <= mode == RAW && remaining != 0 ? SPACE : HEADER;
     if (!reset_n || soft_reset || ring_reset) begin
         input_rdptr <= (reset_n && soft_reset && !ring_reset) ? input_wrptr : 0;
         write_ptr <= 0; output_wrptr <= 0; state <= HEADER;
+`ifdef INCLUDE_GEOM_PIPE
+        mac_on <= 1'b0; mac <= 0; projecting <= 1'b0; sending <= 1'b0;
+`endif
         surface_valid <= (!reset_n || soft_reset) ? 1'b0 : surface_valid;
         if (!reset_n) begin xc <= 0; yc <= 0; xs <= 0; ys <= 0; nearclip <= 0; end
     end

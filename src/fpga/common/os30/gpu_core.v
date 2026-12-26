@@ -353,6 +353,14 @@ module gpu_core #(
     input  wire        memory_barrier_done,
     output wire        memory_barrier_req,
     output wire        cache_clear_bypass,
+`ifdef INCLUDE_RC_FAST_CLEAR
+    // Fast depth clear: the render cache keeps one bit per line of the rectangle instead of the clear's data.
+    output wire                  cache_fc_start,    // one clock: a new region begins at cache_fc_base
+    output wire [25:0]           cache_fc_base,
+    output wire [7:0]            cache_fc_value,
+    output wire                  cache_fc_run,      // from the next clock on, one clock per line of the region
+    input  wire                  cache_fc_done,     // all bits are written
+`endif
     output wire        cache_soft_reset,
     output wire        cache_tex_flush,
 `endif
@@ -894,7 +902,16 @@ always @(*) begin
 `ifdef INCLUDE_HLP_FRAGMENT
 `ifdef GC_STATUS_BITS
                               // 18 texture upload command (0x67)   19 lightmap unit (0x66)
+`ifdef INCLUDE_SCREEN_TINT
+                              9'b0, 1'b1, 2'b0,   // 22 screen tint (0x60 control bit 6)
+`elsif INCLUDE_GPU_FASTPATH
+                              12'b0,
+`endif
+`ifdef INCLUDE_GPU_FASTPATH
+                              `GC_STATUS_LM, `GC_STATUS_UP,
+`else
                               12'b0, `GC_STATUS_LM, `GC_STATUS_UP,
+`endif
 `else
                               14'b0,
 `endif
@@ -1207,7 +1224,11 @@ always @(posedge clk) dsp2_p <= dsp2_a * dsp2_b;
 (* ramstyle = "M10K" *) reg [15:0] recip_lut [0:1023];
 reg [9:0]  recip_rd_addr;
 reg [15:0] recip_rd_data;
+`ifdef INCLUDE_PERSP_PAIR
+// Read port: see the reciprocal normalizer.
+`else
 always @(posedge clk) recip_rd_data <= recip_lut[recip_rd_addr];
+`endif
 // T3: vertex-cache registered read port (M10K).  Single read port — 0x54 reads
 // its 3 indices sequentially in S_VCREAD.  Omitted entirely when the cache is off.
 generate if (INCLUDE_VTX_CACHE != 0) begin : g_vcache_rd
@@ -2743,9 +2764,20 @@ localparam LA_IDLE=3'd0,LA_SELECT=3'd1,LA_SETUP=3'd2,
            LA_WAIT=3'd3,LA_CAPTURE=3'd4,LA_READY=3'd5,LA_FILL=3'd6;
 reg [2:0] span_la;
 reg span_la_chunk;
+`ifdef INCLUDE_SPAN_EARLY
+`ifndef INCLUDE_DERIVE_PIPELINE
+initial $fatal(1, "INCLUDE_SPAN_EARLY needs INCLUDE_DERIVE_PIPELINE");
+`endif
+// The same steps also prepare a triangle's first span during its set-up.
+wire span_la_state = state==S_FRAG_PIPE || state==S_TRI_DERIVE;
+wire span_la_select = span_la_state && span_la==LA_SELECT;
+wire span_la_setup = span_la_state && span_la==LA_SETUP;
+wire span_la_capture = span_la_state && span_la==LA_CAPTURE;
+`else
 wire span_la_select = state==S_FRAG_PIPE && span_la==LA_SELECT;
 wire span_la_setup = state==S_FRAG_PIPE && span_la==LA_SETUP;
 wire span_la_capture = state==S_FRAG_PIPE && span_la==LA_CAPTURE;
+`endif
 wire span_la_owned = span_la!=LA_IDLE;
 // A live lookahead owner was armed only by the walker-qualified EMIT.
 // Command flags cannot change until it retires or reset clears span_la.
@@ -3299,7 +3331,11 @@ task spanprod_load_generated_span;
             persp_seg_a_ready <= 1'b0;
             persp_seg_b_ready <= 1'b0;
             persp_swap_pending <= 1'b0;
+`ifdef INCLUDE_PERSP_PAIR
+            persp_pss         <= PSS_RECIP_NA;
+`else
             persp_pss         <= PSS_IDLE;
+`endif
             persp_pass        <= PSS_PASS_ANCHOR;
             sp_seg_left       <= 4'd0;
             end else begin
@@ -3383,7 +3419,11 @@ task spanprod_resume_generated_span;
             persp_seg_a_ready <= 1'b0;
             persp_seg_b_ready <= 1'b0;
             persp_swap_pending <= 1'b0;
+`ifdef INCLUDE_PERSP_PAIR
+            persp_pss <= PSS_RECIP_NA;
+`else
             persp_pss <= PSS_IDLE;
+`endif
             persp_pass <= PSS_PASS_ANCHOR;
             sp_seg_left <= 4'd0;
         end else begin
@@ -3831,10 +3871,19 @@ wire               tri_rec_valid;
 wire signed [15:0] tri_rec_u;
 wire signed [15:0] tri_rec_v;
 wire       [15:0]  tri_rec_count;
+`ifdef INCLUDE_SPAN_EARLY
+// From clock 8 of the set-up on (the walker is under way by then) its records
+// go into the chunk, up to four; span_la == LA_IDLE: not dispatched yet.
+wire               tri_early      = state == S_TRI_DERIVE && dstate[3] && span_la == LA_IDLE;
+wire               tri_early_fill = tri_early && !tri_fill_idx[2];
+`endif
 // Capture happens on the same edge the walker consumes the handshake.
 wire               tri_rec_ready = (state == S_TRI_FILL)
 `ifdef INCLUDE_SPAN_LOOKAHEAD
                                  || (state == S_FRAG_PIPE && span_la == LA_FILL)
+`endif
+`ifdef INCLUDE_SPAN_EARLY
+                                 || tri_early_fill
 `endif
                                  ;
 
@@ -4311,6 +4360,20 @@ always @(*) begin
     deriv_a2 = deriv_attr[dv_ord[2]];
 end
 
+`ifdef INCLUDE_DERIVE_PIPELINE
+// Overlapped triangle setup: see S_TRI_DERIVE.
+generate if (EFF_Q29) begin : derive_pipeline_config
+    derive_pipeline_needs_PARAM_SPAN_Q29_off error();
+end endgenerate
+`ifndef INCLUDE_DERIVE_PARALLEL_SCALE
+    derive_pipeline_needs_INCLUDE_DERIVE_PARALLEL_SCALE error();
+`endif
+reg               dp_on;          // attributes are in the pipeline
+reg [2:0]         dp_slot;        // clock within the 6 clocks of one attribute
+reg               dp_v1, dp_v2;   // the attributes one and two places ahead are valid
+reg               dp_norm;        // values are being normalized
+reg signed [31:0] dp_a0;          // anchor value of the attribute one place ahead
+`endif
 // Derivation sub-FSM states (run inside S_TRI_DERIVE).
 // TIMING DE-FOLD (2026-06): the per-vertex szi/tzi numerator products run in the
 // DRV_PROD_* states (between the y-sort and the edge-delta stage), NOT during
@@ -4548,12 +4611,47 @@ localparam XF_MAC_L=5'd0, XF_MAC_W=5'd1, XF_MAC_C=5'd2, XF_ROW_DONE=5'd3,
 // upper 16 bits are unused.  192x32 fits one Cyclone V M10K (vs five for
 // 32x176); externally the cache still has the original 32 vertices.
 localparam VC_WORDS = (INCLUDE_VTX_CACHE != 0) ? 192 : 1;
+`ifdef INCLUDE_VTX_THROUGH
+generate if (!GEOMETRY_WORKER || INCLUDE_GPU_XFORM_MAC != 0 || INCLUDE_CLIP_TRI != 0) begin : vtx_through_config
+    vtx_through_needs_the_geometry_worker_as_only_writer error();
+end endgenerate
+`endif
 (* ramstyle = "M10K, no_rw_check" *) reg [31:0] vc_mem [0:VC_WORDS-1];
 reg [31:0] vc_q;
 reg [7:0] vc_raddr; // {word 0..5, vertex slot 0..31}
 reg [4:0] vcr_cnt;  // one prime + eighteen word captures
 reg [2:0] vcw_cnt;
 reg vcw_explicit_depth;
+`ifdef INCLUDE_TRI_EARLY
+`ifndef INCLUDE_DERIVE_PIPELINE
+initial $fatal(1, "INCLUDE_TRI_EARLY needs INCLUDE_DERIVE_PIPELINE");
+`endif
+// Read order of an indexed triangle: three positions, then 1/z, s and t of
+// each corner, three depths, three colours. The address set in clock n of
+// vcr_cnt belongs to the word that is captured in clock n + 2.
+reg [7:0] vcr_next;
+always @(*) begin
+    case (vcr_cnt)
+        5'd0:    vcr_next = {3'd0, vc_i1};
+        5'd1:    vcr_next = {3'd0, vc_i2};
+        5'd2:    vcr_next = {3'd1, vc_i0};
+        5'd3:    vcr_next = {3'd2, vc_i0};
+        5'd4:    vcr_next = {3'd3, vc_i0};
+        5'd5:    vcr_next = {3'd1, vc_i1};
+        5'd6:    vcr_next = {3'd2, vc_i1};
+        5'd7:    vcr_next = {3'd3, vc_i1};
+        5'd8:    vcr_next = {3'd1, vc_i2};
+        5'd9:    vcr_next = {3'd2, vc_i2};
+        5'd10:   vcr_next = {3'd3, vc_i2};
+        5'd11:   vcr_next = {3'd4, vc_i0};
+        5'd12:   vcr_next = {3'd4, vc_i1};
+        5'd13:   vcr_next = {3'd4, vc_i2};
+        5'd14:   vcr_next = {3'd5, vc_i0};
+        5'd15:   vcr_next = {3'd5, vc_i1};
+        default: vcr_next = {3'd5, vc_i2};
+    endcase
+end
+`endif
 reg        xf_to_cache;        // T3: this S_XFORM run writes the cache (0x53/0x57)
 reg [1:0]  xf_last_vtx;        // T3: last vert index (0 for load, 2 for tri)
 reg [4:0]  xf_load_slot;       // T3: destination cache slot for 0x53/0x57
@@ -5761,6 +5859,28 @@ always @* begin
 end
 wire fb_read_barrier_clear = !z_flush_valid && !z_src_pending_valid && !wc_busy
                            && !fbwq_req_valid && !fbwq_stage_valid && !srw_conflict;
+`elsif INCLUDE_GPU_READ_PASS
+`ifndef GPU_RP_BITS
+`define GPU_RP_BITS 5
+`endif
+localparam RP_BITS=`GPU_RP_BITS;
+function [RP_BITS-1:0] rp_hash(input [GPU_ADDR_W-1:0] a);
+    integer k;
+    begin
+        rp_hash = {RP_BITS{1'b0}};
+        for (k = 4; k < GPU_ADDR_W; k = k + 1) rp_hash[(k-4) % RP_BITS] = rp_hash[(k-4) % RP_BITS] ^ a[k];
+    end
+endfunction
+reg [(1<<RP_BITS)-1:0] rp_map;
+wire rp_none = !fbwq_req_valid && !fbwq_stage_valid && fbwq_empty && !m_wr_awvalid;
+always @(posedge clk) begin
+    if (!reset_n || soft_reset || rp_none) rp_map <= 0;
+    else if (fbwq_req_valid) rp_map[rp_hash(fbwq_req_addr)] <= 1'b1;
+end
+wire [RP_BITS-1:0] rp_read = rp_hash(p3_z_addr);
+wire rp_conflict = rp_map[rp_read] || (fbwq_req_valid && rp_hash(fbwq_req_addr) == rp_read);
+wire fb_read_barrier_clear = !z_flush_valid && !z_src_pending_valid && !wc_busy
+                           && (rp_none || (fbss == FBSS_IDLE && !rp_conflict));
 `else
 wire fb_read_barrier_clear = fb_write_drain_complete;
 `endif
@@ -6091,22 +6211,46 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
     // req_pop -> res_push -> pop, each registered), and meta_raw re-reads the
     // head every cycle, so the metadata read never needs write forwarding.
     // Counters, credits and request/response cycles are unchanged.
+    // Queue depths (log2). The metadata FIFO holds every request and every result.
+`ifdef INCLUDE_TEX_QUEUE_DEEP
+    localparam TQ_Q = 3, TQ_R = 4, TQ_M = 5;
+`elsif INCLUDE_GPU_FASTPATH
+    localparam TQ_Q = 2, TQ_R = 2, TQ_M = 3;
+`endif
     localparam REQ_W = GPU_ADDR_W + 1;
 `ifdef INCLUDE_TEX_QUEUE_MLAB
     // Same RTL in MLABs (registered reads in LAB flops): for builds with no
     // M10K to spare, ~9 MLABs instead of the 14 the combined-entry MLAB form
     // needs, and without its 110-bit lookup copy.
+`ifdef INCLUDE_GPU_FASTPATH
+    (* ramstyle = "MLAB, no_rw_check" *) reg [REQ_W-1:0] requests [0:(1<<TQ_Q)-1];
+    (* ramstyle = "MLAB, no_rw_check" *) reg [15:0] results [0:(1<<TQ_R)-1];
+`else
     (* ramstyle = "MLAB, no_rw_check" *) reg [REQ_W-1:0] requests [0:3];
     (* ramstyle = "MLAB, no_rw_check" *) reg [15:0] results [0:3];
+`endif
     localparam META_IN_MLAB = !SINGLE_CLIP_VERTEX;
+`else
+`ifdef INCLUDE_GPU_FASTPATH
+    (* ramstyle = "M10K, no_rw_check" *) reg [REQ_W-1:0] requests [0:(1<<TQ_Q)-1];
+    (* ramstyle = "M10K, no_rw_check" *) reg [15:0] results [0:(1<<TQ_R)-1];
 `else
     (* ramstyle = "M10K, no_rw_check" *) reg [REQ_W-1:0] requests [0:3];
     (* ramstyle = "M10K, no_rw_check" *) reg [15:0] results [0:3];
+`endif
     localparam META_IN_MLAB = 0;
 `endif
+`ifdef INCLUDE_GPU_FASTPATH
+    reg [TQ_Q-1:0] req_rd, req_wr;
+    reg [TQ_R-1:0] res_rd, res_wr;
+    reg [TQ_M-1:0] meta_rd, meta_wr;
+    reg [TQ_Q:0] req_count, req_reserved;
+    reg [TQ_R:0] res_count, res_reserved;
+`else
     reg [1:0] req_rd, req_wr, res_rd, res_wr;
     reg [2:0] meta_rd, meta_wr;
     reg [2:0] req_count, req_reserved, res_count, res_reserved;
+`endif
     reg lookup_pending;
     reg lookup_wide;
     wire req_push = (state == S_FRAG_PIPE) && p0_valid;
@@ -6115,9 +6259,15 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
     wire [15:0] res_data = lookup_wide ? tex_resp_data : {8'd0, tex_resp_data[7:0]};
     // Prefetch the head used after this edge. A same-address write forwards
     // the newly enqueued word, including the first push into an empty queue.
+`ifdef INCLUDE_GPU_FASTPATH
+    wire [TQ_Q-1:0] req_next = req_rd + {{(TQ_Q-1){1'b0}}, req_pop};
+    wire [TQ_R-1:0] res_next = res_rd + {{(TQ_R-1){1'b0}}, stream_result_pop};
+    wire [TQ_M-1:0] meta_next = meta_rd + {{(TQ_M-1){1'b0}}, stream_result_pop};
+`else
     wire [1:0] req_next = req_rd + {1'b0, req_pop};
     wire [1:0] res_next = res_rd + {1'b0, stream_result_pop};
     wire [2:0] meta_next = meta_rd + {2'b0, stream_result_pop};
+`endif
     reg [REQ_W-1:0] req_raw, req_forward;
     reg [15:0] res_raw, res_forward;
     reg [TEX_META_W-1:0] meta_raw;
@@ -6125,13 +6275,21 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
     // Single-vertex projection releases three coordinate M10Ks. Reuse them
     // for this wide FIFO; the read/write schedule and queue depth stay identical.
     if (META_IN_MLAB) begin : meta_mlab
+`ifdef INCLUDE_GPU_FASTPATH
+        (* ramstyle = "MLAB, no_rw_check" *) reg [TEX_META_W-1:0] metas [0:(1<<TQ_M)-1];
+`else
         (* ramstyle = "MLAB, no_rw_check" *) reg [TEX_META_W-1:0] metas [0:7];
+`endif
         always @(posedge clk) begin
             if (req_push) metas[meta_wr] <= p0_tex_meta;
             meta_raw <= metas[meta_next];
         end
     end else begin : meta_m10k
+`ifdef INCLUDE_GPU_FASTPATH
+        (* ramstyle = "M10K, no_rw_check" *) reg [TEX_META_W-1:0] metas [0:(1<<TQ_M)-1];
+`else
         (* ramstyle = "M10K, no_rw_check" *) reg [TEX_META_W-1:0] metas [0:7];
+`endif
         always @(posedge clk) begin
             if (req_push) metas[meta_wr] <= p0_tex_meta;
             meta_raw <= metas[meta_next];
@@ -6149,14 +6307,26 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
     assign stream_result = {meta_raw, res_forward_valid ? res_forward : res_raw};
 
     assign stream_launch = (state == S_FRAG_PIPE) && p0a_valid
+`ifdef INCLUDE_GPU_FASTPATH
+                        && !req_reserved[TQ_Q];
+`else
                         && (req_reserved < 3'd4);
+`endif
     assign stream_pending = (req_reserved != 0) || (res_reserved != 0);
     assign stream_result_valid = (res_count != 0);
     assign tex_req_valid = (state == S_FRAG_PIPE) && (req_count != 0)
+`ifdef INCLUDE_GPU_FASTPATH
+                        && !res_reserved[TQ_R]
+`else
                         && (res_reserved < 3'd4)
+`endif
                         && (!lookup_pending || tex_resp_valid);
 `ifdef INCLUDE_SHORT_PATHS2
+`ifdef INCLUDE_GPU_FASTPATH
+    assign tex_req_avail = (state == S_FRAG_PIPE) && (req_count != 0) && !res_reserved[TQ_R];
+`else
     assign tex_req_avail = (state == S_FRAG_PIPE) && (req_count != 0) && (res_reserved < 3'd4);
+`endif
 `endif
     assign {tex_req_addr, tex_req_wide} = req_head;
 
@@ -6173,10 +6343,17 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
             res_count <= 0; res_reserved <= 0;
             lookup_pending <= 0;
         end else begin
+`ifdef INCLUDE_GPU_FASTPATH
+            req_count <= req_count + {{TQ_Q{1'b0}}, req_push} - {{TQ_Q{1'b0}}, req_pop};
+            req_reserved <= req_reserved + {{TQ_Q{1'b0}}, stream_launch} - {{TQ_Q{1'b0}}, req_pop};
+            res_count <= res_count + {{TQ_R{1'b0}}, res_push} - {{TQ_R{1'b0}}, stream_result_pop};
+            res_reserved <= res_reserved + {{TQ_R{1'b0}}, req_pop} - {{TQ_R{1'b0}}, stream_result_pop};
+`else
             req_count <= req_count + {2'd0, req_push} - {2'd0, req_pop};
             req_reserved <= req_reserved + {2'd0, stream_launch} - {2'd0, req_pop};
             res_count <= res_count + {2'd0, res_push} - {2'd0, stream_result_pop};
             res_reserved <= res_reserved + {2'd0, req_pop} - {2'd0, stream_result_pop};
+`endif
             if (req_push) begin
                 req_wr <= req_wr + 1'b1;
                 meta_wr <= meta_wr + 1'b1;
@@ -6433,6 +6610,18 @@ reg signed [31:0] recip_q16_r;       // Q16, or Q(16+PSS_Q29_RECIP_EXTRA) for Q2
 // Default the reciprocal write DATA to the LUT seed. The existing write
 // enable owns SHIFT, refined-NR capture, and the optional Q29 cache hit.
 // Thus SHIFT need not qualify the seed again inside the data-selection mux.
+`ifdef INCLUDE_PERSP_PAIR
+wire [44:0] recip_q16_seed_funnel = {29'd0, recip_rd_data} << persp_clz;
+wire recip_q16_seed_write = (persp_pss == PSS_RECIP_SHIFT) || (persp_pss == PSS_NR_MUL_X);
+wire recip_q16_write_enable = recip_q16_seed_write
+                           || (persp_pss == PSS_NR_CAPTURE) || (persp_pss == PSS_MUL);
+wire signed [31:0] recip_q16_write_data = recip_q16_seed_write
+    ? $signed(recip_q16_seed_funnel[44:13])
+    : $signed(dsp_p[47:16]) + ((sp_zinv_step_zero && sp_zinv != 32'sh00010000) ? 32'sd1 : 32'sd0);
+// A point's |1/z| and table value, held until its multiplications.
+reg [31:0]        persp_x_r;
+reg signed [31:0] persp_y_r;
+`else
 wire [5:0] recip_q16_seed_shift = pss_use_q29 ? pss_q29_recip_shift
                                               : {1'b0, persp_clz};
 wire [44:0] recip_q16_seed_funnel = {29'd0, recip_rd_data} << recip_q16_seed_shift;
@@ -6457,6 +6646,7 @@ always @* begin
                                                               : 32'sd0);
     end
 end
+`endif
 reg signed [31:0] nr_two_minus_xy;
 reg        sp_persp_q29_mode;
 wire pss_use_q29 = (!PRUNE_DISABLED_SETUP || EFF_Q29) && sp_persp_q29_mode;
@@ -6647,6 +6837,26 @@ wire signed [31:0] pss_advance_z_delta = pss_full_advance
 // All original write conditions remain in the enable. The final owner select
 // overrides the existing every-cycle DSP-A default without passing state
 // through every arm of the operand mux. Illegal PSS codes never write.
+`ifdef INCLUDE_PERSP_PAIR
+// First and second point launch in neighbouring clocks. A pass with one
+// point repeats its launch with the same factors, which changes nothing.
+wire pss_dsp_a_write =
+       (persp_pss == PSS_NR_MUL_X) || (persp_pss == PSS_NR_MUL_X_W)
+    || (persp_pss == PSS_NR_MUL_Y) || (persp_pss == PSS_NR_MUL_Y_W)
+    || (persp_pss == PSS_MUL)      || (persp_pss == PSS_MUL_W)
+    || ((persp_pss == PSS_FINAL)
+        && (`ifdef INCLUDE_PSS_SPECULATIVE_STEP 1'b1 `else pss_constz_go_r `endif));
+reg signed [31:0] pss_dsp_a_data;
+always @* begin
+    pss_dsp_a_data = sp_sZstep;
+    case (persp_pss)
+        PSS_NR_MUL_X, PSS_NR_MUL_X_W: pss_dsp_a_data = $signed(persp_x_r);
+        PSS_NR_MUL_Y, PSS_NR_MUL_Y_W: pss_dsp_a_data = persp_y_r;
+        PSS_MUL, PSS_MUL_W: pss_dsp_a_data = sp_sZ;
+        default: ;
+    endcase
+end
+`else
 wire pss_dsp_a_write =
        ((persp_pss == PSS_ADV_ISSUE) && !pss_full_advance)
     || ((persp_pss == PSS_ADV_TAIL_ST_CAPTURE)
@@ -6679,6 +6889,7 @@ always @* begin
         default: ;
     endcase
 end
+`endif
 
 // Cheap "<<2 magnitude shrink" check:
 // |post-advance zinv| < |pre-advance zinv| >> 2.
@@ -6772,9 +6983,29 @@ endfunction
 // CLZ and normalization are split across cycles so the encoder and
 // variable barrel shift remain register-bounded and synthesis has only one
 // copy of this fabric-heavy path to place.
+`ifdef INCLUDE_PERSP_PAIR
+wire [4:0]  recip_clz_pipe  = clz32_fn(persp_zinv_abs_r);
+`else
 wire [4:0]  recip_clz_pipe  = clz32_fn(recip_norm_abs_r);
+`endif
 wire [31:0] recip_norm_pipe = recip_norm_abs_r << recip_norm_clz_r;
 wire [9:0]  recip_top10_pipe = recip_norm_pipe[30:21];
+`ifdef INCLUDE_PERSP_PAIR
+// Free-running part of the perspective setup: whatever 1/z the unit holds
+// flows through these stages, one point per clock.
+always @(posedge clk) begin
+    persp_zinv_abs_r <= persp_zinv_abs_na;                     // |1/z|
+    recip_norm_abs_r <= persp_zinv_abs_r;                      // leading zeros counted
+    recip_norm_clz_r <= recip_clz_pipe;
+    recip_rd_data    <= recip_lut[recip_top10_pipe];           // shifted, table read
+    persp_clz        <= recip_norm_clz_r;
+    nr_two_minus_xy  <= 32'h00020000 - $signed(dsp_p[47:16]);  // Newton-Raphson: 2 - x*y0
+    pss_prod_s_r     <= dsp_p;                                 // raw endpoint products
+    pss_prod_t_r     <= dsp2_p;
+end
+wire signed [63:0] pss_round_s = pss_prod_s_r + 64'sd32768;
+wire signed [63:0] pss_round_t = pss_prod_t_r + 64'sd32768;
+`endif
 
 // FB write accumulator
 reg [31:0] fb_acc_data;
@@ -6956,6 +7187,21 @@ reg [15:0] cr_w_total;
 reg [15:0] cr_y_remaining;
 reg [15:0] cr_stride;        // per-command row advance; 0 = use st_fb_stride
 reg [7:0]  cr_color;
+`ifdef INCLUDE_RC_FAST_CLEAR
+reg        cr_lazy;          // payload word 2 bit 8: depth buffer that only the GPU reads
+reg        cr_fast;          // this clear only sets line bits in the render cache
+reg        cr_fast_end;      // all lines of the rectangle are counted
+assign cache_fc_start = (state == S_CLEAR_RECT) && cr_fast && (cr_y_remaining != 16'd0) && (cr_w_total != 16'd0);
+assign cache_fc_base  = cr_row_addr;
+assign cache_fc_value = cr_color;
+assign cache_fc_run   = (state == S_CLEAR_RECT_WORD) && cr_fast && !cr_fast_end;
+// Whole lines without gaps, at most 15 lines in a row and 255 rows. The payload registers are complete one clock
+// before S_CLEAR_RECT at the latest. The clear itself changes them: the decision must hold until it is done.
+always @(posedge clk)
+    if (state != S_CLEAR_RECT && state != S_CLEAR_RECT_WORD)
+        cr_fast <= cr_lazy && (cr_addr[5:0] == 6'd0) && (cr_w_total[5:0] == 6'd0) && (cr_w_total[15:10] == 6'd0)
+                && (cr_y_remaining[15:8] == 8'd0) && (cr_w_total == ((cr_stride != 16'd0) ? cr_stride : st_fb_stride));
+`endif
 
 // (AXI4 write handshakes managed per-state, no global tracking)
 
@@ -7295,7 +7541,9 @@ always @(posedge clk) begin : main_fsm
         persp_swap_pending <= 1'b0;
         persp_pss <= PSS_IDLE;
         persp_pass <= PSS_PASS_ANCHOR;
+`ifndef INCLUDE_PERSP_PAIR
         persp_zinv_abs_r <= 0;
+`endif
         pss_zinv_clamp_r <= 0;
         pss_constz_go_r <= 1'b0;
         // B6: pss_prod_s_r/pss_prod_t_r carry no reset — written by the
@@ -7319,11 +7567,16 @@ always @(posedge clk) begin : main_fsm
         pss_tail_advance <= 5'd0;
         pss_s_end_r <= 0;
         pss_t_end_r <= 0;
+`ifndef INCLUDE_PERSP_PAIR
         persp_clz <= 0;
         recip_norm_abs_r <= 0;
         recip_norm_clz_r <= 0;
         nr_two_minus_xy <= 0;
+`endif
         dsp_a <= 0; dsp_b <= 0; dsp2_a <= 0; dsp2_b <= 0;
+`ifdef INCLUDE_DERIVE_PIPELINE
+        dp_on <= 1'b0; dp_norm <= 1'b0;
+`endif
         // B6: drv_prod_r/drv2_prod_r carry no reset — each reading derive
         // state (DRV_DET_FORM / DRV_PLANE_NF / DRV_SCALE_LS / DRV_ORG_FORM)
         // is entered ONLY from its capture predecessor, which writes both.
@@ -7696,7 +7949,11 @@ always @(posedge clk) begin : main_fsm
             end
 
 `ifdef INCLUDE_SPAN_LOOKAHEAD
+`ifdef INCLUDE_SPAN_EARLY
+        if(!span_la_state)begin
+`else
         if(state!=S_FRAG_PIPE)begin
+`endif
             span_la<=LA_IDLE;
             span_la_chunk<=1'b0;
         end
@@ -7707,7 +7964,11 @@ always @(posedge clk) begin : main_fsm
         // writes under separate main-FSM and nested fragment-FSM priority cones.
         if (state == S_SPANPROD_MUL_WAIT || state == S_SPANPROD_CAPTURE
 `ifdef INCLUDE_SPAN_LOOKAHEAD
+`ifdef INCLUDE_SPAN_EARLY
+            || (span_la_state && (span_la == LA_WAIT || span_la == LA_CAPTURE))
+`else
             || (state == S_FRAG_PIPE && (span_la == LA_WAIT || span_la == LA_CAPTURE))
+`endif
 `endif
             ) begin
             spanprod_launch_step_mul(spanprod_launch_step);
@@ -8116,6 +8377,13 @@ always @(posedge clk) begin : main_fsm
                     // stride==0 uses st_fb_stride from SET_FB.
                     cr_stride <= ring_rd_data[31:16];
                     cr_color  <= ring_rd_data[7:0];
+`ifdef INCLUDE_RC_FAST_CLEAR
+                    cr_lazy   <= ring_rd_data[8]
+`ifdef RC_FAST_CLEAR_AUTO
+                              || (ring_rd_data[7:0] == 8'd0 && cr_addr == `RC_FAST_CLEAR_AUTO)
+`endif
+                              ;
+`endif
                 end
             end
             CMDCLS_SET_FB: begin
@@ -8489,6 +8757,16 @@ always @(posedge clk) begin : main_fsm
                 end
             end
             CMDCLS_PROJECTED: if (GEOMETRY_WORKER) begin
+`ifdef INCLUDE_VTX_THROUGH
+                // The payload is the cache entry: position, 1/z, s, t and depth
+                // are its planes 0 to 4, word 0 has the slot and plane 5.
+                if (pay_idx == 6'd0) xf_load_slot <= ring_rd_data[4:0];
+                if (tri_state_valid)
+                    vc_mem[(pay_idx == 6'd0) ? {3'd5, ring_rd_data[4:0]}
+                                             : {pay_idx[2:0] - 3'd1, xf_load_slot}]
+                        <= (pay_idx == 6'd0) ? {16'd0, ring_rd_data[20:16], ring_rd_data[26:21], ring_rd_data[31:27]}
+                                             : ring_rd_data;
+`else
                 case (pay_idx)
                     0: begin xf_load_slot <= ring_rd_data[4:0];
                              vt_rrow[0] <= ring_rd_data[31:27];
@@ -8501,6 +8779,7 @@ always @(posedge clk) begin : main_fsm
                     5: xf_load_depth <= ring_rd_data;
                     default: ;
                 endcase
+`endif
             end
             CMDCLS_GEOMETRY: if (SM64_GEOMETRY) begin
                 // Five words per vertex: slot, packed signed x/y, signed z
@@ -8606,6 +8885,18 @@ always @(posedge clk) begin : main_fsm
 
             if (pay_remaining <= 13'd1) begin
                 state <= S_EXECUTE;
+`ifdef INCLUDE_VTX_THROUGH
+                // The vertex is stored. The ring RAM already reads the word
+                // behind it: go on as S_IDLE would, without passing it.
+                if (cmd_class == CMDCLS_PROJECTED) begin
+                    state <= S_IDLE;
+                    if (active && !ring_empty) begin
+                        ring_rdptr <= ring_rdptr + 1'b1;
+                        ring_rd_addr <= ring_rdptr + 1'b1;
+                        state <= S_RING_WAIT;
+                    end
+                end
+`endif
             end
             else if (SM64_GEOMETRY && cmd_class == CMDCLS_GEOMETRY && pay_idx == 6'd4) begin
                 state <= S_EXECUTE;
@@ -8860,12 +9151,16 @@ always @(posedge clk) begin : main_fsm
                 end
             end
             CMDCLS_PROJECTED: begin
+`ifdef INCLUDE_VTX_THROUGH
+                state <= S_IDLE;
+`else
                 if (GEOMETRY_WORKER && INCLUDE_VTX_CACHE && tri_state_valid) begin
                     vc_mem[{3'd0, xf_load_slot}] <= {xf_sy[0], xf_sx[0]};
                     vcw_cnt <= 3'd1;
                     vcw_explicit_depth <= 1'b1;
                     state <= S_VCWRITE;
                 end else state <= S_IDLE;
+`endif
             end
             CMDCLS_LOAD_VERTS, CMDCLS_GEOMETRY: begin
                 // T3 0x53: transform ONE vert through S_XFORM and write the cache
@@ -8986,6 +9281,400 @@ always @(posedge clk) begin : main_fsm
             // gated by the same parameter — so this branch never executes
             // either way; the explicit constant just guarantees the sweep.)
             if (INCLUDE_VERT_TRI != 0) begin
+`ifdef INCLUDE_DERIVE_PIPELINE
+            // Same arithmetic as in the serial schedule below, but the steps overlap. dstate counts through sorting,
+            // the per-vertex products and the determinant; then the divider and the normalizing run side by side.
+            // The attributes follow in a pipeline that takes a new one every 6 clocks. The two DSP ports are used in
+            // five of the six, and every register is read before the next attribute writes it:
+            //   clock  0 capture a0..a2          6 dv: num * rdet launched      12
+            //          1 differences             7 du: product captured         13 du*x0, dv*y0 launched
+            //          2 du products launched    8 dv: captured, du: sum        14
+            //          3 dv products launched    9 du: shifted, dv: sum         15 captured
+            //          4 du products captured   10 du done, dv: shifted         16 origin formed, plane stored
+            //          5 du: num * rdet launched, dv products captured    11 dv done
+            case (dstate)
+                6'd0: begin   // y-sort: three compare-swaps, as below
+                    geometry_sort_odd <= (tri_v1_y < tri_v0_y);
+                    dv_ord[2] <= 2'd2;
+                    if (tri_v1_y < tri_v0_y) begin
+                        dv_ord[0] <= 2'd1; dv_ord[1] <= 2'd0;
+                    end else begin
+                        dv_ord[0] <= 2'd0; dv_ord[1] <= 2'd1;
+                    end
+                    dv_attr <= 4'd0; dv_attr_onehot <= 10'b1;
+                    dp_v1 <= 1'b0; dp_v2 <= 1'b0; dp_on <= 1'b0; dp_norm <= 1'b0;
+                    dstate <= 6'd1;
+                end
+                6'd1: begin
+                    if (dvy[dv_ord[2]] < dvy[dv_ord[1]]) begin
+                        geometry_sort_odd <= !geometry_sort_odd;
+                        dv_ord[1] <= dv_ord[2];
+                        dv_ord[2] <= dv_ord[1];
+                    end
+                    dstate <= 6'd2;
+                end
+                6'd2: begin
+                    if (dvy[dv_ord[1]] < dvy[dv_ord[0]]) begin
+                        geometry_sort_odd <= !geometry_sort_odd;
+                        dv_ord[0] <= dv_ord[1];
+                        dv_ord[1] <= dv_ord[0];
+                    end
+                    dstate <= 6'd3;
+                end
+                6'd3: begin : dp_delta_blk
+                    // Edge deltas from the anchor (sorted slot 0); launch s0*zi0, t0*zi0.
+                    reg signed [15:0] sx0, sx1, sx2, sy0, sy1, sy2;
+                    sx0 = dvx[dv_ord[0]]; sx1 = dvx[dv_ord[1]]; sx2 = dvx[dv_ord[2]];
+                    sy0 = dvy[dv_ord[0]]; sy1 = dvy[dv_ord[1]]; sy2 = dvy[dv_ord[2]];
+                    dd1x <= {sx1[15], sx1} - {sx0[15], sx0};
+                    dd2x <= {sx2[15], sx2} - {sx0[15], sx0};
+                    dd1y <= {sy1[15], sy1} - {sy0[15], sy0};
+                    dd2y <= {sy2[15], sy2} - {sy0[15], sy0};
+                    dd_x0 <= sx0;
+                    dd_y0 <= sy0;
+                    dsp_a  <= dv_szi[0]; dsp_b  <= vt_zi[0];
+                    dsp2_a <= dv_tzi[0]; dsp2_b <= vt_zi[0];
+                    dstate <= 6'd4;
+                end
+                6'd4: begin   // launch the determinant's products
+                    dsp_a  <= {{15{dd1x[16]}}, dd1x}; dsp_b  <= {{15{dd2y[16]}}, dd2y};
+                    dsp2_a <= {{15{dd2x[16]}}, dd2x}; dsp2_b <= {{15{dd1y[16]}}, dd1y};
+                    dstate <= 6'd5;
+                end
+                6'd5: begin   // launch s1*zi1, t1*zi1; capture k=0
+`ifndef INCLUDE_TRI_EARLY
+                    dsp_a  <= dv_szi[1]; dsp_b  <= vt_zi[1];
+                    dsp2_a <= dv_tzi[1]; dsp2_b <= vt_zi[1];
+`endif
+                    dv_szi[0] <= dsp_p[47:16]; dv_tzi[0] <= dsp2_p[47:16];
+                    dstate <= 6'd6;
+                end
+                6'd6: begin   // launch s2*zi2, t2*zi2; capture the determinant's products
+`ifdef INCLUDE_TRI_EARLY
+                    dsp_a  <= dv_szi[1]; dsp_b  <= vt_zi[1];   // corner 1 here, corner 2 in clock 13
+                    dsp2_a <= dv_tzi[1]; dsp2_b <= vt_zi[1];
+`else
+                    dsp_a  <= dv_szi[2]; dsp_b  <= vt_zi[2];
+                    dsp2_a <= dv_tzi[2]; dsp2_b <= vt_zi[2];
+`endif
+                    drv_prod_r <= dsp_p; drv2_prod_r <= dsp2_p;
+                    dstate <= 6'd7;
+                end
+                6'd7: begin : dp_det_blk   // capture k=1; determinant, culling, start of the walker
+                    reg signed [34:0] det_now;
+`ifndef INCLUDE_TRI_EARLY
+                    dv_szi[1] <= dsp_p[47:16]; dv_tzi[1] <= dsp2_p[47:16];
+`endif
+                    det_now = $signed(drv_prod_r[34:0]) - $signed(drv2_prod_r[34:0]);
+                    dd_detsign <= det_now[34];
+                    dd_detabs  <= (det_now == 35'sd0) ? 35'd1 : det_now[34] ? (~det_now) + 35'd1 : det_now;
+                    dstate <= 6'd8;
+                    if (SM64_GEOMETRY && cmd_is_draw_indexed_tri && geometry_cull != 0) begin
+                        if (det_now == 0
+                            || geometry_cull == 2'b11
+                            || (geometry_cull[0] && (det_now[34] ^ geometry_sort_odd))
+                            || (geometry_cull[1] && !(det_now[34] ^ geometry_sort_odd))) begin
+                            spanprod_active <= 1'b0;
+                            tri_start <= 1'b0;
+                            state <= S_IDLE;
+                        end else tri_start <= 1'b1;
+                    end
+                end
+                6'd8: begin   // capture k=2; start the divider and the normalizing
+`ifdef INCLUDE_TRI_EARLY
+                    dv_szi[1] <= dsp_p[47:16]; dv_tzi[1] <= dsp2_p[47:16];
+`else
+                    dv_szi[2] <= dsp_p[47:16]; dv_tzi[2] <= dsp2_p[47:16];
+                    dp_norm <= (INCLUDE_XFORM_RGB != 0) && !vt_q29_en &&
+                               (cmd_is_draw_indexed_tri || cmd_is_draw_clip_tri ||
+                                cmd_is_draw_xform_tri_rgb);
+`endif
+                    norm_shift   <= 0;
+                    rdet_small   <= rdet_small_input;
+                    rdet_divisor <= dd_detabs;
+                    rdet_ovf     <= 1'b0;
+                    if (rdet_small_input || dd_detabs > 35'd8192) begin
+                        // The first 13 quotient bits are zero: the numerator's upper 13 bits stay below 4,100
+                        // (and are all zero for the small reciprocal). They are the remainder so far.
+                        rdet_rem <= {22'd0, rdet_numerator[44:32]};
+                        rdet_dq  <= {rdet_numerator[31:0], 13'd0};
+                        rdet_cnt <= 6'd32;
+                    end else begin
+                        rdet_rem <= 35'd0;
+                        rdet_dq  <= rdet_numerator;
+                        rdet_cnt <= 6'd45;
+                    end
+                    dstate <= 6'd9;
+                end
+                6'd9: begin
+                    rdet_rem <= rdet_next;
+                    rdet_dq  <= rdet_dq_next;
+                    rdet_cnt <= rdet_cnt - 6'd1;
+                    // The first attribute needs the reciprocal five clocks after its capture.
+                    if (rdet_cnt == 6'd6) begin dp_on <= 1'b1; dp_slot <= 3'd0; end
+                    if (rdet_cnt == 6'd1) begin
+                        rdet_ovf <= |rdet_dq_next[44:31];
+                        dstate   <= 6'd10;
+                    end
+                end
+                6'd11: begin   // planes stored: collect the walker's records
+`ifndef INCLUDE_SPAN_EARLY
+                    tri_fill_idx <= 3'd0;
+                    state <= S_TRI_FILL;
+`endif
+                end
+                default: ;     // 10: the pipeline empties
+            endcase
+`ifdef INCLUDE_TRI_EARLY
+            // The rest of the vertex words arrive in clocks 4 to 18 (clock 4 is
+            // the first one here). Corner 2 is complete in clock 13; its product
+            // follows two clocks later, and normalizing begins one after that,
+            // still at least seven clocks before the first capture.
+            if (dstate == 6'd0) vcr_cnt <= 5'd5;
+            else if (vcr_cnt != 5'd31) vcr_cnt <= vcr_cnt + 5'd1;
+            vc_raddr <= vcr_next;
+            if (cmd_is_draw_indexed_tri) case (vcr_cnt)
+                5'd4:  vt_zi[0]  <= vc_q;
+                5'd5:  dv_szi[0] <= vc_q;
+                5'd6:  dv_tzi[0] <= vc_q;
+                5'd7:  vt_zi[1]  <= vc_q;
+                5'd8:  dv_szi[1] <= vc_q;
+                5'd9:  dv_tzi[1] <= vc_q;
+                5'd10: vt_zi[2]  <= vc_q;
+                5'd11: dv_szi[2] <= vc_q;
+                5'd12: dv_tzi[2] <= vc_q;
+                5'd13: vt_depth[0] <= vc_q;
+                5'd14: vt_depth[1] <= vc_q;
+                5'd15: vt_depth[2] <= vc_q;
+                5'd16: begin vt_rrow[0] <= vc_q[4:0]; vt_lrow[0] <= vc_q[10:5]; vt_brow[0] <= vc_q[15:11]; end
+                5'd17: begin vt_rrow[1] <= vc_q[4:0]; vt_lrow[1] <= vc_q[10:5]; vt_brow[1] <= vc_q[15:11]; end
+                5'd18: begin vt_rrow[2] <= vc_q[4:0]; vt_lrow[2] <= vc_q[10:5]; vt_brow[2] <= vc_q[15:11]; end
+                default: ;
+            endcase
+            if (vcr_cnt == 5'd13 && dstate != 6'd0) begin
+                dsp_a  <= dv_szi[2]; dsp_b  <= vt_zi[2];
+                dsp2_a <= dv_tzi[2]; dsp2_b <= vt_zi[2];
+            end
+            if (vcr_cnt == 5'd15 && dstate != 6'd0) begin
+                dv_szi[2] <= dsp_p[47:16]; dv_tzi[2] <= dsp2_p[47:16];
+                dp_norm <= (INCLUDE_XFORM_RGB != 0) && !vt_q29_en &&
+                           (cmd_is_draw_indexed_tri || cmd_is_draw_clip_tri ||
+                            cmd_is_draw_xform_tri_rgb);
+            end
+`endif
+            // Normalizing takes at most 17 clocks, the divider at least 27 before the first capture.
+            if (dp_norm) begin
+                if (norm_ready || norm_shift == 16) dp_norm <= 1'b0;
+                else begin
+                    dv_szi[0] <= dv_szi[0] << 1;
+                    dv_szi[1] <= dv_szi[1] << 1;
+                    dv_szi[2] <= dv_szi[2] << 1;
+                    dv_tzi[0] <= dv_tzi[0] << 1;
+                    dv_tzi[1] <= dv_tzi[1] << 1;
+                    dv_tzi[2] <= dv_tzi[2] << 1;
+                    vt_zi[0] <= vt_zi[0] << 1;
+                    vt_zi[1] <= vt_zi[1] << 1;
+                    vt_zi[2] <= vt_zi[2] << 1;
+                    norm_shift <= norm_shift + 1'b1;
+                end
+            end
+            if (dp_on) begin : dp_blk
+                reg signed [49:0] product_delta;
+                reg signed [53:0] num_now;
+                reg signed [32:0] qsigned;
+                reg signed [31:0] org_now;
+                product_delta = $signed(drv_prod_r[48:0]) - drv2_prod_r;
+                num_now = (dp_slot == 3'd5 || spanprod_subpix_y) ? $signed({product_delta, 4'b0}) : product_delta;
+                qsigned = dd_detsign ? -drv_q_fine : drv_q_fine;
+                org_now = a0_eff_r - $signed(drv_prod_r[31:0]) - $signed(drv2_prod_r[31:0])
+                        + (dv_du >>> 1) + (dv_dv >>> 1);
+                dp_slot <= (dp_slot == 3'd5) ? 3'd0 : dp_slot + 3'd1;
+                case (dp_slot)
+                3'd0: begin   // 0: capture; 6: num_dv * rdet
+                    deriv_a0_q <= deriv_a0;
+                    deriv_a1_q <= deriv_a1;
+                    deriv_a2_q <= deriv_a2;
+                    dp_a0      <= deriv_a0_q;
+                    dv_attr_onehot <= {dv_attr_onehot[8:0], 1'b0};
+                    dsp_a  <= deriv_sat32(num_now >>> DERIV_SPLIT);
+                    dsp_b  <= rdet_operand;
+                    dsp2_a <= {{(32-DERIV_SPLIT){1'b0}}, num_now[DERIV_SPLIT-1:0]};
+                    dsp2_b <= rdet_operand;
+                end
+                3'd1: begin   // 1: differences; 7: du captured; 13: anchor products
+                    da1_sat <= deriv_sat33({deriv_a1_q[31], deriv_a1_q} - {deriv_a0_q[31], deriv_a0_q});
+                    da2_sat <= deriv_sat33({deriv_a2_q[31], deriv_a2_q} - {deriv_a0_q[31], deriv_a0_q});
+                    dv_acc      <= dsp_p;
+                    drv2_prod_r <= dsp2_p;
+                    dsp_a  <= dv_du; dsp_b  <= {{16{dd_x0[15]}}, dd_x0};
+                    dsp2_a <= dv_dv; dsp2_b <= {{16{dd_y0[15]}}, dd_y0};
+                end
+                3'd2: begin   // 2: num_du's products; 8: dv captured, du summed
+                    dsp_a  <= da1_sat; dsp_b  <= {{15{dd2y[16]}}, dd2y};
+                    dsp2_a <= da2_sat; dsp2_b <= {{15{dd1y[16]}}, dd1y};
+                    dv_acc      <= dsp_p;
+                    drv2_prod_r <= dsp2_p;
+                    drv_qsum_r  <= dv_acc + $signed({1'b0, drv2_prod_r[54:DERIV_SPLIT]});
+                end
+                3'd3: begin   // 3: num_dv's products; 9: du shifted, dv summed; 15: anchor products captured
+                    dsp_a  <= da2_sat; dsp_b  <= {{15{dd1x[16]}}, dd1x};
+                    dsp2_a <= da1_sat; dsp2_b <= {{15{dd2x[16]}}, dd2x};
+                    drv_qsum_r  <= dv_acc + $signed({1'b0, drv2_prod_r[54:DERIV_SPLIT]});
+                    drv_q_fine  <= deriv_clamp_for_sign(rdet_small ? (drv_qsum_r >>> 7) : (drv_qsum_r >>> 20));
+                    drv_prod_r  <= dsp_p >>> 4;
+                    drv2_prod_r <= spanprod_subpix_y ? (dsp2_p >>> 4) : dsp2_p;
+                end
+                3'd4: begin   // 4: num_du captured; 10: du done, dv shifted; 16: plane stored
+                    drv_prod_r  <= dsp_p;
+                    drv2_prod_r <= dsp2_p;
+                    drv_q_fine  <= deriv_clamp_for_sign(rdet_small ? (drv_qsum_r >>> 7) : (drv_qsum_r >>> 20));
+                    dv_du       <= deriv_sat32(qsigned);
+                    a0_eff_r    <= dp_a0;
+                    if (dp_v2) begin
+                        case (dv_attr)
+                            3'd0: begin
+                                store_pl_origin(4'd1, org_now);
+                                store_pl_du(4'd1, dv_du);
+                                store_pl_dv(4'd1, dv_dv);
+                            end
+                            3'd1: begin
+                                store_pl_origin(4'd2, org_now);
+                                store_pl_du(4'd2, dv_du);
+                                store_pl_dv(4'd2, dv_dv);
+                            end
+                            3'd2: begin
+                                store_pl_origin(4'd3, org_now);
+                                store_pl_du(4'd3, dv_du);
+                                store_pl_dv(4'd3, dv_dv);
+                                spanprod_attr2_du        <= dv_du;
+                                spanprod_attr2_dv        <= dv_dv;
+                            end
+                            3'd4: begin   // RED plane (truecolor RGB)
+                                store_pl_origin(4'd8, {{8{org_now[23]}}, org_now[23:0]});
+                                store_pl_du(4'd8, {{8{dv_du[23]}}, dv_du[23:0]});
+                                store_pl_dv(4'd8, {{8{dv_dv[23]}}, dv_dv[23:0]});
+                                spanprod_R_du            <= dv_du[23:0];
+                                spanprod_R_dv            <= dv_dv[23:0];
+                            end
+                            3'd5: begin   // BLUE plane (truecolor RGB)
+                                store_pl_origin(4'd9, {{8{org_now[23]}}, org_now[23:0]});
+                                store_pl_du(4'd9, {{8{dv_du[23]}}, dv_du[23:0]});
+                                store_pl_dv(4'd9, {{8{dv_dv[23]}}, dv_dv[23:0]});
+                                spanprod_B_du            <= dv_du[23:0];
+                                spanprod_B_dv            <= dv_dv[23:0];
+                            end
+                            3'd6: begin   // decoupled depth plane (0x4E), full 32-bit
+                                store_pl_origin(4'd10, org_now);
+                                store_pl_du(4'd10, dv_du);
+                                store_pl_dv(4'd10, dv_dv);
+                                spanprod_depth_du         <= dv_du;
+                                spanprod_depth_dv         <= dv_dv;
+                            end
+                            4'd7: begin   // D-red plane (combine)
+                                store_pl_origin(4'd11, {{8{org_now[23]}}, org_now[23:0]});
+                                store_pl_du(4'd11, {{8{dv_du[23]}}, dv_du[23:0]});
+                                store_pl_dv(4'd11, {{8{dv_dv[23]}}, dv_dv[23:0]});
+                                spanprod_Dr_du            <= dv_du[23:0];
+                                spanprod_Dr_dv            <= dv_dv[23:0];
+                            end
+                            4'd8: begin   // D-green plane (combine)
+                                store_pl_origin(4'd12, {{8{org_now[23]}}, org_now[23:0]});
+                                store_pl_du(4'd12, {{8{dv_du[23]}}, dv_du[23:0]});
+                                store_pl_dv(4'd12, {{8{dv_dv[23]}}, dv_dv[23:0]});
+                                spanprod_Dg_du            <= dv_du[23:0];
+                                spanprod_Dg_dv            <= dv_dv[23:0];
+                            end
+                            4'd9: begin   // D-blue plane (combine)
+                                store_pl_origin(4'd13, {{8{org_now[23]}}, org_now[23:0]});
+                                store_pl_du(4'd13, {{8{dv_du[23]}}, dv_du[23:0]});
+                                store_pl_dv(4'd13, {{8{dv_dv[23]}}, dv_dv[23:0]});
+                                spanprod_Db_du            <= dv_du[23:0];
+                                spanprod_Db_dv            <= dv_dv[23:0];
+                            end
+                            default: begin   // attr 3 = light / green
+                                store_pl_origin(4'd4, {{8{org_now[23]}}, org_now[23:0]});
+                                store_pl_du(4'd4, {{8{dv_du[23]}}, dv_du[23:0]});
+                                store_pl_dv(4'd4, {{8{dv_dv[23]}}, dv_dv[23:0]});
+                                spanprod_light_du        <= dv_du[23:0];
+                                spanprod_light_dv        <= dv_dv[23:0];
+                            end
+                        endcase
+                        dv_attr <= dv_attr + 4'd1;
+                        if (dv_attr == (((cmd_is_draw_vert_tri_rgb || cmd_is_draw_xform_tri_rgb
+                                      || cmd_is_draw_indexed_tri || cmd_is_draw_clip_tri))
+                                    ? (spanprod_cd_combine ? 4'd9 : 4'd6) : 4'd3)) begin
+                            dp_on  <= 1'b0;
+                            dstate <= 6'd11;
+                        end
+                    end
+                end
+                default: begin   // 5: num_du * rdet, num_dv captured; 11: dv done
+                    dsp_a  <= deriv_sat32(num_now >>> DERIV_SPLIT);
+                    dsp_b  <= rdet_operand;
+                    dsp2_a <= {{(32-DERIV_SPLIT){1'b0}}, num_now[DERIV_SPLIT-1:0]};
+                    dsp2_b <= rdet_operand;
+                    drv_prod_r  <= dsp_p;
+                    drv2_prod_r <= dsp2_p;
+                    dv_dv       <= deriv_sat32(qsigned);
+                    dp_v1 <= 1'b1;
+                    dp_v2 <= dp_v1;
+                end
+                endcase
+            end
+`ifdef INCLUDE_SPAN_EARLY
+            // The first span, prepared by the look-ahead's steps: SELECT, SETUP
+            // (address product), then one plane per clock in the order in which
+            // the pipeline above stores them. The last plane is read seven
+            // clocks after SELECT if depth and perspective are on, which add a
+            // step each in front of it, else up to two clocks sooner. So SELECT
+            // may come seven or four clocks before the last plane is stored.
+            // Triangles without colours have a shorter chain and wait for it.
+            if (tri_early) begin : tri_early_blk
+                reg planes_due;
+                planes_due = dstate == 6'd11
+                    || (spanprod_rgb_mode_w && dp_on && dp_v2
+                        && (dv_attr == (spanprod_cd_combine ? 4'd9 : 4'd6)
+                            || (dv_attr == (spanprod_cd_combine ? 4'd8 : 4'd5) && dp_slot[2:1] != 2'd0 && dp_slot != 3'd5
+                                && (spanprod_z_write || spanprod_z_test) && spanprod_attr_persp)));
+                if (tri_rec_valid && !tri_fill_idx[2]) begin
+                    store_u(tri_fill_idx[1:0], tri_rec_u);
+                    store_v(tri_fill_idx[1:0], tri_rec_v);
+                    store_count(tri_fill_idx[1:0], tri_rec_count);
+                    spanprod_cnt_valid[tri_fill_idx[1:0]] <= 1'b1;
+                    tri_fill_idx <= tri_fill_idx + 3'd1;
+                end else if (tri_walker_done && tri_fill_idx == 3'd0) begin
+                    // Not a single pixel: the planes are not needed.
+                    dp_on <= 1'b0; dp_norm <= 1'b0;
+                    spanprod_active <= 1'b0;
+                    state <= S_FB_FLUSH;
+                end else if (planes_due && tri_fill_idx != 3'd0) begin
+                    // One record is enough: the look-ahead collects the rest.
+                    spanprod_record_count <= tri_fill_idx;
+                    spanprod_records_left <= {13'd0, tri_fill_idx};
+                    spanprod_idx <= 2'd0;
+                    tri_fill_idx <= 3'd0;
+                    span_la <= LA_SELECT;
+                    span_la_chunk <= 1'b1;   // record 0
+                end
+            end
+            case (span_la)
+                LA_SELECT: span_la <= LA_SETUP;
+                LA_SETUP:
+                    if (!spanprod_cur_nonzero) begin
+                        if (dstate == 6'd11) state <= S_SPANPROD_SETUP;   // an empty record: the usual way on
+                    end else begin
+                        spanprod_calc_step <= 4'd0;
+                        spanprod_launch_step <= spanprod_next_calc(4'd0);
+                        span_la <= LA_WAIT;
+                    end
+                LA_WAIT: span_la <= LA_CAPTURE;
+                LA_CAPTURE:
+                    if (spanprod_next_calc(spanprod_calc_step) == SPANPROD_STEP_NONE) state <= S_SPANPROD_EMIT;
+                    else spanprod_calc_step <= spanprod_next_calc(spanprod_calc_step);
+                default: ;
+            endcase
+`endif
+`else
             case (dstate)
                 // ---- y-sort: 3 compare-swaps, walker's exact rule.  Only the
                 //      order permutation dv_ord[] is swapped (not six attribute
@@ -9560,6 +10249,7 @@ always @(posedge clk) begin : main_fsm
                     state <= S_TRI_FILL;
                 end
             endcase
+`endif
             end // INCLUDE_VERT_TRI
         end
 
@@ -9771,7 +10461,9 @@ always @(posedge clk) begin : main_fsm
                         // Depth field: 0x56 (xf_clip) supplies it explicitly
                         // (w7, full app float precision); matrix loads keep the
                         // divider-derived value (= zi).
+`ifndef INCLUDE_VTX_THROUGH
                         vc_mem[{3'd0, xf_load_slot}] <= {xf_sy[0], xf_sx[0]};
+`endif
                         vcw_cnt <= 3'd1;
                         vcw_explicit_depth <= xf_clip;
                         state <= S_VCWRITE;
@@ -9865,6 +10557,7 @@ always @(posedge clk) begin : main_fsm
         // staging registers.  No next command is consumed until all six words
         // are committed, preserving immediate LOAD -> DRAW and repeated slots.
         S_VCWRITE: begin
+`ifndef INCLUDE_VTX_THROUGH
             case (vcw_cnt)
                 3'd1: vc_mem[{3'd1, xf_load_slot}] <= vt_zi[0];
                 3'd2: vc_mem[{3'd2, xf_load_slot}] <= dv_szi[0];
@@ -9872,6 +10565,7 @@ always @(posedge clk) begin : main_fsm
                 3'd4: vc_mem[{3'd4, xf_load_slot}] <= vcw_explicit_depth ? xf_load_depth : vt_depth[0];
                 default: vc_mem[{3'd5, xf_load_slot}] <= {16'd0, vt_brow[0], vt_lrow[0], vt_rrow[0]};
             endcase
+`endif
             if (vcw_cnt == 3'd5) begin
                 state <= S_IDLE;
                 if (SM64_GEOMETRY && cmd_class == CMDCLS_GEOMETRY && pay_remaining != 0) begin
@@ -9886,6 +10580,47 @@ always @(posedge clk) begin : main_fsm
         // Eighteen sequential read captures use existing derive staging.  The
         // registered RAM read has one prime edge; the next address is queued
         // one capture ahead.  Read and write commands remain mutually exclusive.
+`ifdef INCLUDE_TRI_EARLY
+        S_VCREAD: begin : s_vcread_blk
+            // The corners' positions come first. Sorting, the determinant and
+            // the divider begin with them; S_TRI_DERIVE stores the other words.
+            if ((INCLUDE_VTX_CACHE != 0) && (INCLUDE_XFORM_RGB != 0)) begin
+            vc_raddr <= vcr_next;
+            vcr_cnt  <= vcr_cnt + 5'd1;
+            case (vcr_cnt)
+                5'd1: begin tri_v0_x <= vc_q[15:0]; tri_v0_y <= vc_q[31:16]; end
+                5'd2: begin tri_v1_x <= vc_q[15:0]; tri_v1_y <= vc_q[31:16]; end
+                5'd3: begin
+                    tri_v2_x <= vc_q[15:0]; tri_v2_y <= vc_q[31:16];
+                    spanprod_idx       <= 2'd0;
+                    spanprod_calc_step <= 3'd0;
+                    src_done           <= 1'b0;
+                    persp_active       <= 1'b0;
+                    persp_first_done   <= 1'b0;
+                    persp_swap_pending <= 1'b0;
+                    persp_pss          <= PSS_IDLE;
+                    persp_pass         <= PSS_PASS_ANCHOR;
+                    sp_seg_left        <= 4'd0;
+                    spanprod_active    <= 1'b1;
+                    tri_clip_x0 <= tri_state_clip_x0;
+                    tri_clip_x1 <= tri_state_clip_x1;
+                    tri_clip_y0 <= tri_state_clip_y0;
+                    tri_clip_y1 <= tri_state_clip_y1;
+                    spanprod_attr_q29       <= 1'b0;   // cache holds legacy Q16.16 planes
+                    spanprod_q29_attr_shift <= 5'd0;
+                    vt_q29_en    <= 1'b0;
+                    vt_q29_shift <= 5'd0;
+                    tri_start    <= !(SM64_GEOMETRY && geometry_cull != 0);
+                    tri_fill_idx <= 3'd0;
+                    dstate <= DRV_SORT_A;
+                    state  <= S_TRI_DERIVE;
+                end
+                default: ;
+            endcase
+            end
+        end
+
+`else
         S_VCREAD: begin : s_vcread_blk
             if ((INCLUDE_VTX_CACHE != 0) && (INCLUDE_XFORM_RGB != 0)) begin
             case (vcr_cnt)
@@ -10007,6 +10742,7 @@ always @(posedge clk) begin : main_fsm
             end
         end
 
+`endif
         // ============================================================
         // Triangle record fill — drain the edge walker's record stream
         // into the 4-entry chunk regs, then run the normal spanprod loop.
@@ -10586,6 +11322,9 @@ always @(posedge clk) begin : main_fsm
                 p2b_color<=
 `ifndef GC_NO_FOG
         hlp_control[7]&&hlp_control[6]?hlp_fog_finish(1'b0):
+`endif
+`ifdef INCLUDE_SCREEN_TINT
+        hlp_tint_on?hlp_tint_color:
 `endif
 `ifdef GC_LIGHTMAP_UNIT
         gc_lm_on?gc_lm_lit_color:
@@ -11645,6 +12384,197 @@ p3_z_value >= ztest_acc_old_half
             //
             // Free-running pre-decode of the constant-Z launch qualifier —
             // see pss_constz_go_r declaration for the stability argument.
+`ifdef INCLUDE_PERSP_PAIR
+            // Setup unit, two points at once. Every span needs the values at
+            // its start (point 1) and at the end of its first segment (point
+            // 2) before its first pixel. Point 2 follows one clock behind
+            // point 1 through the same stages, so the state names the work
+            // of point 1; point 2 does the same one state later:
+            //   RECIP_NA    old 1/z noted for the clamp, 1/z advanced
+            //   CLZ         1/z held for the multiplier, clamp decided
+            //   TOP8        table read
+            //   RECIP_SHIFT table value scaled
+            //   NR_*        Newton-Raphson step on the first multiplier
+            //   MUL         s/z and t/z times the reciprocal, then advanced
+            //   FINAL       rounded
+            //   SLOPE       point 1 becomes the anchor, then the first slope
+            // Later segments (pass TO_B) need one point: ADV advances all
+            // three values, the rest is the same.
+            pss_constz_go_r <= (persp_pass == PSS_PASS_ANCHOR)
+                             && sp_zinv_step_zero;
+            if (persp_active && recip_q16_write_enable)
+                recip_q16_r <= recip_q16_write_data;
+            if (!persp_active) begin
+                persp_pss <= PSS_IDLE;
+            end else case (persp_pss)
+                PSS_IDLE: begin
+                    if (!persp_first_done) begin
+                        persp_pass <= PSS_PASS_ANCHOR;
+                        persp_pss  <= PSS_RECIP_NA;
+                    end else if (!persp_seg_b_ready
+                              && (sp_count > PERSPECTIVE_SEG_LEN
+                                  || sp_seg_left != 4'd0)) begin
+                        persp_pass <= PSS_PASS_TO_B;
+                        persp_pss  <= PSS_ADV;
+                    end
+                end
+                PSS_RECIP_NA, PSS_ADV: begin
+                    pss_zinv_prev_negative  <= sp_zinv[31];
+                    pss_zinv_prev_nonzero   <= (sp_zinv != 32'sd0);
+                    pss_zinv_shrink_limit_r <= pss_zinv_shrink_limit;
+                    sp_zinv   <= sp_zinv + (sp_zinv_step <<< 4);
+                    persp_pss <= (persp_pss == PSS_ADV) ? PSS_ADV_CLAMP : PSS_CLZ;
+                end
+                PSS_ADV_CLAMP: persp_pss <= PSS_CLZ;
+                PSS_CLZ: begin
+                    persp_x_r <= persp_zinv_abs_r;
+                    // Singularity clamp of the advanced point: see the
+                    // declaration of pss_zinv_clamp_r.
+                    pss_zinv_clamp_r <=
+                        ((pss_zinv_adv_r[31] ^ pss_zinv_prev_negative)
+                         && pss_zinv_prev_nonzero
+                         && (pss_zinv_adv_r != 32'sd0))
+                     || pss_zinv_shrunk;
+                    persp_pss <= PSS_TOP8;
+                end
+                PSS_TOP8:        persp_pss <= PSS_RECIP_SHIFT;
+                PSS_RECIP_SHIFT: persp_pss <= PSS_NR_MUL_X;
+                PSS_NR_MUL_X: begin
+                    dsp_b     <= recip_q16_r;
+                    persp_x_r <= persp_zinv_abs_r;
+                    persp_y_r <= recip_q16_r;
+                    persp_pss <= PSS_NR_MUL_X_W;
+                end
+                PSS_NR_MUL_X_W: begin
+                    dsp_b     <= recip_q16_r;
+                    persp_pss <= PSS_NR_SUB;
+                end
+                PSS_NR_SUB:      persp_pss <= PSS_NR_MUL_Y;
+                PSS_NR_MUL_Y: begin
+                    dsp_b     <= nr_two_minus_xy;
+                    persp_y_r <= recip_q16_r;
+                    persp_pss <= PSS_NR_MUL_Y_W;
+                end
+                PSS_NR_MUL_Y_W: begin
+                    dsp_b     <= nr_two_minus_xy;
+                    persp_pss <= PSS_NR_CAPTURE;
+                end
+                PSS_NR_CAPTURE:  persp_pss <= PSS_MUL;
+                PSS_MUL, PSS_MUL_W: begin
+                    dsp_b     <= recip_q16_r;
+                    dsp2_a    <= sp_tZ;
+                    dsp2_b    <= recip_q16_r;
+                    persp_pss <= (persp_pss == PSS_MUL) ? PSS_MUL_W : PSS_FINAL_PROD;
+                end
+                PSS_FINAL_PROD:  persp_pss <= PSS_FINAL;
+                PSS_FINAL: begin
+                    // Constant 1/z: launch the steps' products.
+                    if (`ifdef INCLUDE_PSS_SPECULATIVE_STEP 1'b1 `else pss_constz_go_r `endif) begin
+                        dsp_b  <= recip_q16_r;
+                        dsp2_a <= sp_tZstep;
+                        dsp2_b <= recip_q16_r;
+                    end
+                    persp_pss <= PSS_SLOPE;
+                end
+                PSS_SLOPE: begin
+                    persp_pss <= PSS_SLOPE_PREP;
+                    case (persp_pass)
+                        PSS_PASS_ANCHOR: begin
+                            persp_first_done <= 1'b1;
+                            if (sp_zinv_step_zero) begin
+                                sp_s <= pss_s_end_r;
+                                sp_t <= pss_t_end_r;
+                                persp_pss <= PSS_CONSTZ_STEP_W;
+                            end else begin
+                                persp_anchor_s <= pss_s_end_r;
+                                persp_anchor_t <= pss_t_end_r;
+                                persp_pass     <= PSS_PASS_TO_A;
+                                persp_pss      <= PSS_SLOPE;
+                            end
+                        end
+                        PSS_PASS_TO_A: begin
+                            pss_slope_s_delta <= $signed(pss_s_end_r) - $signed(persp_anchor_s);
+                            pss_slope_t_delta <= $signed(pss_t_end_r) - $signed(persp_anchor_t);
+                            sp_s              <= persp_anchor_s;
+                            sp_t              <= persp_anchor_t;
+                        end
+                        default: begin
+                            pss_slope_s_delta <= $signed(pss_s_end_r) - $signed(persp_anchor_s);
+                            pss_slope_t_delta <= $signed(pss_t_end_r) - $signed(persp_anchor_t);
+                            persp_pend_s      <= persp_anchor_s;
+                            persp_pend_t      <= persp_anchor_t;
+                            // Curvature of three consecutive anchors.
+                            if ((INCLUDE_DIRECT_COLOR != 0) && sp_truecolor
+                                && persp_prev_valid) begin
+                                persp_pend_scc <= ($signed(pss_s_end_r)
+                                                   - ($signed(persp_anchor_s) <<< 1)
+                                                   + $signed(persp_prev_anchor_s)) >>> 8;
+                                persp_pend_tcc <= ($signed(pss_t_end_r)
+                                                   - ($signed(persp_anchor_t) <<< 1)
+                                                   + $signed(persp_prev_anchor_t)) >>> 8;
+                            end else begin
+                                persp_pend_scc <= 32'sd0;
+                                persp_pend_tcc <= 32'sd0;
+                            end
+                        end
+                    endcase
+                end
+                PSS_SLOPE_PREP: begin
+                    pss_slope_commit_fire = 1'b1;
+                    if (persp_pass == PSS_PASS_TO_A) begin
+                        pss_commit_s_step = pss_slope_s_delta >>> PERSPECTIVE_SEG_SHIFT;
+                        pss_commit_t_step = pss_slope_t_delta >>> PERSPECTIVE_SEG_SHIFT;
+                        // The next segment follows without a pause.
+                        persp_pass <= PSS_PASS_TO_B;
+                        persp_pss  <= PSS_ADV;
+                    end else begin
+                        pss_commit_scc = persp_pend_scc;
+                        pss_commit_tcc = persp_pend_tcc;
+                        pss_commit_s_step = (pss_slope_s_delta
+                                             - (($signed(persp_pend_scc) <<< 7)
+                                                - ($signed(persp_pend_scc) <<< 3)))
+                                            >>> PERSPECTIVE_SEG_SHIFT;
+                        pss_commit_t_step = (pss_slope_t_delta
+                                             - (($signed(persp_pend_tcc) <<< 7)
+                                                - ($signed(persp_pend_tcc) <<< 3)))
+                                            >>> PERSPECTIVE_SEG_SHIFT;
+                        persp_pss <= PSS_IDLE;
+                    end
+                end
+                PSS_CONSTZ_STEP_W: persp_pss <= PSS_CONSTZ_STEP_CAPTURE;
+                PSS_CONSTZ_STEP_CAPTURE: begin
+                    sp_sstep <= pss_round_s[47:16];
+                    sp_tstep <= pss_round_t[47:16];
+                    sp_flags          <= sp_flags & ~(4'b0001 << SPAN_PERSP);
+                    sp_seg_left       <= 4'd0;
+                    persp_active      <= 1'b0;
+                    persp_seg_a_ready <= 1'b1;
+                    persp_seg_b_ready <= 1'b0;
+                    persp_swap_pending <= 1'b0;
+                    persp_pss         <= PSS_IDLE;
+                end
+                default: persp_pss <= PSS_IDLE;
+            endcase
+            // Endpoint of the point in the rounding stage. A clamped point
+            // takes the anchor's value, which this register still holds from
+            // the point before.
+            if (persp_active
+                && (((persp_pss == PSS_FINAL)
+                     && (persp_pass == PSS_PASS_ANCHOR || !pss_zinv_clamp_r))
+                 || ((persp_pss == PSS_SLOPE)
+                     && persp_pass == PSS_PASS_ANCHOR && !pss_zinv_clamp_r))) begin
+                pss_s_end_r <= pss_round_s[47:16];
+                pss_t_end_r <= pss_round_t[47:16];
+            end
+            // s/z and t/z move on once the first point has been launched, or
+            // at the start of a later pass.
+            if (persp_active && ((persp_pss == PSS_ADV)
+                || ((persp_pss == PSS_MUL) && persp_pass == PSS_PASS_ANCHOR))) begin
+                sp_sZ <= sp_sZ + (sp_sZstep <<< 4);
+                sp_tZ <= sp_tZ + (sp_tZstep <<< 4);
+            end
+
+`else
             pss_constz_go_r <= (persp_pass == PSS_PASS_ANCHOR)
                              && sp_zinv_step_zero;
             if (persp_active && recip_q16_write_enable)
@@ -12220,6 +13150,7 @@ p3_z_value >= ztest_acc_old_half
                 sp_zinv <= sp_zinv + pss_advance_z_delta;
             end
 
+`endif
             // ----------------------------------------------------------
             // PSS slope-commit dedup: the {sp_sstep/sp_tstep, seg_left,
             // anchor, a_ready} vs {persp_pend_*, anchor, b_ready} commit
@@ -12448,6 +13379,9 @@ p3_z_value >= ztest_acc_old_half
                 state <= S_IDLE;
             else
                 state <= S_CLEAR_RECT_WORD;
+`ifdef INCLUDE_RC_FAST_CLEAR
+            cr_fast_end <= 1'b0;
+`endif
         end
 
         S_CLEAR_RECT_WORD: begin : clear_rect_word_blk
@@ -12469,6 +13403,19 @@ p3_z_value >= ztest_acc_old_half
                                   : cr_w_remaining[2:0]);
             cr_strobe = ((4'b0001 << cr_bytes_this) - 4'b0001) << cr_lane;
 
+`ifdef INCLUDE_RC_FAST_CLEAR
+            if (cr_fast) begin
+                // Count the lines for cache_fc_run, then wait until the cache has written every bit.
+                if (!cr_fast_end) begin
+                    if (cr_w_remaining[9:6] == 4'd1) begin
+                        cr_w_remaining <= cr_w_total;
+                        cr_y_remaining <= cr_y_remaining - 16'd1;
+                        cr_fast_end    <= (cr_y_remaining == 16'd1);
+                    end else cr_w_remaining[9:6] <= cr_w_remaining[9:6] - 4'd1;
+                end
+                if (cache_fc_done) state <= S_IDLE;
+            end else
+`endif
             if (fbwq_can_push) begin
                 fbwq_push_req  = 1'b1;
                 fbwq_push_source = 2'd3;

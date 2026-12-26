@@ -47,11 +47,21 @@ module cram1_controller #(
     // up to 31 (giving max 32-word burst per pulse).  burst_q_valid
     // pulses once per assembled 32-bit word; burst_busy is HIGH for
     // the duration of the access (holds new commands off).
+`ifdef INCLUDE_TEX_FAST_START
+    // A burst without the pending register: burst_go is allowed only while burst_can is high and starts the PHY in the same clock.
+    output wire         burst_can,
+    input  wire         burst_go,
+`endif
     input  wire         burst_rd,
     input  wire [21:0]  burst_addr,
     input  wire [4:0]   burst_len,
+`ifdef INCLUDE_TEX_FAST_DATA
+    output wire [31:0]  burst_q,
+    output wire         burst_q_valid,
+`else
     output reg  [31:0]  burst_q,
     output reg          burst_q_valid,
+`endif
     output reg          burst_busy,
 
     // BCR config write — single-cycle pulse on config_en with the BCR
@@ -167,7 +177,18 @@ assign raw_busy = psram_busy;
  * config_en is asserted so the external BCR-init FSM in core_top can
  * just drive {config_en, config_bank_sel} together without needing
  * an extra setup cycle. */
+`ifdef INCLUDE_TEX_FAST_START
+wire phy_bank_sel = config_en ? config_bank_sel : burst_go ? burst_addr[21] : psram_bank_sel;
+// The PHY is idle one clock after its busy fell; a command register that is still on its way to the PHY keeps the way closed.
+assign burst_can = (state == ST_IDLE) && !psram_busy && !psram_write_en && !sync_burst_en_r && !config_en
+                && !burst_pend && !word_wr_pend && !word_rd_pend && bcr_init_done;
+`else
 wire phy_bank_sel = config_en ? config_bank_sel : psram_bank_sel;
+`endif
+`ifdef INCLUDE_TEX_FAST_DATA
+assign burst_q       = {psram_data_out, burst_lo_half};
+assign burst_q_valid = (state == ST_BURST_HI) && psram_read_avail && is_burst_op;
+`endif
 
 wire [21:0] addr_lo = {latched_addr[20:0], 1'b0};
 wire [21:0] addr_hi = {latched_addr[20:0], 1'b1};
@@ -180,14 +201,23 @@ cram1_phy #(
 ) phy (
     .clk(clk),
     .bank_sel(phy_bank_sel),
+`ifdef INCLUDE_TEX_FAST_START
+    .addr(burst_go ? {burst_addr[20:0], 1'b0} : psram_addr),
+`else
     .addr(psram_addr),
+`endif
     .write_en(psram_write_en),
     .data_in(psram_data_in),
     .write_high_byte(psram_write_high),
     .write_low_byte(psram_write_low),
     .read_en(psram_read_en),
+`ifdef INCLUDE_TEX_FAST_START
+    .sync_burst_en(sync_burst_en_r || burst_go),
+    .sync_burst_len(burst_go ? {burst_len, 1'b1} : sync_burst_len_r),
+`else
     .sync_burst_en(sync_burst_en_r),
     .sync_burst_len(sync_burst_len_r),
+`endif
     .config_en(config_en),
     .config_data(config_data),
     .read_avail(psram_read_avail),
@@ -230,8 +260,10 @@ always @(posedge clk or negedge reset_n) begin
         sync_burst_len_r <= 6'd0;
         burst_words_rem <= 6'd0;
         burst_lo_half <= 16'd0;
+`ifndef INCLUDE_TEX_FAST_DATA
         burst_q <= 32'd0;
         burst_q_valid <= 1'b0;
+`endif
         burst_busy <= 1'b0;
         is_burst_op <= 1'b0;
         bcr_init_done <= 1'b0;
@@ -248,7 +280,9 @@ always @(posedge clk or negedge reset_n) begin
         psram_read_en <= 1'b0;
         word_q_valid <= 1'b0;
         sync_burst_en_r <= 1'b0;
+`ifndef INCLUDE_TEX_FAST_DATA
         burst_q_valid <= 1'b0;
+`endif
 
         case (state)
             ST_IDLE: begin
@@ -263,6 +297,15 @@ always @(posedge clk or negedge reset_n) begin
                  * three command channels (word_wr / word_rd / burst_rd)
                  * accept commands, dispatched from the pending-capture
                  * registers (one cycle after their pulse). */
+`ifdef INCLUDE_TEX_FAST_START
+                if (burst_go) begin
+                    burst_busy <= 1'b1;
+                    is_burst_op <= 1'b1;
+                    burst_words_rem <= {1'b0, burst_len} + 6'd1;
+                    psram_bank_sel <= burst_addr[21];
+                    state <= ST_BURST_LO;
+                end else
+`endif
                 if (config_en) begin
                     /* Latch the requested die into psram_bank_sel.  PHY
                      * samples bank_sel in STATE_CONFIG_CRE_SETUP which
@@ -376,8 +419,10 @@ always @(posedge clk or negedge reset_n) begin
             ST_BURST_HI: begin
                 if (psram_read_avail) begin
                     if (is_burst_op) begin
+`ifndef INCLUDE_TEX_FAST_DATA
                         burst_q <= {psram_data_out, burst_lo_half};
                         burst_q_valid <= 1'b1;
+`endif
                     end else begin
                         word_q <= {psram_data_out, burst_lo_half};
                         word_q_valid <= 1'b1;

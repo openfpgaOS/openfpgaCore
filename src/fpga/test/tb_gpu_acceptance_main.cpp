@@ -12037,6 +12037,7 @@ static void test_disabled_long_span_lists_drain() {
 
 #ifdef GPU_TEST_TRUECOLOR
 #include "gpu_os30_blend.h"
+#include "gpu_rc_fast_clear.h"
 #endif
 
 static void run_acceptance_suite() {
@@ -12345,13 +12346,20 @@ int main(int argc, char **argv) {
 #ifdef GPU_TEST_TRUECOLOR
     const char *mode = Verilated::commandArgsPlusMatch("os30_blend");
     os30_blend_only = mode && std::strcmp(mode, "+os30_blend") == 0;
-    if (os30_blend_only) {
+    auto number = [](const char *name, int other) {
+        const char *arg = Verilated::commandArgsPlusMatch(name);
+        return arg && *arg ? std::atoi(std::strchr(arg, '=') + 1) : other;
+    };
+    if (const int rounds = number("rc_fast=", 0))
+        test_rc_fast_clear(rounds, number("rc_seed=", 1));
+    else if (os30_blend_only) {
         test_truecolor_blend();
         test_truecolor_blend_same_pixel();
         test_truecolor_blend_full();
         test_truecolor_blend_overlap();
         test_truecolor_blend_abutting();
         test_os30_alpha_and_reuse();
+        test_os30_screen_tint();
     } else
 #endif
     run_acceptance_suite();

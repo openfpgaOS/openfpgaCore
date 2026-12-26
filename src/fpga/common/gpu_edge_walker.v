@@ -115,6 +115,20 @@ localparam S_PRESTEP_MIDW = 5'd25; // subpix: DSP latency for slope_bot*dy_clip_
 localparam S_PRESTEP_MIDC = 5'd26; // subpix: capture bot_mid_off (>>4 -> Q16.16)
 
 reg [4:0] state;
+`ifdef INCLUDE_EW_EARLY
+// Short set-up. The rows are known after sorting, so a triangle without one
+// ends there, and so does one whose corners lie in the same pixel column: the
+// edges stay between them. Only edges with rows are divided, which also means
+// that no divisor is zero. The multiplier forms the winding and the long
+// edge's start value beside the divisions.
+reg [3:0] wind;                 // steps of the second winding product, during the first division
+reg [1:0] lead;                 // steps of the long edge's start value, during the later ones
+reg       same_col;
+reg       top_rows, bot_rows;   // there are rows above the middle corner, from it on
+generate if (EW_PARALLEL_DIVS != 0) begin : ew_early_config
+    ew_early_needs_the_single_divider error();
+end endgenerate
+`endif
 
 // ----------------------------------------------------------------
 // Sorted vertices (y-ascending after S_SORT_C)
@@ -198,9 +212,15 @@ reg  [1:0]  edge_sel;            // 0 = long (02), 1 = top (01), 2 = bot (12)
 // Winding and divider setup are mutually exclusive. Share one subtractor
 // pair across both, selecting endpoints before subtraction. The winding
 // products need (dx01,dy02), then (dx02,dy01); divisions select 02/01/12.
+`ifdef INCLUDE_EW_EARLY
+wire eop_winding = (state == S_XPROD_A) || wind[0];
+wire eop_x_mid = eop_winding ? !wind[0] : (edge_sel == 2'd1);
+wire eop_y_mid = eop_winding ? wind[0] : (edge_sel == 2'd1);
+`else
 wire eop_winding = (state == S_XPROD_A) || (state == S_XPROD_B);
 wire eop_x_mid = eop_winding ? (state == S_XPROD_A) : (edge_sel == 2'd1);
 wire eop_y_mid = eop_winding ? (state == S_XPROD_B) : (edge_sel == 2'd1);
+`endif
 wire eop_from_mid = !eop_winding && (edge_sel == 2'd2);
 wire signed [15:0] eop_xa = eop_x_mid ? x1 : x2;
 wire signed [15:0] eop_ya = eop_y_mid ? y1 : y2;
@@ -244,6 +264,13 @@ wire [17:0] div_sub  = {1'b0, div_try} - {2'b0, div_divisor};
 wire        div_ge   = !div_sub[17];
 wire [16:0] div_next = div_ge ? div_sub[16:0] : div_try;
 
+`ifdef INCLUDE_EW_SKIP_ZEROS
+// While the top k bits of |dx| are below dy, the first k quotient bits are
+// zero and the remainder is just these bits: start behind them.
+wire div_zero16 = div_dq[31:16] < div_divisor;
+wire div_zero12 = {4'd0, div_dq[31:20]} < div_divisor;
+wire div_zero8  = {8'd0, div_dq[31:24]} < div_divisor;
+`endif
 // Slopes have 16 fractional bits and a sign bit above the full quotient.
 reg signed [32:0] slope_long;
 reg signed [32:0] slope_top;
@@ -307,6 +334,13 @@ wire signed [15:0] y0_scan = subpix_y ? (($signed({y0[15],y0}) + 17'sd7) >>> 4) 
 wire signed [15:0] y1_scan = subpix_y ? (($signed({y1[15],y1}) + 17'sd7) >>> 4) : y1;
 wire signed [15:0] y2_scan = subpix_y ? (($signed({y2[15],y2}) + 17'sd7) >>> 4) : y2;
 
+`ifdef INCLUDE_EW_EARLY
+// Pixel column of each corner by the same rule, ceil(x - 0.5).
+wire [11:0] x0_col = x0[15:4] + {11'd0, x0[3:0] > 4'd8};
+wire [11:0] x1_col = x1[15:4] + {11'd0, x1[3:0] > 4'd8};
+wire [11:0] x2_col = x2[15:4] + {11'd0, x2[3:0] > 4'd8};
+`endif
+
 // Prestep distance from the vertex to the first walked scanline.
 // subpix_y=0: integer line count (y_start - y_vertex), exactly as before.
 // subpix_y=1: Q12.4 distance ((y_start<<4)+8 - y_vertexQ12.4); the prestep multiply
@@ -352,10 +386,17 @@ wire step_swap = !in_bottom_half && (y_cur + 16'sd1 >= y_mid);
 `endif
 
 // The three prestep launches share the multiplier's slope input mux.
+`ifdef INCLUDE_EW_EARLY
+wire signed [32:0] ew_prestep_slope_sel =
+      (state == S_DIV_INIT) ? slope_long
+    : (state == S_PRESTEP_LL && !in_bottom_half) ? slope_top
+    :                           slope_bot;
+`else
 wire signed [32:0] ew_prestep_slope_sel =
       (state == S_PRESTEP_LL) ? slope_long
     : (state == S_PRESTEP_LC) ? (in_bottom_half ? slope_bot : slope_top)
     :                           slope_bot;   // S_PRESTEP_SC mid-prestep
+`endif
 
 reg signed [31:0] xl_base, xl_off, xr_base, xr_off;
 always @* begin
@@ -398,10 +439,22 @@ always @(posedge clk) begin
         state     <= S_IDLE;
         busy      <= 1'b0;
         rec_valid <= 1'b0;
+`ifdef INCLUDE_EW_EARLY
+        wind <= 4'd0; lead <= 2'd0;
+`endif
     end else begin
 `endif
         // Free-running DSP output register.
         mul_p_pipe <= mul_a * mul_b;
+`ifdef INCLUDE_EW_EARLY
+        // Beside the divisions, whose first beat finds the subtractors free.
+        wind <= {wind[2:0], 1'b0};
+        lead <= {lead[0], 1'b0};
+        if (wind[0]) begin xprod0_r <= mul_p_pipe; mul_a <= eop_dx; mul_b <= eop_dy; end
+        if (wind[2]) mul_p_r   <= mul_p_pipe;
+        if (wind[3]) long_left <= winding_positive;
+        if (lead[1]) xprod0_r  <= subpix_y ? (mul_p_pipe >>> 4) : mul_p_pipe;
+`endif
 
         case (state)
             S_IDLE: begin
@@ -434,6 +487,110 @@ always @(posedge clk) begin
                 state <= S_XPROD_A;
             end
 
+`ifdef INCLUDE_EW_EARLY
+            // ---------------- rows, first winding product ----------------
+            S_XPROD_A: begin
+                mul_a <= eop_dx;
+                mul_b <= eop_dy;
+                y_start  <= (y0_scan < clip_y0) ? clip_y0 : y0_scan;
+                y_mid    <= y1_scan;
+                y_end    <= (y2_scan > clip_y1) ? clip_y1 : y2_scan;
+                same_col <= subpix_y && x0_col == x1_col && x1_col == x2_col;
+                edge_sel <= 2'd0;
+                state    <= S_XPROD_W1;
+            end
+
+            // ---------------- divisions: long edge, then top, bottom ----------------
+            S_XPROD_W1, S_DIV_INIT: begin
+                div_cnt <= subpix_y ? 6'd33 : 6'd29;
+                div_dq  <= {eop_abs_dx, 16'd0};
+                div_rem <= 17'd0;
+                div_divisor <= eop_abs_dy;
+                div_neg <= eop_neg;
+                state   <= S_DIV_RUN;
+                if (state == S_XPROD_W1) begin
+                    top_rows <= y_start < y_mid;
+                    bot_rows <= y_mid < y_end;
+                    in_bottom_half <= y_start >= y_mid;
+                    bot_mid_off    <= 32'sd0;
+                    wind <= 4'd1;
+                    if (y_start >= y_end || same_col) begin
+                        busy  <= 1'b0;
+                        state <= S_IDLE;
+                    end
+                end else begin
+                    mul_a <= ew_prestep_slope_sel;   // the long edge's slope is known now
+                    mul_b <= dy_clip_long;
+                    lead  <= 2'd1;
+                end
+            end
+            S_DIV_RUN: begin
+                if (div_cnt == (subpix_y ? 6'd33 : 6'd29)) begin
+                    if (div_zero16) begin
+                        div_cnt <= subpix_y ? 6'd16 : 6'd12;
+                        div_rem <= {1'b0, div_dq[31:16]};
+                        div_dq  <= {div_dq[15:0], 16'd0};
+                    end else if (div_zero12) begin
+                        div_cnt <= subpix_y ? 6'd20 : 6'd16;
+                        div_rem <= {5'd0, div_dq[31:20]};
+                        div_dq  <= {div_dq[19:0], 12'd0};
+                    end else if (div_zero8) begin
+                        div_cnt <= subpix_y ? 6'd24 : 6'd20;
+                        div_rem <= {9'd0, div_dq[31:24]};
+                        div_dq  <= {div_dq[23:0], 8'd0};
+                    end else begin
+                        div_cnt <= div_cnt - 6'd1;
+                    end
+                end else begin
+                    div_rem <= div_next;
+                    div_dq  <= {div_dq[30:0], div_ge};
+                    if (div_cnt == 6'd1)
+                        state <= S_DIV_DONE;
+                    else
+                        div_cnt <= div_cnt - 6'd1;
+                end
+            end
+            S_DIV_DONE: begin
+                case (edge_sel)
+                    2'd0: slope_long <= div_neg ? -{1'b0, div_dq}
+                                                :  {1'b0, div_dq};
+                    2'd1: slope_top  <= div_neg ? -{1'b0, div_dq}
+                                                :  {1'b0, div_dq};
+                    default: slope_bot <= div_neg ? -{1'b0, div_dq}
+                                                  :  {1'b0, div_dq};
+                endcase
+                edge_sel <= (edge_sel == 2'd0 && top_rows) ? 2'd1 : 2'd2;
+                state    <= (edge_sel == 2'd2 || (edge_sel == 2'd1 && !bot_rows)) ? S_PRESTEP_LL
+                                                                                 : S_DIV_INIT;
+            end
+
+            // ---------------- start values of the short edges ----------------
+            S_PRESTEP_LL: begin   // launch: the short edge of the first row
+                mul_a <= ew_prestep_slope_sel;
+                mul_b <= in_bottom_half ? dy_clip_bot : dy_clip_long;
+                state <= S_PRESTEP_W1;
+            end
+            S_PRESTEP_W1: begin   // launch: the bottom edge at y_mid, where the walk changes to it
+                mul_a <= ew_prestep_slope_sel;
+                mul_b <= dy_clip_mid;
+                state <= S_PRESTEP_SC;
+            end
+            S_PRESTEP_SC: begin
+                mul_p_r <= subpix_y ? (mul_p_pipe >>> 4) : mul_p_pipe;
+                state <= (subpix_y && top_rows && bot_rows) ? S_PRESTEP_MIDC : S_PRESTEP_CM;
+            end
+            S_PRESTEP_MIDC: begin
+                bot_mid_off <= mul_p_pipe >>> 4;
+                state <= S_PRESTEP_CM;
+            end
+            S_PRESTEP_CM: begin
+                xl    <= xl_sum;
+                xr    <= xr_sum;
+                y_cur <= y_start;
+                state <= S_EMIT_A;
+            end
+
+`else
             // ---------------- winding cross product ----------------
             S_XPROD_A: begin
                 mul_a <= eop_dx;
@@ -537,6 +694,20 @@ always @(posedge clk) begin
                     if (div_divisor == 16'd0) begin
                         div_dq <= 32'd0;
                         state  <= S_DIV_DONE;
+`ifdef INCLUDE_EW_SKIP_ZEROS
+                    end else if (div_zero16) begin
+                        div_cnt <= subpix_y ? 6'd16 : 6'd12;
+                        div_rem <= {1'b0, div_dq[31:16]};
+                        div_dq  <= {div_dq[15:0], 16'd0};
+                    end else if (div_zero12) begin
+                        div_cnt <= subpix_y ? 6'd20 : 6'd16;
+                        div_rem <= {5'd0, div_dq[31:20]};
+                        div_dq  <= {div_dq[19:0], 12'd0};
+                    end else if (div_zero8) begin
+                        div_cnt <= subpix_y ? 6'd24 : 6'd20;
+                        div_rem <= {9'd0, div_dq[31:24]};
+                        div_dq  <= {div_dq[23:0], 8'd0};
+`endif
                     end else begin
                         div_cnt <= div_cnt - 5'd1;
                     end
@@ -653,6 +824,7 @@ always @(posedge clk) begin
                 state <= S_EMIT_A;
             end
 
+`endif
             // ---------------- walk ----------------
             S_EMIT_A: begin
                 // Stage 1: register ceil+clamp of both edges.
@@ -727,6 +899,9 @@ always @(posedge clk) begin
         state     <= S_IDLE;
         busy      <= 1'b0;
         rec_valid <= 1'b0;
+`ifdef INCLUDE_EW_EARLY
+        wind <= 4'd0; lead <= 2'd0;
+`endif
     end
 `endif
 end

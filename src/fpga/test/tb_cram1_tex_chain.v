@@ -30,6 +30,9 @@ module tb_cram1_tex_chain;
 
     // ---- adapter <-> controller burst ----
     wire        burst_rd; wire [21:0] burst_addr; wire [4:0] burst_len;
+`ifdef INCLUDE_TEX_FAST_START
+    wire burst_can, burst_go;
+`endif
     wire [31:0] burst_q; wire burst_q_valid, burst_busy;
 
     // ---- controller <-> chip pins ----
@@ -66,6 +69,9 @@ module tb_cram1_tex_chain;
         .clk(clk), .reset_n(reset_n),
         .arvalid(tex_arvalid), .arready(tex_arready), .araddr(tex_araddr), .arlen(tex_arlen),
         .rvalid(tex_rvalid), .rdata(tex_rdata), .rlast(tex_rlast),
+`ifdef INCLUDE_TEX_FAST_START
+        .burst_can(burst_can), .burst_go(burst_go),
+`endif
         .burst_rd(burst_rd), .burst_addr(burst_addr), .burst_len(burst_len),
         .burst_q(burst_q), .burst_q_valid(burst_q_valid), .burst_busy(burst_busy)
     );
@@ -75,6 +81,9 @@ module tb_cram1_tex_chain;
         .word_rd(word_rd), .word_wr(word_wr), .word_addr(word_addr),
         .word_data(word_data), .word_wstrb(word_wstrb),
         .word_q(word_q), .word_busy(word_busy), .word_q_valid(word_q_valid),
+`ifdef INCLUDE_TEX_FAST_START
+        .burst_can(burst_can), .burst_go(burst_go),
+`endif
         .burst_rd(burst_rd), .burst_addr(burst_addr), .burst_len(burst_len),
         .burst_q(burst_q), .burst_q_valid(burst_q_valid), .burst_busy(burst_busy),
         .config_en(config_en), .config_data(16'h241F), .config_bank_sel(config_bank_sel),
