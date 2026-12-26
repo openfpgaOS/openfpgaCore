@@ -2,7 +2,7 @@
 
 Bare-metal OS and RISC-V (VexiiRiscv) FPGA core for the Analogue Pocket
 (`pocket`) and MiSTer (`mister`). Apps are built with the
-[openfpgaOS SDK](https://github.com/ThinkElastic/openfpgaOS-SDK).
+[openfpgaOS SDK](https://github.com/openfpgaOS/openfpgaSDK).
 
 ## Requirements
 
@@ -30,6 +30,19 @@ make test                    # Verilator RTL tests
 make package                 # SD-card tree in build/ (pocket) or release zip (mister)
 make sdk DEST=<sdk checkout> # copy headers and runtime into an SDK checkout
 ```
+
+The Pocket images of release 1.1.0 (CPU and GPU at 95 MHz, SDRAM at
+142.5 MHz) are built with:
+
+```bash
+make build VARIANT=os20 OS20_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_142=1
+make build VARIANT=os25 OS25_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_142=1
+make build VARIANT=os30 OS30_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_142=1
+```
+
+The SDRAM pins miss the calculated worst-case timing at 142.5 MHz. The clock
+phase comes from a 30 minute memory test on one Pocket, so other units may not
+run reliably at it. Without `SDRAM_142=1` the SDRAM runs at 95 MHz.
 
 `make use-mister` or `make use-os30` sets a sticky default; `make` lists all
 goals.
