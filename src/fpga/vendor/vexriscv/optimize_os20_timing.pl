@@ -200,7 +200,7 @@ sub aligner_hold {
     my ($group, $body) = ($&, $1);
     my @pairs;
     while ($body =~ /      (\w+) <= ([^;]+);/g) { push @pairs, [$1, $2]; }
-    @pairs == 12 or die "Unexpected aligner payload count\n";
+    @pairs >= 10 && @pairs <= 13 or die "Unexpected aligner payload count\n";
     my (@captures, @kept);
     for my $pair (@pairs) {
         my ($name, $data) = @$pair;

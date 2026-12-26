@@ -267,14 +267,17 @@ end
 // have settled.  2 stages is enough — no data-corruption window is
 // possible given the toggle-gated dispatch.
 reg [2:0]  req_toggle_bridge_sync;
+`ifndef INCLUDE_LEAN_CDC
 reg [31:0] b_addr_sync1,  b_addr_sync2;
 reg [31:0] b_wdata_sync1, b_wdata_sync2;
 reg [3:0]  b_wstrb_sync1, b_wstrb_sync2;
 reg        b_iswrite_sync1, b_iswrite_sync2;
+`endif
 
 always @(posedge clk_bridge or negedge reset_n_bridge) begin
     if (!reset_n_bridge) begin
         req_toggle_bridge_sync <= 3'b0;
+`ifndef INCLUDE_LEAN_CDC
         b_addr_sync1    <= 32'd0;
         b_addr_sync2    <= 32'd0;
         b_wdata_sync1   <= 32'd0;
@@ -283,8 +286,10 @@ always @(posedge clk_bridge or negedge reset_n_bridge) begin
         b_wstrb_sync2   <= 4'd0;
         b_iswrite_sync1 <= 1'b0;
         b_iswrite_sync2 <= 1'b0;
+`endif
     end else begin
         req_toggle_bridge_sync <= {req_toggle_bridge_sync[1:0], req_toggle_cpu};
+`ifndef INCLUDE_LEAN_CDC
         b_addr_sync1    <= c_addr;
         b_addr_sync2    <= b_addr_sync1;
         b_wdata_sync1   <= c_wdata;
@@ -293,6 +298,7 @@ always @(posedge clk_bridge or negedge reset_n_bridge) begin
         b_wstrb_sync2   <= b_wstrb_sync1;
         b_iswrite_sync1 <= c_is_write;
         b_iswrite_sync2 <= b_iswrite_sync1;
+`endif
     end
 end
 
@@ -327,10 +333,19 @@ reg [31:0] b_rdata_hold;
 reg        resp_toggle_bridge;
 reg        b_op_is_write;  // latched from b_iswrite_sync2 on dispatch
 reg        b_req_pending;
+`ifdef INCLUDE_LEAN_CDC
+// The CPU side holds the request until it sees the answer, so the request is
+// read from its registers when the controller takes it.
+wire [31:0] b_pending_addr    = c_addr;
+wire [31:0] b_pending_wdata   = c_wdata;
+wire [3:0]  b_pending_wstrb   = c_wstrb;
+wire        b_pending_iswrite = c_is_write;
+`else
 reg [31:0] b_pending_addr;
 reg [31:0] b_pending_wdata;
 reg [3:0]  b_pending_wstrb;
 reg        b_pending_iswrite;
+`endif
 
 always @(posedge clk_bridge or negedge reset_n_bridge) begin
     if (!reset_n_bridge) begin
@@ -348,10 +363,12 @@ always @(posedge clk_bridge or negedge reset_n_bridge) begin
         resp_toggle_bridge <= 1'b0;
         b_op_is_write      <= 1'b0;
         b_req_pending      <= 1'b0;
+`ifndef INCLUDE_LEAN_CDC
         b_pending_addr     <= 32'd0;
         b_pending_wdata    <= 32'd0;
         b_pending_wstrb    <= 4'd0;
         b_pending_iswrite  <= 1'b0;
+`endif
     end else begin
         // Default: deassert single-cycle pulses
         b_word_rd     <= 1'b0;
@@ -360,10 +377,12 @@ always @(posedge clk_bridge or negedge reset_n_bridge) begin
         if (b_req_edge && !b_req_pending) begin
             b_prev_toggle     <= req_toggle_bridge_sync[2];
             b_req_pending     <= 1'b1;
+`ifndef INCLUDE_LEAN_CDC
             b_pending_addr    <= b_addr_sync2;
             b_pending_wdata   <= b_wdata_sync2;
             b_pending_wstrb   <= b_wstrb_sync2;
             b_pending_iswrite <= b_iswrite_sync2;
+`endif
         end
 
         case (b_state)
@@ -433,29 +452,44 @@ end
 // — the CPU-side FSM samples c_rdata_synced only after observing the
 // toggle edge, which itself is ≥3 clk_cpu cycles behind the flip.
 reg [2:0]  resp_toggle_cpu_sync;
+`ifndef INCLUDE_LEAN_CDC
 reg [31:0] c_rdata_sync1, c_rdata_sync2;
 reg        c_err_sync1, c_err_sync2;
+`endif
 
 always @(posedge clk_cpu or negedge reset_n_cpu) begin
     if (!reset_n_cpu) begin
         resp_toggle_cpu_sync <= 3'b0;
+`ifndef INCLUDE_LEAN_CDC
         c_rdata_sync1        <= 32'd0;
         c_rdata_sync2        <= 32'd0;
         c_err_sync1          <= 1'b0;
         c_err_sync2          <= 1'b0;
+`endif
     end else begin
         resp_toggle_cpu_sync <= {resp_toggle_cpu_sync[1:0], resp_toggle_bridge};
+`ifndef INCLUDE_LEAN_CDC
         c_rdata_sync1        <= b_rdata_hold;
         c_rdata_sync2        <= c_rdata_sync1;
+`endif
         // b_err_hold is written on the same edge as the toggle flip and held
         // until the next completion, exactly like b_rdata_hold — so the same
         // 2-flop chain is safe.
+`ifndef INCLUDE_LEAN_CDC
         c_err_sync1          <= b_err_hold;
         c_err_sync2          <= c_err_sync1;
+`endif
     end
 end
 assign resp_toggle_cpu_s = resp_toggle_cpu_sync[2];
+`ifdef INCLUDE_LEAN_CDC
+// Written with the toggle and held until the next completion; read three
+// clocks after the toggle.
+assign c_rdata_synced    = b_rdata_hold;
+assign c_err_synced      = b_err_hold;
+`else
 assign c_rdata_synced    = c_rdata_sync2;
 assign c_err_synced      = c_err_sync2;
+`endif
 
 endmodule

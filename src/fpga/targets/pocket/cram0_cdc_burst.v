@@ -297,10 +297,19 @@ reg [1:0]  b_state;
 (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED" *)
 reg [2:0]  req_sync;
 reg        req_prev;
+`ifdef INCLUDE_LEAN_CDC
+// The CPU side holds the request until it sees the answer (a fill holds
+// req_addr until the line is complete), so its registers are read directly.
+wire [21:0] b_addr_s2  = req_addr;
+wire [31:0] b_wdata_s2 = c_wdata;
+wire [3:0]  b_wstrb_s2 = c_wstrb;
+wire        b_iswr_s2  = c_is_write;
+`else
 reg [21:0] b_addr_s1,  b_addr_s2;
 reg [31:0] b_wdata_s1, b_wdata_s2;
 reg [3:0]  b_wstrb_s1, b_wstrb_s2;
 reg        b_iswr_s1,  b_iswr_s2;
+`endif
 reg        b_pending;
 reg        b_busy_seen;
 reg [11:0] b_wait_cnt;
@@ -315,10 +324,12 @@ always @(posedge clk_bridge or negedge reset_n_bridge) begin
     if (!reset_n_bridge) begin
         b_state <= B_IDLE;
         req_sync <= 3'd0; req_prev <= 1'b0;
+`ifndef INCLUDE_LEAN_CDC
         b_addr_s1 <= 22'd0; b_addr_s2 <= 22'd0;
         b_wdata_s1 <= 32'd0; b_wdata_s2 <= 32'd0;
         b_wstrb_s1 <= 4'd0; b_wstrb_s2 <= 4'd0;
         b_iswr_s1 <= 1'b0; b_iswr_s2 <= 1'b0;
+`endif
         b_pending <= 1'b0; b_busy_seen <= 1'b0; b_wait_cnt <= 12'd0;
         b_word_wr <= 1'b0; b_word_addr <= 22'd0; b_word_wdata <= 32'd0; b_word_wstrb <= 4'd0;
         b_burst_rd <= 1'b0; b_burst_len <= 5'd0; b_fill_idx <= 5'd0;
@@ -329,10 +340,12 @@ always @(posedge clk_bridge or negedge reset_n_bridge) begin
         b_burst_rd <= 1'b0;
 
         req_sync   <= {req_sync[1:0], req_toggle_cpu};
+`ifndef INCLUDE_LEAN_CDC
         b_addr_s1  <= req_addr;   b_addr_s2  <= b_addr_s1;
         b_wdata_s1 <= c_wdata;    b_wdata_s2 <= b_wdata_s1;
         b_wstrb_s1 <= c_wstrb;    b_wstrb_s2 <= b_wstrb_s1;
         b_iswr_s1  <= c_is_write; b_iswr_s2  <= b_iswr_s1;
+`endif
 
         if (req_sync[2] != req_prev) begin
             req_prev  <= req_sync[2];

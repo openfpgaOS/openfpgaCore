@@ -114,6 +114,13 @@ module axi_sdram_slave #(
 );
 
 wire reset = ~reset_n;
+`ifdef INCLUDE_SDRAM_OVERLAP
+// The next command may follow at once: the request must drop with the accept,
+// or the adapter sees no gap between the two and never forwards the second one.
+wire cmd_hold = !sdram_accepted;
+`elsif INCLUDE_FASTPATH
+wire cmd_hold = 1'b1;
+`endif
 
 // FSM states
 localparam S_IDLE      = 4'd0;
@@ -202,14 +209,54 @@ reg        started;      // accepted seen, waiting for completion
 // may start only when the FIFO is empty (the R slot may still be occupied).
 // Bypass the FIFO while the master keeps up, preserving first-beat latency
 // and one-word-per-cycle throughput.
+`ifdef INCLUDE_FASTPATH
+wire read_fifo_empty;
+`endif
+`ifdef INCLUDE_SDRAM_OVERLAP
+// Overlapped reads: the FSM is free again once io_sdram has taken a read
+// command.  Up to two native bursts may be on their way; this queue holds
+// their lengths and marks the one that ends the AXI burst.  The response FIFO
+// is 32 deep: a burst is issued only while it is empty and at most one other
+// burst is outstanding, so 16 + 16 beats always fit.
+reg  [1:0] rq_count;
+reg  [4:0] rq_head, rq_next;        // {ends the AXI burst, native length - 1}
+reg  [3:0] rq_beat;
+wire read_incoming = sdram_rdata_valid;
+wire rq_beat_end   = (rq_beat == rq_head[3:0]);
+wire beat_is_last  = rq_beat_end && rq_head[4];
+wire rq_pop  = read_incoming && rq_beat_end;
+wire rq_push = (state == S_RD_CMD) && cmd_issued && sdram_accepted;
+wire [4:0] rq_new = {read_remaining <= 8'd15, native_read_len};
+wire read_room = read_fifo_empty && !rq_count[1];
+always @(posedge clk or posedge reset) begin
+    if (reset) begin
+        rq_count <= 2'd0; rq_head <= 5'd0; rq_next <= 5'd0; rq_beat <= 4'd0;
+    end else begin
+        rq_count <= rq_count + (rq_push ? 2'd1 : 2'd0) - (rq_pop ? 2'd1 : 2'd0);
+        if (rq_push && (rq_count == (rq_pop ? 2'd1 : 2'd0))) rq_head <= rq_new;
+        else if (rq_pop) rq_head <= rq_next;
+        if (rq_push) rq_next <= rq_new;
+        if (read_incoming) rq_beat <= rq_beat_end ? 4'd0 : rq_beat + 4'd1;
+    end
+end
+`else
 wire beat_is_last = (beat_count == burst_len);
 wire read_incoming = (state == S_RD_DAT) && started && sdram_rdata_valid;
+`ifdef INCLUDE_FASTPATH
+wire read_room = read_fifo_empty;
+`else
 wire read_fifo_empty;
+`endif
+`endif
 wire [32:0] read_fifo_head;
 wire read_fifo_pop = s_axi_rvalid && s_axi_rready && !read_fifo_empty;
 wire read_fifo_push = read_incoming && s_axi_rvalid &&
                       (!s_axi_rready || !read_fifo_empty);
+`ifdef INCLUDE_SDRAM_OVERLAP
+sync_fifo #(.WIDTH(33), .DEPTH(32), .ADDR_WIDTH(5),
+`else
 sync_fifo #(.WIDTH(33), .DEPTH(16), .ADDR_WIDTH(4),
+`endif
             .RAMSTYLE("MLAB, no_rw_check")) read_fifo (
     .clk(clk), .reset(reset), .clear(1'b0),
     .push(read_fifo_push), .din({beat_is_last, sdram_rdata}),
@@ -323,6 +370,15 @@ always @(posedge clk or posedge reset) begin
             end
         end
         if (s_axi_bvalid && s_axi_bready) s_axi_bvalid <= 1'b0;
+`ifdef INCLUDE_SDRAM_OVERLAP
+        // Read data returns whatever the command FSM is doing.
+        if (read_incoming && (!s_axi_rvalid || (s_axi_rready && read_fifo_empty))) begin
+            s_axi_rvalid <= 1'b1;
+            s_axi_rdata  <= sdram_rdata;
+            s_axi_rresp  <= 2'b00;
+            s_axi_rlast  <= beat_is_last;
+        end
+`endif
 
         // Released-write accounting (constant 0 unless EARLY_WRITE_ACK).
         s_axi_bcommit <= owed_wr_done;
@@ -344,7 +400,11 @@ always @(posedge clk or posedge reset) begin
             // without touching this path; if read-vs-write contention
             // remains the bottleneck, Stage 2b (multi-beat AW bursts)
             // amortises per-grant cost without modifying the priority.
+`ifdef INCLUDE_FASTPATH
+            if (s_axi_arvalid && read_room) begin
+`else
             if (s_axi_arvalid && read_fifo_empty) begin
+`endif
                 s_axi_arready <= 1;
                 addr_r <= s_axi_araddr;
                 burst_len <= s_axi_arlen;
@@ -354,6 +414,9 @@ always @(posedge clk or posedge reset) begin
                     sdram_rd <= 1;
                     sdram_addr <= s_axi_araddr[25:2];
                     sdram_burst_len <= s_axi_arlen > 8'd15 ? 4'd15 : s_axi_arlen[3:0];
+`ifdef INCLUDE_LINE_WRAP
+                    sdram_burst_wr_len <= {4{s_axi_araddr[0]}};  // read: wrap in the 16-word line
+`endif
                     cmd_issued <= 1;
                 end
                 state <= S_RD_CMD;
@@ -407,25 +470,50 @@ always @(posedge clk or posedge reset) begin
         S_RD_CMD: begin
             // Wait for capacity for the entire unpausable native burst.
             if (!cmd_issued) begin
+`ifdef INCLUDE_FASTPATH
+                if (!sdram_busy && read_room) begin
+`else
                 if (!sdram_busy && read_fifo_empty) begin
+`endif
                     sdram_rd <= 1;
                     sdram_addr <= addr_r[25:2];
                     sdram_burst_len <= native_read_len;
+`ifdef INCLUDE_LINE_WRAP
+                    sdram_burst_wr_len <= {4{addr_r[0]}};
+`endif
                     cmd_issued <= 1;
                     started <= 0;
                 end
             end else begin
                 // Hold read request until arbiter accepts.
+`ifdef INCLUDE_FASTPATH
+                sdram_rd <= cmd_hold;
+`else
                 sdram_rd <= 1;
+`endif
                 sdram_addr <= addr_r[25:2];
                 sdram_burst_len <= native_read_len;
+`ifdef INCLUDE_LINE_WRAP
+                sdram_burst_wr_len <= {4{addr_r[0]}};
+`endif
                 if (sdram_accepted) begin
+`ifdef INCLUDE_SDRAM_OVERLAP
+                    cmd_issued <= 0;
+                    if (read_remaining > 8'd15) begin
+                        // Next native burst of a long AXI read.
+                        beat_count <= beat_count + 8'd16;
+                        addr_r <= addr_r + 32'd64;
+                    end else
+                        state <= S_IDLE;
+`else
                     started <= 1;
                     state <= S_RD_DAT;
+`endif
                 end
             end
         end
 
+`ifndef INCLUDE_SDRAM_OVERLAP
         S_RD_DAT: begin
             if (read_incoming) begin
                 if (!s_axi_rvalid || (s_axi_rready && read_fifo_empty)) begin
@@ -449,6 +537,7 @@ always @(posedge clk or posedge reset) begin
                 end
             end
         end
+`endif
 
         // ============================================
         // Write path
@@ -465,7 +554,11 @@ always @(posedge clk or posedge reset) begin
                     started <= 0;
                 end
             end else begin
+`ifdef INCLUDE_FASTPATH
+                sdram_wr <= cmd_hold;
+`else
                 sdram_wr <= 1;
+`endif
                 sdram_addr <= addr_r[25:2];
                 sdram_burst_wr_len <= (write_burst_serialized && (burst_len != 8'd0))
                                     ? 4'd0 : burst_len[3:0];

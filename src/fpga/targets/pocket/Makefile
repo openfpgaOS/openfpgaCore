@@ -67,6 +67,10 @@ DEFS += INCLUDE_AUDIO_MIXER_COMPACT
 AUDIO_PROFILE := compact
 endif
 endif
+# Opt-in: shorter memory path and the CPU for it, on top of the optimized profiles.
+ifeq ($(FASTPATH),1)
+include fastpath/fastpath.mk
+endif
 VARIANT_DEFS := $(DEFS)
 
 # os20 and os25 have distinct generated forwarding and predictor logic.
@@ -74,7 +78,7 @@ VARIANT_DEFS := $(DEFS)
 ifneq ($(CPU_TIMING_PATCH),)
 JOB ?= $(VARIANT)-optimized
 BITSTREAM ?= $(VARIANT)opt
-SEED_FILE := seeds/$(VARIANT)-optimized.seed
+SEED_FILE ?= seeds/$(VARIANT)-optimized.seed
 PROJECT_CPU = $(BDIR)/VexiiRiscv_$(VARIANT)_timing.v
 endif
 
@@ -219,6 +223,7 @@ $(VEXII_OUT): $(VEXII_DIR)/../generate_vexii.sh \
               $(if $(filter os30 os30_c1a,$(VEXII_CFG)),$(VEXII_DIR)/../factor_os30_fp_rs3.pl $(VEXII_DIR)/../factor_os30_frontend.pl $(VEXII_DIR)/../os30-rvc-pipeline.patch $(VEXII_DIR)/../factor_os30_load_forward.pl $(VEXII_DIR)/../factor_os30_control_paths.pl $(VEXII_DIR)/../factor_os30_parallel_paths.pl $(VEXII_DIR)/../factor_os30_endpoint_paths.pl) \
               $(if $(filter os30_c1a,$(VEXII_CFG)),$(VEXII_DIR)/../configs/os30.cfg $(VEXII_DIR)/../factor_os30_c1a.pl $(VEXII_DIR)/../os30_c1a-factor.patch) \
               $(if $(filter os20,$(VEXII_CFG)),$(VEXII_DIR)/../os20-lsu-dispatch.patch) \
+              $(if $(filter %_fastpath,$(VEXII_CFG)),$(wildcard $(VEXII_DIR)/../configs/$(VARIANT)*.cfg $(VEXII_DIR)/../$(VARIANT)-*.patch $(VEXII_DIR)/../$(VARIANT)-*.sha256 $(VEXII_DIR)/../retime_*.pl)) \
               $(VEXII_DIR)/../configs/$(VEXII_CFG).cfg \
               $(wildcard $(VEXII_DIR)/../patches/*.patch) \
               | $(VEXII_DIR)/build.sbt $(VEXII_DIR)/ext/SpinalHDL/build.sbt
@@ -423,7 +428,7 @@ SEED      := $(strip $(shell cat $(SEED_INPUT) 2>/dev/null))
 # (variants/<v>.mk) or the build config (Makefile: QPROCS) change — so `make
 # build` after a sweep or a variant edit actually picks up the new seed /
 # macros and the pinned processor count instead of reusing a stale qsf.
-$(BDIR)/ap_core.qsf: ap_core.qsf ap_core.qpf $(SEED_INPUT) variants/$(VARIANT).mk $(VARIANT_QSF) $(VARIANT_SOURCE_MAP) Makefile | $(PROJECT_CPU)
+$(BDIR)/ap_core.qsf: ap_core.qsf ap_core.qpf $(SEED_INPUT) variants/$(VARIANT).mk $(if $(filter 1,$(FASTPATH)),fastpath/fastpath.mk) $(VARIANT_QSF) $(VARIANT_SOURCE_MAP) Makefile | $(PROJECT_CPU)
 	@mkdir -p $(QOUT)
 	@awk -v base="$(CURDIR)" '\
 	  FILENAME ~ /\.sources$$/ { \

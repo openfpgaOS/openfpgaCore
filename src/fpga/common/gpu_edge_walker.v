@@ -391,11 +391,15 @@ wire signed [31:0] xl_sum = xl_base + xl_off;
 wire signed [31:0] xr_sum = xr_base + xr_off;
 
 always @(posedge clk) begin
+`ifdef INCLUDE_DATA_NO_RESET
+    begin
+`else
     if (!reset_n || abort) begin
         state     <= S_IDLE;
         busy      <= 1'b0;
         rec_valid <= 1'b0;
     end else begin
+`endif
         // Free-running DSP output register.
         mul_p_pipe <= mul_a * mul_b;
 
@@ -716,6 +720,15 @@ always @(posedge clk) begin
             default: state <= S_IDLE;
         endcase
     end
+`ifdef INCLUDE_DATA_NO_RESET
+    // Reset last, so it overrides the assignments above.  Control registers only:
+    // data registers are written before they are read.
+    if (!reset_n || abort) begin
+        state     <= S_IDLE;
+        busy      <= 1'b0;
+        rec_valid <= 1'b0;
+    end
+`endif
 end
 
 endmodule

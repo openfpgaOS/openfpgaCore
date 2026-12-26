@@ -145,6 +145,31 @@ reg [31:0] emit_data;
 always @(*) begin
     emit = 1'b0;
     emit_data = 32'd0;
+`ifdef INCLUDE_DATA_NO_RESET
+    // emit_data is stored only under emit, so the queue-space and input tests
+    // gate the write enable alone, not the 32 data bits.
+    case (state)
+        COPY: emit_data = input_data;
+        EMIT: case (index)
+            0: emit_data = 32'h5c000006;
+            1: emit_data = {rgb, 11'd0, slot};
+            2: emit_data = {sy, sx};
+            3: emit_data = zi;
+            4: emit_data = u;
+            5: emit_data = v;
+            default: emit_data = depth;
+        endcase
+        TRI_HEADER: emit_data = 32'h54000001;
+        TRI_WORD: emit_data = triangle;
+        default: emit_data = header;
+    endcase
+    if (enable) case (state)
+        SPACE: emit = (free_words >= needed) && mode == PASS;
+        COPY: emit = !input_empty && mode == PASS && free_words != 0;
+        EMIT, TRI_HEADER, TRI_WORD: emit = 1'b1;
+        default: ;
+    endcase
+`else
     if (enable) case (state)
         SPACE: if (free_words >= needed && mode == PASS) begin
             emit = 1'b1; emit_data = header;
@@ -169,6 +194,7 @@ always @(*) begin
         TRI_WORD: begin emit=1'b1; emit_data=triangle; end
         default: ;
     endcase
+`endif
 end
 always @(posedge clk) begin
     output_data <= queue[output_addr[QUEUE_BITS-1:0]];
@@ -183,6 +209,9 @@ always @(posedge clk) begin
     product <= mul_a * mul_b;
 end
 always @(posedge clk) begin
+`ifdef INCLUDE_DATA_NO_RESET
+    if (enable) begin
+`else
     if (!reset_n || soft_reset || ring_reset) begin
         input_rdptr <= (reset_n && soft_reset && !ring_reset) ? input_wrptr : 0;
         write_ptr <= 0; output_wrptr <= 0; state <= HEADER;
@@ -191,6 +220,7 @@ always @(posedge clk) begin
         // A viewport must normally be bound before any vertex is submitted.
         if (!reset_n) begin xc <= 0; yc <= 0; xs <= 0; ys <= 0; nearclip <= 0; end
     end else if (enable) begin
+`endif
         if (take_input) input_rdptr <= input_rdptr + 1'b1;
         if (emit) begin write_ptr <= write_ptr + 1'b1; output_wrptr <= write_ptr + 1'b1; end
         case (state)
@@ -446,6 +476,16 @@ state <= mode == RAW && remaining != 0 ? SPACE : HEADER;
             default: state <= HEADER;
         endcase
     end
+`ifdef INCLUDE_DATA_NO_RESET
+    // Reset last: control registers only.  mode, index, remaining and needed are
+    // set by HEADER/DECODE before any use.
+    if (!reset_n || soft_reset || ring_reset) begin
+        input_rdptr <= (reset_n && soft_reset && !ring_reset) ? input_wrptr : 0;
+        write_ptr <= 0; output_wrptr <= 0; state <= HEADER;
+        surface_valid <= (!reset_n || soft_reset) ? 1'b0 : surface_valid;
+        if (!reset_n) begin xc <= 0; yc <= 0; xs <= 0; ys <= 0; nearclip <= 0; end
+    end
+`endif
 end
 endmodule
 `default_nettype wire

@@ -116,6 +116,8 @@ DISPATCHER_AT=2         # Preserve every existing variant unless explicitly sele
 OS30_RVC_PIPELINE=0     # os30-only isolated Scala source overlay.
 OS20_LSU_DISPATCH=0     # os20-only isolated Scala source overlay.
 OS25_FRONTEND_LSU=0     # os25-only isolated Scala source overlay.
+FASTPATH_SOURCE=0       # 1 = overlay <family>-fastpath-source.patch (configs/*_fastpath.cfg).
+FPU_ADD_FLAGS="--fpu-add-preshift-stage=1 --fpu-add-shifter-stage=2 --fpu-add-math-stage=3 --fpu-add-norm-stage=4 --fpu-add-pack-at=5"
 RELAXED_BTB=1           # 0 = BTB redirect without the relaxed stages.
 RELAXED_SHIFT=1         # 0 = single-cycle shifts (no extra execute stage).
 MAXFAN_HINT=0
@@ -207,7 +209,7 @@ fi
 # to a private copy for the same reason: every other variant keeps generating
 # from unchanged source.
 if [ "$OS20_LSU_DISPATCH" = 1 ]; then
-    [ "$VARIANT" = os20 ] || { echo "LSU/dispatch overlay is qualified only for os20" >&2; exit 1; }
+    [ "$FAMILY" = os20 ] || { echo "LSU/dispatch overlay is qualified only for os20" >&2; exit 1; }
     GENERATION_DIR=$(mktemp -d "$SCRIPT_DIR/.os20-lsu-dispatch.XXXXXXXX")
     cleanup_os20_source() { rm -rf -- "$GENERATION_DIR"; }
     trap cleanup_os20_source EXIT
@@ -231,7 +233,7 @@ fi
 # return-stack repair, and narrower data-cache hazard handling. Private copy,
 # as above, so every other variant generates from unchanged source.
 if [ "$OS25_FRONTEND_LSU" = 1 ]; then
-    [ "$VARIANT" = os25 ] || { echo "Front-end/LSU overlay is qualified only for os25" >&2; exit 1; }
+    [ "$FAMILY" = os25 ] || { echo "Front-end/LSU overlay is qualified only for os25" >&2; exit 1; }
     GENERATION_DIR=$(mktemp -d "$SCRIPT_DIR/.os25-frontend-lsu.XXXXXXXX")
     cleanup_os25_source() { rm -rf -- "$GENERATION_DIR"; }
     trap cleanup_os25_source EXIT
@@ -260,6 +262,17 @@ efdd6a71dc5c646904644a7e09aa76ff1a7f6e907ea2ea80ecad8d752cb202d1  src/main/scala
 OS25_SOURCE_AFTER
 fi
 
+# FASTPATH profiles: options --lsu-l1-critical-word-first (a D$ miss gets its word first and the load
+# goes on before the line is complete), --lsu-l1-store-miss-no-read, --path-history, --div-impl and others. One patch per
+# family, because the overlays above differ. Only for a private copy; the result is pinned by hash.
+if [ "$FASTPATH_SOURCE" = 1 ]; then
+    [ "$GENERATION_DIR" != "$VEXII_DIR" ] || { echo "The fastpath source overlay needs a private source copy" >&2; exit 1; }
+    cd "$GENERATION_DIR"
+    git apply --check "$SCRIPT_DIR/$FAMILY-fastpath-source.patch"
+    git apply "$SCRIPT_DIR/$FAMILY-fastpath-source.patch"
+    sha256sum -c "$SCRIPT_DIR/$FAMILY-fastpath-source.sha256"
+fi
+
 # sbt always emits the bare name VexiiRiscv.v here; clear any stale copy from
 # an interrupted run so the post-gen rename can't pick up an old netlist.
 # Each variant's final file is VexiiRiscv_<variant>.v (no shared default).
@@ -284,8 +297,7 @@ sbt -Dsbt.server.forcestart=true --batch "Test/runMain vexiiriscv.Generate \
       --allow-bypass-from=0 \
       --fpu-ignore-subnormal \
       --fpu-wb-at=$FPU_WB_AT \
-      --fpu-add-preshift-stage=1 --fpu-add-shifter-stage=2 \
-      --fpu-add-math-stage=3 --fpu-add-norm-stage=4 --fpu-add-pack-at=5 \
+      $FPU_ADD_FLAGS \
       --relaxed-src --relaxed-branch --relaxed-div $RELAXED_SHIFT_FLAG \
       --div-radix=$DIV_RADIX --with-store-rs2-late \
       --dispatcher-at=$DISPATCHER_AT \

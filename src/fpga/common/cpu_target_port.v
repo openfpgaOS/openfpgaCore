@@ -315,7 +315,11 @@ always @(posedge clk or posedge reset) begin
                 rd_burst_len   <= i_arlen;
                 rd_burst_count <= 8'b0;
                 m_arvalid      <= 1'b1;
+`ifdef INCLUDE_LINE_WRAP
+                m_araddr       <= {i_araddr[31:2], 1'b0, i_araddr[28]};
+`else
                 m_araddr       <= i_araddr;
+`endif
                 m_arlen        <= i_arlen;
                 last_grant_rd  <= OWN_I;
                 rd_state       <= RD_AR;
@@ -325,7 +329,12 @@ always @(posedge clk or posedge reset) begin
                 rd_burst_len   <= mem_arlen;
                 rd_burst_count <= 8'b0;
                 m_arvalid      <= 1'b1;
+`ifdef INCLUDE_LINE_WRAP
+                // D$ line fill: any start word, wraps in the 16-word line. Bit 0 marks it for axi_sdram_slave.
+                m_araddr       <= {mem_araddr[31:2], 2'b01};
+`else
                 m_araddr       <= mem_araddr;
+`endif
                 m_arlen        <= mem_arlen;
                 last_grant_rd  <= OWN_MEM;
                 rd_state       <= RD_AR;
@@ -387,7 +396,11 @@ always @(posedge clk or posedge reset) begin
                         rd_burst_len   <= i_arlen;
                         rd_burst_count <= 8'b0;
                         m_arvalid      <= 1'b1;
+`ifdef INCLUDE_LINE_WRAP
+                        m_araddr       <= {i_araddr[31:2], 1'b0, i_araddr[28]};
+`else
                         m_araddr       <= i_araddr;
+`endif
                         m_arlen        <= i_arlen;
                         last_grant_rd  <= OWN_I;
                         rd_state       <= RD_AR;
@@ -397,7 +410,12 @@ always @(posedge clk or posedge reset) begin
                         rd_burst_len   <= mem_arlen;
                         rd_burst_count <= 8'b0;
                         m_arvalid      <= 1'b1;
+`ifdef INCLUDE_LINE_WRAP
+                        // D$ line fill: any start word, wraps in the 16-word line. Bit 0 marks it for axi_sdram_slave.
+                        m_araddr       <= {mem_araddr[31:2], 2'b01};
+`else
                         m_araddr       <= mem_araddr;
+`endif
                         m_arlen        <= mem_arlen;
                         last_grant_rd  <= OWN_MEM;
                         rd_state       <= RD_AR;
@@ -752,3 +770,374 @@ assign mem_wr_busy = ((wr_state != WR_IDLE) &&  wr_active_is_mem) || mem_bvalid_
 assign per_wr_busy = ((wr_state != WR_IDLE) && !wr_active_is_mem) || per_bvalid_r;
 
 endmodule
+
+`ifdef INCLUDE_CPU_PORT2
+//
+// cpu_sdram_port: the CPU's SDRAM port for the overlapped SDRAM path.
+//  - Two reads may be on their way.  The slave answers in order, so a two-entry
+//    owner queue routes the beats, straight into the master's register slice.
+//  - A write burst is collected completely, also while reads stream, before its
+//    address is offered.  Its data is then continuous (the arbiter raises
+//    s_wcont for it) and the slave needs no buffer of its own for it.
+//  - The master gets its response when the slave has taken the address: arbiter,
+//    slave and io_sdram work strictly in order, so whatever is granted later
+//    sees the write.  The D$ holds back accesses to that line until then.
+//  - An uncached read waits until no write is held here.
+//
+module cpu_sdram_port (
+    input wire clk,
+    input wire reset_n,
+
+    // ============================================================
+    // Selection signals (combinational from cpu_system top)
+    // ============================================================
+    // High when the corresponding master's incoming transaction targets
+    // this port (address decoded AND global-busy permits).  The sub-FSM
+    // gates its accept logic on these.
+    input wire i_rd_select,
+    input wire mem_rd_select,
+    input wire per_rd_select,
+    input wire mem_wr_select,
+    input wire per_wr_select,
+
+    // ============================================================
+    // CPU i_axi master — read-only, 1-bit ID from VexiiRiscv
+    // ============================================================
+    input  wire        i_arvalid,
+    output wire        i_arready_contrib,
+    input  wire [31:0] i_araddr,
+    input  wire [0:0]  i_arid,
+    input  wire [7:0]  i_arlen,
+
+    output wire        i_rvalid_contrib,
+    output wire [31:0] i_rdata_contrib,
+    output wire [0:0]  i_rid_contrib,
+    output wire [1:0]  i_rresp_contrib,
+    output wire        i_rlast_contrib,
+    input  wire        i_rready,
+
+    // ============================================================
+    // CPU mem_axi master (D$ bus) — 2-bit ID
+    // ============================================================
+    input  wire        mem_arvalid,
+    output wire        mem_arready_contrib,
+    input  wire [31:0] mem_araddr,
+    input  wire [1:0]  mem_arid,
+    input  wire [7:0]  mem_arlen,
+
+    output wire        mem_rvalid_contrib,
+    output wire [31:0] mem_rdata_contrib,
+    output wire [1:0]  mem_rid_contrib,
+    output wire [1:0]  mem_rresp_contrib,
+    output wire        mem_rlast_contrib,
+    input  wire        mem_rready,
+
+    input  wire        mem_awvalid,
+    output wire        mem_awready_contrib,
+    input  wire [31:0] mem_awaddr,
+    input  wire [1:0]  mem_awid,
+    input  wire [7:0]  mem_awlen,
+    input  wire [1:0]  mem_awburst,
+
+    input  wire        mem_wvalid,
+    output wire        mem_wready_contrib,
+    input  wire [31:0] mem_wdata,
+    input  wire [3:0]  mem_wstrb,
+    input  wire        mem_wlast,
+
+    output wire        mem_bvalid_contrib,
+    output wire [1:0]  mem_bid_contrib,
+    output wire [1:0]  mem_bresp_contrib,
+    input  wire        mem_bready,
+
+    // ============================================================
+    // CPU p_axi master (uncached LSU/IO) — no AXI ID
+    // ============================================================
+    input  wire        per_arvalid,
+    output wire        per_arready_contrib,
+    input  wire [31:0] per_araddr,
+    input  wire [7:0]  per_arlen,
+
+    output wire        per_rvalid_contrib,
+    output wire [31:0] per_rdata_contrib,
+    output wire [1:0]  per_rresp_contrib,
+    output wire        per_rlast_contrib,
+    input  wire        per_rready,
+
+    input  wire        per_awvalid,
+    output wire        per_awready_contrib,
+    input  wire [31:0] per_awaddr,
+    input  wire [7:0]  per_awlen,
+    input  wire [1:0]  per_awburst,
+
+    input  wire        per_wvalid,
+    output wire        per_wready_contrib,
+    input  wire [31:0] per_wdata,
+    input  wire [3:0]  per_wstrb,
+    input  wire        per_wlast,
+
+    output wire        per_bvalid_contrib,
+    output wire [1:0]  per_bresp_contrib,
+    input  wire        per_bready,
+
+    // ============================================================
+    // Slave AXI4 master interface (to the downstream target)
+    // ============================================================
+    output reg         m_arvalid,
+    input  wire        m_arready,
+    output reg  [31:0] m_araddr,
+    output reg  [7:0]  m_arlen,
+
+    input  wire        m_rvalid,
+    output wire        m_rready,
+    input  wire [31:0] m_rdata,
+    input  wire [1:0]  m_rresp,
+    input  wire        m_rlast,
+
+    output wire        m_awvalid,
+    input  wire        m_awready,
+    output reg  [31:0] m_awaddr,
+    output reg  [7:0]  m_awlen,
+    output reg  [1:0]  m_awburst,
+
+    output wire        m_wvalid,
+    input  wire        m_wready,
+    output wire [31:0] m_wdata,
+    output wire [3:0]  m_wstrb,
+    output wire        m_wlast,
+
+    input  wire        m_bvalid,
+    input  wire [1:0]  m_bresp,
+
+    // ============================================================
+    // Global busy outputs — used by cpu_system.v to cross-serialize
+    // (master, direction) so responses for a given master return in
+    // order even though each target port has its own FSM.
+    // ============================================================
+    output wire        i_rd_busy,
+    output wire        mem_rd_busy,
+    output wire        mem_wr_busy,
+    output wire        per_rd_busy,
+    output wire        per_wr_busy
+);
+
+wire reset = ~reset_n;
+localparam [1:0] OWN_I = 2'd0, OWN_MEM = 2'd1, OWN_PER = 2'd2;
+
+// ------------------------------------------------------------ reads
+reg  [1:0] last_grant_rd;
+reg  [1:0] rq_n;                    // reads offered and not finished (0..2)
+reg  [1:0] own_h, own_t;            // owner of the oldest and of the newest read
+reg  [1:0] id_h, id_t;
+reg        iid_h, iid_t;
+wire       wr_held;                 // a write is here that the slave has not taken yet
+wire       per_rd_ok = per_rd_select && !wr_held;
+wire       any_rd    = i_rd_select || mem_rd_select || per_rd_ok;
+reg  [1:0] rd_owner;
+always @(*) begin
+    case (last_grant_rd)
+    OWN_I:   rd_owner = mem_rd_select ? OWN_MEM : per_rd_ok     ? OWN_PER : OWN_I;
+    OWN_MEM: rd_owner = per_rd_ok     ? OWN_PER : i_rd_select   ? OWN_I   : OWN_MEM;
+    default: rd_owner = i_rd_select   ? OWN_I   : mem_rd_select ? OWN_MEM : OWN_PER;
+    endcase
+end
+wire rd_take = !m_arvalid && !rq_n[1] && any_rd;
+wire q1 = (rq_n != 2'd0), q2 = rq_n[1];
+wire rd_end  = q1 && m_rvalid && m_rready && m_rlast;
+always @(posedge clk or posedge reset) begin
+    if (reset) begin
+        last_grant_rd <= OWN_PER; rq_n <= 2'd0; own_h <= OWN_I; own_t <= OWN_I; id_h <= 2'd0; id_t <= 2'd0; iid_h <= 1'b0; iid_t <= 1'b0;
+        m_arvalid <= 1'b0; m_araddr <= 32'd0; m_arlen <= 8'd0;
+    end else begin
+        if (m_arready) m_arvalid <= 1'b0;
+        if (rd_take) begin
+            m_arvalid <= 1'b1; last_grant_rd <= rd_owner;
+            own_t <= rd_owner; id_t <= mem_arid; iid_t <= i_arid[0];
+        end
+        if (!m_arvalid) begin
+            m_arlen  <= (rd_owner == OWN_I) ? i_arlen : (rd_owner == OWN_MEM) ? mem_arlen : per_arlen;
+`ifdef INCLUDE_LINE_WRAP
+            m_araddr <= (rd_owner == OWN_I) ? {i_araddr[31:2], 1'b0, i_araddr[28]} : (rd_owner == OWN_MEM) ? {mem_araddr[31:2], 2'b01} : per_araddr;
+`else
+            m_araddr <= (rd_owner == OWN_I) ? i_araddr : (rd_owner == OWN_MEM) ? mem_araddr : per_araddr;
+`endif
+        end
+        if (rd_take && (rq_n == (rd_end ? 2'd1 : 2'd0))) begin
+            own_h <= rd_owner; id_h <= mem_arid; iid_h <= i_arid[0];
+        end else if (rd_end) begin
+            own_h <= own_t; id_h <= id_t; iid_h <= iid_t;
+        end
+        rq_n <= rq_n + (rd_take ? 2'd1 : 2'd0) - (rd_end ? 2'd1 : 2'd0);
+    end
+end
+assign i_arready_contrib   = rd_take && (rd_owner == OWN_I);
+assign mem_arready_contrib = rd_take && (rd_owner == OWN_MEM);
+assign per_arready_contrib = rd_take && (rd_owner == OWN_PER);
+
+assign i_rvalid_contrib    = m_rvalid && q1 && (own_h == OWN_I);
+assign mem_rvalid_contrib  = m_rvalid && q1 && (own_h == OWN_MEM);
+assign per_rvalid_contrib  = m_rvalid && q1 && (own_h == OWN_PER);
+assign i_rdata_contrib     = i_rvalid_contrib   ? m_rdata : 32'd0;
+assign mem_rdata_contrib   = mem_rvalid_contrib ? m_rdata : 32'd0;
+assign per_rdata_contrib   = per_rvalid_contrib ? m_rdata : 32'd0;
+assign i_rid_contrib       = i_rvalid_contrib   ? iid_h   : 1'b0;
+assign mem_rid_contrib     = mem_rvalid_contrib ? id_h    : 2'd0;
+assign i_rresp_contrib     = i_rvalid_contrib   ? m_rresp : 2'd0;
+assign mem_rresp_contrib   = mem_rvalid_contrib ? m_rresp : 2'd0;
+assign per_rresp_contrib   = per_rvalid_contrib ? m_rresp : 2'd0;
+assign i_rlast_contrib     = i_rvalid_contrib   && m_rlast;
+assign mem_rlast_contrib   = mem_rvalid_contrib && m_rlast;
+assign per_rlast_contrib   = per_rvalid_contrib && m_rlast;
+// Data nobody waits for (the CPU was reset while its read was on the way) is dropped.
+assign m_rready = !q1 || ((own_h == OWN_I) ? i_rready : (own_h == OWN_MEM) ? mem_rready : per_rready);
+
+// ------------------------------------------------------------ writes
+// The CPU's reset does not clear this side.  The path behind it runs on through
+// a Reset Enter from the host: a complete burst still goes out, so the slave is
+// never left waiting for the rest of one.  Only a burst that is still being
+// collected is dropped, and answers to the CPU are.
+reg  [1:0] por_n = 2'b00;
+always @(posedge clk) por_n <= {por_n[0], 1'b1};
+wire       wr_reset = !por_n[1];
+wire       wr_drop;
+reg        wr_fill;                 // collecting a burst
+reg        wr_full;                 // burst complete, address not taken yet
+reg        wr_busy;                 // the slave has the address, its response is to come
+reg        wr_is_mem, last_wr_mem;
+reg  [1:0] wr_id;
+reg        mem_bvalid_r, per_bvalid_r;
+reg  [1:0] mem_bid_r;
+wire       wq_empty;
+wire       wr_can       = !wr_fill && !wr_full && wq_empty;
+wire       wr_grant_mem = wr_can && mem_wr_select && (!per_wr_select || !last_wr_mem);
+wire       wr_grant_per = wr_can && per_wr_select && !wr_grant_mem;
+wire       w_mem = wr_grant_mem || (wr_fill &&  wr_is_mem);
+`ifdef INCLUDE_SHORT_PATHS2
+wire       w_per = wr_fill && !wr_is_mem;   // from the cycle after the grant on
+`else
+wire       w_per = wr_grant_per || (wr_fill && !wr_is_mem);
+`endif
+wire       w_push = (w_mem && mem_wvalid) || (w_per && per_wvalid);
+wire       w_push_last = w_mem ? mem_wlast : per_wlast;
+wire       w_pop  = m_wvalid && m_wready;
+wire       aw_done = m_awvalid && m_awready;
+`ifdef INCLUDE_WR_TRIM
+// A line that the CPU filled by stores alone has bytes that are not valid (no strobes). Groups of 4 beats without a strobe in front of the
+// first one with a strobe are dropped while the rest of the line still comes in, groups behind the last one are cleared from the buffer.
+// A line without any strobe keeps its last group, so there is always a write.
+reg  [3:0] t_ix;                    // beat of the line
+reg        t_any;                   // a strobe in this group so far
+reg        t_lead;                  // no strobe in the line so far
+reg  [1:0] t_empty;                 // empty groups since the last one with a strobe
+reg  [2:0] t_drop;                  // beats still to drop from the front
+reg        t_tail;                  // beats behind the last group are in the buffer
+reg  [3:0] t_cnt;                   // beats sent
+wire       t_now   = t_any || (mem_wstrb != 4'd0);
+wire       t_end   = w_push && w_mem && (t_ix[1:0] == 2'd3);
+wire       t_front = t_end && !t_now && t_lead && !w_push_last;
+wire       t_back  = t_end && !t_now && !t_lead && w_push_last;
+wire       w_last  = (t_cnt == m_awlen[3:0]);
+wire       w_clr   = w_pop && w_last && t_tail;
+wire       w_last_unused;
+assign     m_wlast = w_last;
+always @(posedge clk or posedge wr_reset) begin
+    if (wr_reset) begin
+        t_ix <= 4'd0; t_any <= 1'b0; t_lead <= 1'b1; t_empty <= 2'd0; t_drop <= 3'd0; t_tail <= 1'b0; t_cnt <= 4'd0;
+    end else begin
+        if (w_push) begin
+            t_ix  <= w_push_last ? 4'd0 : t_ix + 4'd1;
+            t_any <= w_mem && t_now && !t_end;
+            if (w_push_last) begin t_lead <= 1'b1; t_empty <= 2'd0; end
+            else if (t_end) begin
+                if (t_now) begin t_lead <= 1'b0; t_empty <= 2'd0; end
+                else if (!t_lead) t_empty <= t_empty + 2'd1;
+            end
+        end
+        if (t_front) t_drop <= 3'd4;
+        else if (t_drop != 3'd0) t_drop <= t_drop - 3'd1;
+        if (t_back) t_tail <= 1'b1;
+        else if (w_clr) t_tail <= 1'b0;
+        if (wr_grant_mem || wr_grant_per) t_cnt <= 4'd0;
+        else if (w_pop) t_cnt <= t_cnt + 4'd1;
+        if (wr_drop) begin t_ix <= 4'd0; t_any <= 1'b0; t_lead <= 1'b1; t_empty <= 2'd0; t_drop <= 3'd0; t_tail <= 1'b0; end
+    end
+end
+`ifdef VERILATOR
+always @(posedge clk) if (!wr_reset) begin
+    if (w_mem && wr_grant_mem && (mem_awlen != 8'd15 || mem_awaddr[5:0] != 6'd0)) $fatal(1, "MISMATCH write trim: not a line");
+    if (wr_full && t_drop != 0) $fatal(1, "MISMATCH write trim: beats left to drop");
+    if (w_pop && t_drop != 0) $fatal(1, "MISMATCH write trim: two pops");
+    if (w_pop && !t_tail && w_last != w_last_unused) $fatal(1, "MISMATCH write trim: last beat");
+end
+`endif
+`endif
+assign wr_held = wr_fill || wr_full;
+sync_fifo #(.WIDTH(37), .DEPTH(16), .ADDR_WIDTH(4), .RAMSTYLE("MLAB, no_rw_check")) wq (
+`ifdef INCLUDE_WR_TRIM
+    .clk(clk), .reset(wr_reset), .clear(wr_drop || w_clr),
+`else
+    .clk(clk), .reset(wr_reset), .clear(wr_drop),
+`endif
+    .push(w_push), .din(w_mem ? {mem_wlast, mem_wstrb, mem_wdata} : {per_wlast, per_wstrb, per_wdata}),
+`ifdef INCLUDE_WR_TRIM
+    .pop(w_pop || t_drop != 3'd0), .dout({w_last_unused, m_wstrb, m_wdata}), .empty(wq_empty), .full(), .count()
+`else
+    .pop(w_pop), .dout({m_wlast, m_wstrb, m_wdata}), .empty(wq_empty), .full(), .count()
+`endif
+);
+assign wr_drop = reset && wr_fill;
+always @(posedge clk or posedge wr_reset) begin
+    if (wr_reset) begin
+        wr_fill <= 1'b0; wr_full <= 1'b0; wr_busy <= 1'b0; wr_is_mem <= 1'b0; last_wr_mem <= 1'b0; wr_id <= 2'd0;
+        m_awaddr <= 32'd0; m_awlen <= 8'd0; m_awburst <= 2'b01;
+        mem_bvalid_r <= 1'b0; per_bvalid_r <= 1'b0; mem_bid_r <= 2'd0;
+    end else begin
+        if (mem_bready) mem_bvalid_r <= 1'b0;
+        if (per_bready) per_bvalid_r <= 1'b0;
+        if (wr_grant_mem || wr_grant_per) begin
+            wr_fill <= 1'b1; wr_is_mem <= wr_grant_mem; last_wr_mem <= wr_grant_mem; wr_id <= mem_awid;
+            m_awaddr <= wr_grant_mem ? mem_awaddr : per_awaddr;
+            m_awlen  <= wr_grant_mem ? mem_awlen  : per_awlen;
+        end
+`ifdef INCLUDE_WR_TRIM
+        if (t_front) begin m_awaddr[5:4] <= m_awaddr[5:4] + 2'd1; m_awlen[3:2] <= m_awlen[3:2] - 2'd1; end
+        if (t_back) m_awlen[3:2] <= m_awlen[3:2] - t_empty - 2'd1;
+`endif
+        if (w_push && w_push_last) begin
+            wr_fill <= 1'b0; wr_full <= 1'b1;
+        end
+        if (aw_done) begin
+            wr_full <= 1'b0; wr_busy <= 1'b1;
+            if (wr_is_mem) begin mem_bvalid_r <= 1'b1; mem_bid_r <= wr_id; end
+            else per_bvalid_r <= 1'b1;
+        end
+        if (m_bvalid) wr_busy <= 1'b0;
+        if (reset) begin
+            if (wr_fill) wr_full <= 1'b0;
+            wr_fill <= 1'b0; mem_bvalid_r <= 1'b0; per_bvalid_r <= 1'b0;
+        end
+    end
+end
+// The next burst may be collected once the previous one has left the buffer,
+// so while a new one is here the slave's open burst has no beats left.
+assign m_awvalid = wr_full && !wr_busy;
+assign m_wvalid  = !wq_empty && (wr_full ? !wr_busy : (wr_busy && !wr_fill));
+assign mem_awready_contrib = wr_grant_mem;
+assign per_awready_contrib = wr_grant_per;
+assign mem_wready_contrib  = w_mem;
+assign per_wready_contrib  = w_per;
+assign mem_bvalid_contrib  = mem_bvalid_r;
+assign mem_bid_contrib     = mem_bvalid_r ? mem_bid_r : 2'd0;
+assign mem_bresp_contrib   = 2'd0;
+assign per_bvalid_contrib  = per_bvalid_r;
+assign per_bresp_contrib   = 2'd0;
+
+// ------------------------------------------------------------ busy (order of answers across the CPU's ports)
+assign i_rd_busy   = (q1 && (own_h == OWN_I))   || (q2 && (own_t == OWN_I));
+assign per_rd_busy = (q1 && (own_h == OWN_PER)) || (q2 && (own_t == OWN_PER));
+assign mem_rd_busy = 1'b0;          // the D$ reads and writes nothing but SDRAM
+assign mem_wr_busy = 1'b0;
+assign per_wr_busy = (wr_held && !wr_is_mem) || per_bvalid_r;
+
+endmodule
+`endif

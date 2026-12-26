@@ -200,6 +200,17 @@ assign {phy_ras, phy_cas, phy_we} = cmd;
     // this one only needs to cover tRFC=8 cycles, so keep it narrow to avoid
     // wide terminal-count compares on the 100MHz SDRAM command path.
     reg     [3:0]   dc;
+`undef SDRAM_WAIT_START
+`undef SDRAM_WAITED
+`ifdef INCLUDE_SDRAM_TIMING
+    // One bit per elapsed cycle, so every wait ends with a single register bit.
+    reg     [15:0]  dc_oh;
+`define SDRAM_WAIT_START dc <= 0; dc_oh <= 16'd1
+`define SDRAM_WAITED(n) dc_oh[n]
+`else
+`define SDRAM_WAIT_START dc <= 0
+`define SDRAM_WAITED(n) dc == n
+`endif
     // Refresh every 7.36us at 100MHz (736 cycles).  8192 refreshes / 64ms
     // (8K-row part, A0-A12 row addressing) requires a <=7.8125us average;
     // 736 keeps >5% margin while issuing ~30% fewer refreshes than the old
@@ -224,7 +235,12 @@ assign {phy_ras, phy_cas, phy_we} = cmd;
 synch_3 s1(reset_n, reset_n_s, controller_clk);
 
 // Diagnostic tap (combinational; downstream re-syncs to clk_cpu).
+`ifdef INCLUDE_SDRAM_TIMING
+// Nothing reads the tap, and exported state bits keep Quartus from extracting the state machine.
+assign dbg_io = {1'b0, (refresh_pending != 3'd0), 6'd0};
+`else
 assign dbg_io = {1'b0, (refresh_pending != 3'd0), state[5:0]};
+`endif
 
     reg word_rd_queue;
     reg word_wr_queue;
@@ -241,6 +257,12 @@ assign dbg_io = {1'b0, (refresh_pending != 3'd0), state[5:0]};
     reg [31:0] word_data_next_captured;
     reg [3:0]  word_wstrb_next_captured;
     reg [3:0]  word_burst_len_captured;
+`ifdef INCLUDE_LINE_WRAP
+    // CPU data cache line fill: a read with word_burst_wr_len != 0 starts at any
+    // word and wraps in its 16-word line, so it never leaves the open row.
+    reg        word_wrap_captured;
+    reg        rd_wrap;
+`endif
     reg [3:0]  word_burst_wr_len_captured;
     reg [3:0]  wr_burst_remaining;
     // Rolling-preload bookkeeping for native burst writes.  Every native
@@ -279,6 +301,14 @@ assign dbg_io = {1'b0, (refresh_pending != 3'd0), state[5:0]};
     reg     [10:0]  length;
     reg             enable_dq_read, enable_dq_read_1, enable_dq_read_2, enable_dq_read_3, enable_dq_read_4;
     reg             enable_dq_read_toggle;
+`ifdef INCLUDE_SDRAM_OVERLAP
+    // Overlapped word reads: ST_READ_3 returns to ST_IDLE right after the last
+    // READ, so the next op starts while this one's data is still on its way.
+    // Every beat in the capture pipeline carries its own word/scanout flag, and
+    // the low/high half toggle runs on parity alone (each READ is two beats).
+    reg             rd_word, rd_word_1, rd_word_2, rd_word_3, rd_word_4;
+    initial         enable_dq_read_toggle = 0;
+`endif
 
     reg             enable_data_done, enable_data_done_1, enable_data_done_2, enable_data_done_3, enable_data_done_4;
 
@@ -314,11 +344,41 @@ assign dbg_io = {1'b0, (refresh_pending != 3'd0), state[5:0]};
     reg     [1:0]   req_bank;
     reg     [1:0]   req_prechg_bank;
     reg     [1:0]   nr_prechg_bank;     // Bank to precharge on a burst-write row crossing
+`ifdef INCLUDE_SDRAM_TIMING
+    // Row crossing into another bank, compared one cycle early: ST_WRITE_4_NEWROW waits
+    // for tWR first, and ST_READ_6 comes four cycles after the last READ.
+    reg             nr_other_bank, rd_other_bank;
+    always @(posedge controller_clk) begin
+        nr_other_bank <= (BANK_ROW_TRACK != 0) && (nr_prechg_bank != addr[24:23]);
+        rd_other_bank <= (BANK_ROW_TRACK != 0) && (phy_ba != addr[24:23]);
+    end
+`endif
 
     // Open-page row-hit detection (combinational; the decision is still
     // REGISTERED into req_* at ST_IDLE dispatch — the bank-indexed mux
     // adds one LUT level there, not on the SDRAM command output path)
+`ifdef INCLUDE_SDRAM_FASTCMD
+    // A read that arrives while the controller is idle and nothing waits goes
+    // straight to the dispatch, without passing through the queue registers.
+    wire            rd_bypass = word_rd && (state == ST_IDLE) && (refresh_pending == 3'd0) &&
+                                !burst_rd_queue && !word_rd_queue && !word_wr_queue;
+    wire    [24:0]  pending_addr      = ((word_rd_queue | word_wr_queue) ? word_addr_captured : word_addr) << 1;
+    wire    [3:0]   pending_burst_len = word_rd_queue ? word_burst_len_captured : word_burst_len;
+`ifdef INCLUDE_LINE_WRAP
+    wire            pending_wrap      = word_rd_queue ? word_wrap_captured : word_burst_wr_len[0];
+`endif
+`else
+`ifdef INCLUDE_FASTPATH
+    wire            rd_bypass = 1'b0;
     wire    [24:0]  pending_addr      = word_addr_captured << 1;
+    wire    [3:0]   pending_burst_len = word_burst_len_captured;
+`else
+    wire    [24:0]  pending_addr      = word_addr_captured << 1;
+`endif
+`ifdef INCLUDE_LINE_WRAP
+    wire            pending_wrap      = word_wrap_captured;
+`endif
+`endif
     wire    [1:0]   pending_bank      = pending_addr[24:23];
     wire    [12:0]  pending_row       = pending_addr[22:10];
     // BANK_ROW_TRACK==1: bank term is constant 1 (per-bank entries imply
@@ -405,6 +465,9 @@ always @(posedge controller_clk) begin
     // state relies on phy_dqm holding across cycles, so behaviour is identical.
     phy_dqm <= 2'b00;
     dc <= dc + 1'b1;
+`ifdef INCLUDE_SDRAM_TIMING
+    dc_oh <= {dc_oh[14:0], 1'b0};
+`endif
 
     // (word_rd/word_wr are same clock domain - no edge detection needed)
 
@@ -419,6 +482,10 @@ always @(posedge controller_clk) begin
     enable_dq_read_2 <= enable_dq_read_1;
     enable_dq_read_1 <= enable_dq_read;
     enable_dq_read <= 0;
+`ifdef INCLUDE_SDRAM_OVERLAP
+    rd_word_4 <= rd_word_3; rd_word_3 <= rd_word_2; rd_word_2 <= rd_word_1;
+    rd_word_1 <= rd_word;   rd_word   <= word_op;
+`endif
 
     enable_data_done_4 <= enable_data_done_3;
     enable_data_done_3 <= enable_data_done_2;
@@ -433,7 +500,11 @@ always @(posedge controller_clk) begin
     if(enable_dq_read_4) begin
         enable_dq_read_toggle <= ~enable_dq_read_toggle;
 
+`ifdef INCLUDE_SDRAM_OVERLAP
+        if(rd_word_4) begin
+`else
         if(word_op) begin
+`endif
             if(~enable_dq_read_toggle) begin
                 // First read from low address: contains low 16 bits (little-endian)
                 word_q[15:0] <= phy_dq_latched;
@@ -484,7 +555,7 @@ always @(posedge controller_clk) begin
         if(boot_cke_hit) phy_cke <= 1;
         if(boot_done_hit) begin
             // >=200us power-up delay (30000 cycles @90MHz ~= 333us)
-            dc <= 0;
+            `SDRAM_WAIT_START;
 
             // precharge all
             cmd <= CMD_PRECHG;
@@ -494,24 +565,24 @@ always @(posedge controller_clk) begin
         end
     end
     ST_BOOT_1: begin
-        if(dc == TIMING_PRECHARGE-1) begin
-            dc <= 0;
+        if(`SDRAM_WAITED(TIMING_PRECHARGE-1)) begin
+            `SDRAM_WAIT_START;
             cmd <= CMD_AUTOREF;
 
             state <= ST_BOOT_2;
         end
     end
     ST_BOOT_2: begin
-        if(dc == TIMING_AUTOREFRESH-1) begin
-            dc <= 0;
+        if(`SDRAM_WAITED(TIMING_AUTOREFRESH-1)) begin
+            `SDRAM_WAIT_START;
             cmd <= CMD_AUTOREF;
 
             state <= ST_BOOT_3;
         end
     end
     ST_BOOT_3: begin
-        if(dc == TIMING_AUTOREFRESH-1) begin
-            dc <= 0;
+        if(`SDRAM_WAITED(TIMING_AUTOREFRESH-1)) begin
+            `SDRAM_WAIT_START;
             cmd <= CMD_LMR;
             phy_ba <= 'b00;
             phy_a <= 13'b000000_011_0_001; // CAS 3, burst length 2, sequential
@@ -520,8 +591,8 @@ always @(posedge controller_clk) begin
         end
     end
     ST_BOOT_4: begin
-        if(dc == TIMING_LMR-1) begin
-            dc <= 0;
+        if(`SDRAM_WAITED(TIMING_LMR-1)) begin
+            `SDRAM_WAIT_START;
             cmd <= CMD_LMR;
             phy_ba <= 'b10; // Extended mode register
             phy_a <= 13'b00000_010_00_000; // Self refresh coverage: All banks,
@@ -530,7 +601,7 @@ always @(posedge controller_clk) begin
         end
     end
     ST_BOOT_5: begin
-        if(dc == TIMING_LMR-1) begin
+        if(`SDRAM_WAITED(TIMING_LMR-1)) begin
             phy_dqm <= 2'b00;
 
             state <= ST_IDLE;
@@ -561,7 +632,7 @@ always @(posedge controller_clk) begin
                 // tracking any subset of the four banks may hold an open
                 // row, and AUTOREFRESH requires every bank idle.  A10=1 is
                 // the all-banks precharge (phy_ba is don't-care).
-                dc <= 0;
+                `SDRAM_WAIT_START;
                 cmd <= CMD_PRECHG;
                 phy_a[10] <= 1'b1;
                 row_open_v <= 4'd0;
@@ -608,8 +679,13 @@ always @(posedge controller_clk) begin
             // them and the livelock this guarded against cannot recur.
             burst_defer_word <= 0;
             addr <= burst_addr;
+`ifndef INCLUDE_SDRAM_TIMING
             phy_ba <= burst_addr[24:23];
+`endif
             length <= burst_len;
+`ifdef INCLUDE_LINE_WRAP
+            rd_wrap <= 1'b0;
+`endif
             word_busy <= 1;
             req_row_hit <= row_open_v[trk(burst_addr[24:23])] &&
                            ((BANK_ROW_TRACK != 0) ||
@@ -628,14 +704,27 @@ always @(posedge controller_clk) begin
                                                      : open_bank;
             state <= ST_REQ_BURST_READ;
         end else
+`ifdef INCLUDE_FASTPATH
+        if(word_rd_queue | rd_bypass) begin
+`else
         if(word_rd_queue) begin
+`endif
             word_rd_queue <= 0;
             burst_defer_word <= 0;
             word_op <= 1;
             addr <= pending_addr;
+`ifndef INCLUDE_SDRAM_TIMING
             phy_ba <= pending_bank;
+`endif
             word_busy <= 1;
+`ifdef INCLUDE_FASTPATH
+            length <= {7'd0, pending_burst_len} + 11'd1;
+`else
             length <= {7'd0, word_burst_len_captured} + 11'd1;
+`endif
+`ifdef INCLUDE_LINE_WRAP
+            rd_wrap <= pending_wrap;
+`endif
 
             req_row_hit <= pending_row_hit;
             req_need_prechg <= pending_need_prechg;
@@ -649,7 +738,9 @@ always @(posedge controller_clk) begin
             burst_defer_word <= 0;
             word_op <= 1;
             addr <= pending_addr;
+`ifndef INCLUDE_SDRAM_TIMING
             phy_ba <= pending_bank;
+`endif
             word_busy <= 1;
             wr_burst_remaining <= word_burst_wr_len_captured;
 
@@ -663,7 +754,9 @@ always @(posedge controller_clk) begin
         if(burstwr_queue) begin
             burstwr_queue <= 0;
             addr <= burstwr_addr;
+`ifndef INCLUDE_SDRAM_TIMING
             phy_ba <= burstwr_addr[24:23];
+`endif
             word_busy <= 1;
             req_need_prechg <= row_open_v[trk(burstwr_addr[24:23])];
             req_prechg_bank <= (BANK_ROW_TRACK != 0) ? burstwr_addr[24:23]
@@ -680,11 +773,13 @@ always @(posedge controller_clk) begin
         if(req_row_hit) begin
             // ROW HIT: skip ACT+tRCD, go directly to READ
             phy_ba <= req_bank;
+`ifndef INCLUDE_SDRAM_OVERLAP
             enable_dq_read_toggle <= 0;
+`endif
             state <= ST_READ_2;
         end else if(req_need_prechg) begin
             // ROW MISS or DIFFERENT BANK: precharge, then ACT
-            dc <= 0;
+            `SDRAM_WAIT_START;
             cmd <= CMD_PRECHG;
             phy_ba <= req_prechg_bank;
             phy_a[10] <= 1'b0;
@@ -701,10 +796,15 @@ always @(posedge controller_clk) begin
         if(req_row_hit) begin
             // ROW HIT: 1-cycle DQ setup, then WRITE
             phy_ba <= req_bank;
+`ifdef INCLUDE_SDRAM_OVERLAP
+            // After an overlapped read: the chip drives DQ until five cycles
+            // after its last READ; turn our drivers on in the sixth.
+            if (!(enable_dq_read | enable_dq_read_1 | enable_dq_read_2))
+`endif
             state <= ST_WRITE_HIT;
         end else if(req_need_prechg) begin
             // ROW MISS or DIFFERENT BANK: precharge, then ACT
-            dc <= 0;
+            `SDRAM_WAIT_START;
             cmd <= CMD_PRECHG;
             phy_ba <= req_prechg_bank;
             phy_a[10] <= 1'b0;
@@ -721,11 +821,13 @@ always @(posedge controller_clk) begin
         if(req_row_hit) begin
             // ROW HIT: skip precharge+ACT, go directly to READ
             phy_ba <= req_bank;
+`ifndef INCLUDE_SDRAM_OVERLAP
             enable_dq_read_toggle <= 0;
+`endif
             state <= ST_READ_2;
         end else if(req_need_prechg) begin
             // ROW MISS: precharge open bank, then ACT
-            dc <= 0;
+            `SDRAM_WAIT_START;
             cmd <= CMD_PRECHG;
             phy_ba <= req_prechg_bank;
             phy_a[10] <= 1'b0;
@@ -741,7 +843,7 @@ always @(posedge controller_clk) begin
     ST_REQ_BURST_WRITE: begin
         if(req_need_prechg) begin
             // Precharge open bank before burst ACT
-            dc <= 0;
+            `SDRAM_WAIT_START;
             cmd <= CMD_PRECHG;
             phy_ba <= req_prechg_bank;
             phy_a[10] <= 1'b0;
@@ -749,6 +851,9 @@ always @(posedge controller_clk) begin
             prechg_return <= 2'd2;
             state <= ST_PRECHG_WAIT;
         end else begin
+`ifdef INCLUDE_SDRAM_TIMING
+            phy_ba <= addr[24:23];
+`endif
             state <= ST_BURSTWR_0;
         end
     end
@@ -756,7 +861,7 @@ always @(posedge controller_clk) begin
 
     // Open-page: wait tRP after precharge, then dispatch
     ST_PRECHG_WAIT: begin
-        if(dc == TIMING_PRECHARGE-1) begin
+        if(`SDRAM_WAITED(TIMING_PRECHARGE-1)) begin
             case(prechg_return)
                 2'd0: begin
                     phy_ba <= req_bank;
@@ -784,7 +889,7 @@ always @(posedge controller_clk) begin
 
 
     ST_WRITE_0: begin
-        dc <= 0;
+        `SDRAM_WAIT_START;
 
         phy_a <= addr[22:10]; // A0-A12 row address
         cmd <= CMD_ACT;
@@ -801,14 +906,14 @@ always @(posedge controller_clk) begin
     end
     ST_WRITE_1: begin
         phy_a[10] <= 1'b0; // no auto precharge
-        if(dc == TIMING_ACT_RW-1) begin
-            dc <= 0;
+        if(`SDRAM_WAITED(TIMING_ACT_RW-1)) begin
+            `SDRAM_WAIT_START;
             phy_dq_oe <= 1;
             state <= ST_WRITE_2;
         end
     end
     ST_WRITE_2: begin
-        dc <= 0;
+        `SDRAM_WAIT_START;
 
         phy_a <= addr[9:0];
         cmd <= CMD_WRITE;
@@ -837,7 +942,7 @@ always @(posedge controller_clk) begin
         state <= ST_WRITE_3;
     end
     ST_WRITE_3: begin
-        dc <= 0;
+        `SDRAM_WAIT_START;
 
         phy_dq_oe <= 1;
         phy_dq_out <= wr_cur_data[31:16];
@@ -881,7 +986,7 @@ always @(posedge controller_clk) begin
         // earliest same-bank precharge (refresh precharge-all).  Only
         // ST_WRITE_4_NEWROW issues CMD_PRECHG directly from its own state
         // and keeps the extra cycle.
-        if(dc == TIMING_WRITE-1) begin
+        if(`SDRAM_WAITED(TIMING_WRITE-1)) begin
             state <= ST_IDLE;
             word_wr_done <= 1;  // Slave-issued word write committed: pulse so axi_sdram_slave can release bvalid without polling !word_busy across unrelated io_sdram activity (scanout burst_rd, autorefresh, etc.)
         end
@@ -892,21 +997,29 @@ always @(posedge controller_clk) begin
     // ACT below. Same-bank crossings retain the single-bank precharge.
     ST_WRITE_4_NEWROW: begin
         phy_dqm <= 2'b00;
-        if(dc == TIMING_WRITE-1+1) begin
+        if(`SDRAM_WAITED(TIMING_WRITE-1+1)) begin
             // Precharge the old row, or all banks when entering another bank.
             cmd <= CMD_PRECHG;
+`ifdef INCLUDE_SDRAM_TIMING
+            phy_a[10] <= nr_other_bank;
+`else
             phy_a[10] <= (BANK_ROW_TRACK != 0) && (nr_prechg_bank != addr[24:23]);
+`endif
             phy_ba <= nr_prechg_bank;
+`ifdef INCLUDE_SDRAM_TIMING
+            if (nr_other_bank)
+`else
             if ((BANK_ROW_TRACK != 0) && (nr_prechg_bank != addr[24:23]))
+`endif
                 row_open_v <= 4'd0;
             else
                 row_open_v[trk(nr_prechg_bank)] <= 1'b0;
-            dc <= 0;
+            `SDRAM_WAIT_START;
             state <= ST_WRITE_4_NR_PRECHG;
         end
     end
     ST_WRITE_4_NR_PRECHG: begin
-        if(dc == TIMING_PRECHARGE-1) begin
+        if(`SDRAM_WAITED(TIMING_PRECHARGE-1)) begin
             // Activate new row (addr already points into it; re-drive
             // phy_ba in case the crossing entered a new bank)
             phy_a <= addr[22:10];
@@ -915,14 +1028,14 @@ always @(posedge controller_clk) begin
             row_open_v[trk(addr[24:23])] <= 1'b1;
             open_row[trk(addr[24:23])] <= addr[22:10];
             open_bank <= addr[24:23];
-            dc <= 0;
+            `SDRAM_WAIT_START;
             state <= ST_WRITE_4_NR_ACT;
         end
     end
     ST_WRITE_4_NR_ACT: begin
         phy_a[10] <= 1'b0;
-        if(dc == TIMING_ACT_RW-1) begin
-            dc <= 0;
+        if(`SDRAM_WAITED(TIMING_ACT_RW-1)) begin
+            `SDRAM_WAIT_START;
             // The resume beat was already shifted into word_data_captured
             // by ST_WRITE_3 before the crossing.  Complete any outstanding
             // pull here: the slave holds the selected beat stable on
@@ -945,7 +1058,7 @@ always @(posedge controller_clk) begin
 
 
     ST_READ_0: begin
-        dc <= 0;
+        `SDRAM_WAIT_START;
 
         phy_a <= addr[22:10]; // A0-A12 row address
         cmd <= CMD_ACT;
@@ -962,9 +1075,11 @@ always @(posedge controller_clk) begin
     end
     ST_READ_1: begin
         phy_a[10] <= 1'b0; // no auto precharge
+`ifndef INCLUDE_SDRAM_OVERLAP
         enable_dq_read_toggle <= 0;
-        if(dc == TIMING_ACT_RW-1) begin
-            dc <= 0;
+`endif
+        if(`SDRAM_WAITED(TIMING_ACT_RW-1)) begin
+            `SDRAM_WAIT_START;
             state <= ST_READ_2;
         end
     end
@@ -975,6 +1090,9 @@ always @(posedge controller_clk) begin
         enable_dq_read <= 1;  // First BL=2 data beat
 
         length <= length - 1'b1;
+`ifdef INCLUDE_LINE_WRAP
+        if (rd_wrap) addr[4:1] <= addr[4:1] + 4'd1; else
+`endif
         addr <= addr + 2'd2;  // BL=2: skip 2 half-word addresses per READ
 
         // Always go to ST_READ_3 for second BL=2 data beat
@@ -987,8 +1105,18 @@ always @(posedge controller_clk) begin
         if(length == 0) begin
             // All READs issued, drain pipeline
             read_newrow <= 0;
+`ifdef INCLUDE_SDRAM_OVERLAP
+            // A word read needs no drain: precharge two cycles after the last
+            // READ still delivers both beats (CL=3, BL=2).
+            state <= word_op ? ST_IDLE : ST_READ_5;
+`else
             state <= ST_READ_5;
+`endif
+`ifdef INCLUDE_LINE_WRAP
+        end else if(!rd_wrap && addr[9:0] <= 10'd1) begin
+`else
         end else if(addr[9:0] <= 10'd1) begin
+`endif
             // Near end of row, need to activate next row
             read_newrow <= 1;
             state <= ST_READ_5;
@@ -1008,7 +1136,7 @@ always @(posedge controller_clk) begin
     end
     ST_READ_6: begin
         if(!read_newrow && !word_op) enable_data_done <= 1;
-        dc <= 0;
+        `SDRAM_WAIT_START;
 
         if(!read_newrow) begin
             // No row crossing: leave row open, return to IDLE
@@ -1020,9 +1148,17 @@ always @(posedge controller_clk) begin
             // last ST_READ_0 ACT), which is exactly the precharge target —
             // addr has already advanced and may point into a new bank.
             cmd <= CMD_PRECHG;
+`ifdef INCLUDE_SDRAM_TIMING
+            phy_a[10] <= rd_other_bank;
+`else
             phy_a[10] <= (BANK_ROW_TRACK != 0) && (phy_ba != addr[24:23]);
+`endif
             // The destination bank can already have a row open, too.
+`ifdef INCLUDE_SDRAM_TIMING
+            if (rd_other_bank)
+`else
             if ((BANK_ROW_TRACK != 0) && (phy_ba != addr[24:23]))
+`endif
                 row_open_v <= 4'd0;
             else
                 row_open_v[trk(phy_ba)] <= 1'b0;
@@ -1030,7 +1166,7 @@ always @(posedge controller_clk) begin
         end
     end
     ST_READ_7: begin
-        if(dc == TIMING_PRECHARGE-1) begin
+        if(`SDRAM_WAITED(TIMING_PRECHARGE-1)) begin
             if(read_newrow)
                 state <= ST_READ_0;
             else
@@ -1101,11 +1237,11 @@ always @(posedge controller_clk) begin
         // autorefresh — refresh_pending is decremented by the generator below
         // (state==ST_REFRESH_0 this cycle).
         cmd <= CMD_AUTOREF;
-        dc <= 0;
+        `SDRAM_WAIT_START;
         state <= ST_REFRESH_1;
     end
     ST_REFRESH_1: begin
-        if(dc == TIMING_AUTOREFRESH-1)  begin
+        if(`SDRAM_WAITED(TIMING_AUTOREFRESH-1))  begin
             state <= ST_IDLE;
         end
     end
@@ -1129,10 +1265,17 @@ always @(posedge controller_clk) begin
         word_data_next_captured <= word_data_next;
         word_wstrb_next_captured <= word_wstrb_next;
         word_burst_wr_len_captured <= word_burst_wr_len;
+`ifdef INCLUDE_FASTPATH
+    end else if(word_rd && !rd_bypass) begin
+`else
     end else if(word_rd) begin
+`endif
         word_rd_queue <= 1;
         word_addr_captured <= word_addr;
         word_burst_len_captured <= word_burst_len;
+`ifdef INCLUDE_LINE_WRAP
+        word_wrap_captured <= word_burst_wr_len[0];
+`endif
     end
     if(burst_rd) begin
         burst_rd_queue <= 1;

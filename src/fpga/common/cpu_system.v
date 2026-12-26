@@ -113,6 +113,11 @@ module cpu_system (
 
     // ---- Interrupts ---------------------------------------------
     input  wire        int_m_external,
+`ifdef INCLUDE_RING_PUSH
+    // GPU ring append, straight from the posted-write queue (to axi_periph_slave)
+    output wire        ring_push,
+    output wire [31:0] ring_push_data,
+`endif
     input  wire        int_m_timer
 );
 
@@ -351,15 +356,85 @@ wire lsu_cmd_can_accept_rd = !lsu_inflight_read && wr_fifo_empty;
 wire lsu_cmd_can_accept    =  lsu_cmd_write ? lsu_cmd_can_accept_wr
                                             : lsu_cmd_can_accept_rd;
 wire lsu_cmd_fire = lsu_cmd_valid && lsu_cmd_can_accept;
+`ifdef INCLUDE_IO_POST
+// The CPU writes a store into the free entry while the store passes its memory stage (io_post_write, once per store) and
+// makes the entry valid one cycle later (io_post_commit), unless the store trapped.  The next store may be written in
+// the commit cycle, so the free entry and "full" already count the entry that is being committed.
+`ifndef INCLUDE_CPU_WRQ_MLAB
+INCLUDE_IO_POST_needs_INCLUDE_CPU_WRQ_MLAB guard();   // address-match flags are only written correctly in that form
+`endif
+wire io_post_write, io_post_commit;
+reg  io_post_open;                        // written, not committed
+wire wr_push     = io_post_commit;
+wire [WR_PTR_W-1:0] wr_free  = wr_tail + {{(WR_PTR_W-1){1'b0}}, io_post_commit};
+wire io_post_full_now = wr_fifo_full || (io_post_commit && wr_count == WR_FIFO_DEPTH-1);
+`ifdef INCLUDE_SHORT_PATHS2
+reg  io_post_full;                        // the same from a register, see below the queue pointers
+`else
+wire io_post_full = io_post_full_now;
+`endif
+// Same address and mask as the store before it.  A store that was written but never committed does not count.
+wire wr_prev_ok  = !(io_post_open && !io_post_commit);
+always @(posedge clk or posedge reset) begin
+    if (reset)              io_post_open <= 1'b0;
+    else if (io_post_write) io_post_open <= 1'b1;
+    else if (io_post_commit) io_post_open <= 1'b0;
+end
+wire wr_write    = io_post_write;
+`else
 wire wr_push     = lsu_cmd_fire & lsu_cmd_write;
+`ifdef INCLUDE_FASTPATH
+wire wr_write    = wr_push;
+wire wr_prev_ok  = 1'b1;
+wire [WR_PTR_W-1:0] wr_free = wr_tail;
+`endif
+`endif
 wire wr_pop      = per_bvalid_cpu & per_bready_cpu;
+`ifdef INCLUDE_RING_PUSH
+// Full-word stores to the GPU's ring append register leave the queue here, one per cycle.  They are taken only from
+// the head, and an AXI write leaves the head when its B response is back, so the GPU sees all writes in program order.
+// Reads wait for an empty queue as before.  No AW or W is presented for such an entry.
+`ifndef INCLUDE_CPU_WRQ_MLAB
+INCLUDE_RING_PUSH_needs_INCLUDE_CPU_WRQ_MLAB guard_ring_push();
+`endif
+reg  [WR_FIFO_DEPTH-1:0] wr_is_ring;
+wire head_is_ring = wr_is_ring[wr_head];
+assign ring_push  = !wr_fifo_empty && head_is_ring;
+always @(posedge clk) if (wr_write) wr_is_ring[wr_free] <= (lsu_cmd_addr == 32'h4A00_0004) && (lsu_cmd_mask == 4'hF);
+wire wr_pop_any   = wr_pop || ring_push;
+wire [WR_PTR_W-1:0] wr_pop_len = ring_push ? {WR_PTR_W{1'b0}} : burst_awlen;   // entries that leave, minus one
+`endif
+`ifdef INCLUDE_IO_POST
+`ifdef INCLUDE_SHORT_PATHS2
+// "Full" stalls the whole CPU, so it is decided one cycle earlier.  A store that is written but not committed yet counts
+// as committed: after a store that trapped the queue may look full until it has drained, otherwise nothing changes.
+`ifdef INCLUDE_RING_PUSH
+wire [WR_CNT_W-1:0] wr_leave = wr_pop_any ? {1'b0, wr_pop_len} + 3'd1 : 3'd0;
+`else
+wire [WR_CNT_W-1:0] wr_leave = wr_pop ? {1'b0, burst_awlen} + 3'd1 : 3'd0;
+`endif
+wire [WR_CNT_W-1:0] wr_count_next = wr_count + {2'd0, wr_push} - wr_leave;
+wire io_post_wait = io_post_write || (io_post_open && !io_post_commit);
+always @(posedge clk or posedge reset) begin
+    if (reset) io_post_full <= 1'b0;
+    else       io_post_full <= (wr_count_next == WR_FIFO_DEPTH) || (io_post_wait && wr_count_next == WR_FIFO_DEPTH-1);
+end
+`ifdef VERILATOR
+always @(posedge clk) if (!reset && io_post_full_now && !io_post_full) $display("MISMATCH io_post_full");
+`endif
+`endif
+`endif
 
 // Posted-write rsp: pulse one cycle after the FIFO push so the CPU
 // retires the store and pipelines the next.  Read rsp is when R-last lands.
 reg wr_rsp_q;
 always @(posedge clk or posedge reset) begin
     if (reset) wr_rsp_q <= 1'b0;
+`ifdef INCLUDE_IO_POST
+    else       wr_rsp_q <= 1'b0;
+`else
     else       wr_rsp_q <= wr_push;
+`endif
 end
 
 assign lsu_rsp_valid = (per_rvalid_cpu & per_rready_cpu & per_rlast_cpu)
@@ -448,17 +523,28 @@ wire                w_is_last = (burst_w_idx == eff_burst_awlen);
 // Valid W reads occupied entries, enqueue writes the unoccupied tail; full
 // blocks enqueue, so no valid same-address read/write can occur.
 always @(posedge clk) begin
+`ifdef INCLUDE_FASTPATH
+    if (!reset && wr_write)
+        wr_data_mem[wr_free] <= lsu_cmd_data;
+`else
     if (!reset && wr_push)
         wr_data_mem[wr_tail] <= lsu_cmd_data;
+`endif
 end
 
 // Valid head/W reads cannot alias the free tail. Empty-head metadata is
 // ignored; each non-head match flag is computed against the prior push,
 // held in registers instead of a second (tail-1) read port.
 always @(posedge clk) begin
+`ifdef INCLUDE_FASTPATH
+    if (!reset && wr_write) begin
+        wr_addr_mem[wr_free] <= lsu_cmd_addr;
+        wr_mask_mem[wr_free] <= lsu_cmd_mask;
+`else
     if (!reset && wr_push) begin
         wr_addr_mem[wr_tail] <= lsu_cmd_addr;
         wr_mask_mem[wr_tail] <= lsu_cmd_mask;
+`endif
     end
 end
 
@@ -466,7 +552,11 @@ end
 reg [31:0] wr_previous_addr;
 reg [3:0] wr_previous_mask;
 always @(posedge clk) begin
+`ifdef INCLUDE_FASTPATH
+    if (!reset && wr_write) begin
+`else
     if (!reset && wr_push) begin
+`endif
         wr_previous_addr <= lsu_cmd_addr;
         wr_previous_mask <= lsu_cmd_mask;
     end
@@ -496,6 +586,23 @@ always @(posedge clk or posedge reset) begin
         end
 `endif
     end else begin
+`ifdef INCLUDE_FASTPATH
+`ifdef INCLUDE_CPU_WRQ_MLAB
+        if (wr_write)
+            wr_matches_prev[wr_free] <=
+                (lsu_cmd_addr == wr_previous_addr) &&
+                (lsu_cmd_mask == wr_previous_mask) && wr_prev_ok;
+`endif
+        if (wr_push) begin
+`ifndef INCLUDE_CPU_WRQ_MLAB
+            wr_matches_prev[wr_tail] <=
+                (lsu_cmd_addr == wr_addr_mem[wr_previous]) &&
+                (lsu_cmd_mask == wr_mask_mem[wr_previous]);
+            wr_addr_mem[wr_tail] <= lsu_cmd_addr;
+            wr_data_mem[wr_tail] <= lsu_cmd_data;
+            wr_mask_mem[wr_tail] <= lsu_cmd_mask;
+`endif
+`else
         if (wr_push) begin
 `ifdef INCLUDE_CPU_WRQ_MLAB
             wr_matches_prev[wr_tail] <=
@@ -509,13 +616,19 @@ always @(posedge clk or posedge reset) begin
             wr_data_mem[wr_tail] <= lsu_cmd_data;
             wr_mask_mem[wr_tail] <= lsu_cmd_mask;
 `endif
+`endif
             wr_tail              <= wr_tail + {{(WR_PTR_W-1){1'b0}}, 1'b1};
         end
 
         // B retires the entire burst — pop burst_awlen+1 entries, reset
         // per-burst state so the next AW handshake re-latches.
+`ifdef INCLUDE_RING_PUSH
+        if (wr_pop_any) begin
+            wr_head     <= wr_head + (wr_pop_len + {{(WR_PTR_W-1){1'b0}}, 1'b1});
+`else
         if (wr_pop) begin
             wr_head     <= wr_head + (burst_awlen + {{(WR_PTR_W-1){1'b0}}, 1'b1});
+`endif
             lsu_aw_sent <= 1'b0;
             lsu_w_sent  <= 1'b0;
             burst_w_idx <= {WR_PTR_W{1'b0}};
@@ -538,10 +651,17 @@ always @(posedge clk or posedge reset) begin
         end
 
         // FIFO count delta accounts for posted push and burst-sized pop.
+`ifdef INCLUDE_RING_PUSH
+        case ({wr_push, wr_pop_any})
+            2'b10: wr_count <= wr_count + 3'd1;
+            2'b01: wr_count <= wr_count - {1'b0, wr_pop_len} - 3'd1;
+            2'b11: wr_count <= wr_count - {1'b0, wr_pop_len};
+`else
         case ({wr_push, wr_pop})
             2'b10: wr_count <= wr_count + 3'd1;
             2'b01: wr_count <= wr_count - {1'b0, burst_awlen} - 3'd1;
             2'b11: wr_count <= wr_count - {1'b0, burst_awlen};
+`endif
             default: ;
         endcase
     end
@@ -559,14 +679,25 @@ assign per_rready_cpu  = 1'b1;
 // awburst=FIXED when coalescing keeps req_addr pinned across beats;
 // awburst=INCR for single beats so
 // non-burst-aware slaves keep their existing behavior.
+`ifdef INCLUDE_RING_PUSH
+assign per_awvalid_cpu = !wr_fifo_empty & ~lsu_aw_sent & ~head_is_ring;
+`else
 assign per_awvalid_cpu = !wr_fifo_empty & ~lsu_aw_sent;
+`endif
 assign per_awaddr_cpu  = w_addr;
 assign per_awlen_cpu   = {{(8-WR_PTR_W){1'b0}}, presented_awlen};
 assign per_awburst_cpu = (presented_awlen != {WR_PTR_W{1'b0}}) ? 2'b00 : 2'b01;
 
 // W channel — beat data from FIFO[head + w_idx]; wlast on the final beat.
+`ifdef INCLUDE_RING_PUSH
+assign per_wvalid_cpu  = !wr_fifo_empty & ~lsu_w_sent & ~head_is_ring;
+`else
 assign per_wvalid_cpu  = !wr_fifo_empty & ~lsu_w_sent;
+`endif
 assign per_wdata_cpu   = w_data;
+`ifdef INCLUDE_RING_PUSH
+assign ring_push_data  = w_data;   // no beat has been sent for this head, so w_idx is the head
+`endif
 assign per_wstrb_cpu   = w_mask;
 assign per_wlast_cpu   = w_is_last;
 assign per_bready_cpu  = 1'b1;
@@ -637,6 +768,9 @@ VexiiRiscv cpu (
     .LsuL1Axi4Plugin_logic_axi_r_payload_last  (mem_rlast_cpu),
 
     // LsuPlugin native IO bus (goes through the shim above to per_* AXI)
+`ifdef INCLUDE_IO_POST
+    .io_post_write(io_post_write), .io_post_commit(io_post_commit), .io_post_full(io_post_full),
+`endif
     .LsuPlugin_logic_bus_cmd_valid           (lsu_cmd_valid),
     .LsuPlugin_logic_bus_cmd_ready           (lsu_cmd_ready),
     .LsuPlugin_logic_bus_cmd_payload_write   (lsu_cmd_write),
@@ -879,7 +1013,11 @@ wire        local_per_bvalid;  wire [1:0]  local_per_bresp;
 // ============================================================
 // SDRAM target port
 // ============================================================
+`ifdef INCLUDE_CPU_PORT2
+cpu_sdram_port port_sdram (
+`else
 cpu_target_port port_sdram (
+`endif
     .clk    (clk),
     .reset_n(reset_n),
 

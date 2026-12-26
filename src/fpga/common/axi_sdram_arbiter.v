@@ -236,7 +236,9 @@ wire [3:0] gc_cpu_fair_threshold = gpu_behind ? CPU_FAIR_THRESHOLD : {3'd0, gc_l
 `else
 `define GC_CPU_FAIR_THRESHOLD CPU_FAIR_THRESHOLD
 `endif
+`ifndef INCLUDE_FASTPATH
 wire cpu_pending = m1_arvalid | m1_awvalid;
+`endif
 
 // Bridge (M2) fairness — see the header block.  Bumps on any non-M2 grant
 // while M2 is pending; resets on an M2 grant or when nothing is pending.
@@ -378,7 +380,11 @@ wire gwq_c7 = gwq_c6  && (gpu_wq_count >= 4'd8) && !gpu_wq_last[gwq_p6] && gwq_f
 // so a partially-streamed AW still drains efficiently rather than as singles.
 // B is gated separately on the drained group containing the WLAST entry, so a
 // burst that stops mid-AW correctly returns no B until the final beat commits.
+`ifdef INCLUDE_LEAN_QUEUES
+wire [2:0] gwq_scan =
+`else
 wire [2:0] gpu_wq_run =
+`endif
       gwq_c7 ? 3'd7 :
       gwq_c6 ? 3'd6 :
       gwq_c5 ? 3'd5 :
@@ -387,6 +393,37 @@ wire [2:0] gpu_wq_run =
       gwq_c2 ? 3'd2 :
       gwq_c1 ? 3'd1 : 3'd0;
 wire [GPU_WQ_PTR_W-1:0] active_gpuq_last_ptr = gpu_wq_rd_ptr + active_gpuq_awlen;
+`ifdef INCLUDE_LEAN_QUEUES
+// Whole bursts with masked words merged and room for two bursts: the group to
+// drain is always the complete head burst, so its length is the AWLEN of that
+// burst. It is written with the address, at least one clock before the first
+// word, so the memory needs no bypass. One word per burst; a queue of N words
+// holds at most N bursts.
+localparam GWQ_LEN = (GPU_WQ_WHOLE_BURST != 0) && (GPU_WQ_MASKED_MERGE != 0) && (GPU_WQ_DEPTH >= 16);
+(* ramstyle = "MLAB, no_rw_check" *) reg [2:0] gwq_len [0:GPU_WQ_DEPTH-1];
+reg [GPU_WQ_PTR_W-1:0] gwq_len_wr, gwq_len_rd;
+always @(posedge clk) if (GWQ_LEN && m0_aw_post_fire) gwq_len[gwq_len_wr] <= m0_awlen[2:0];
+always @(posedge clk or posedge reset)
+    if (reset) begin
+        gwq_len_wr <= {GPU_WQ_PTR_W{1'b0}};
+        gwq_len_rd <= {GPU_WQ_PTR_W{1'b0}};
+    end else begin
+        if (GWQ_LEN && m0_aw_post_fire) gwq_len_wr <= gwq_len_wr + 1'b1;
+        if (GWQ_LEN && gpu_wq_pop)      gwq_len_rd <= gwq_len_rd + 1'b1;
+    end
+wire [2:0] gpu_wq_run   = GWQ_LEN ? gwq_len[gwq_len_rd] : gwq_scan;
+wire       gwq_pop_last = GWQ_LEN ? 1'b1 : gpu_wq_last[active_gpuq_last_ptr];
+`define GWQ_POP_LAST gwq_pop_last
+`ifdef VERILATOR
+always @(posedge clk) if (!reset && GWQ_LEN) begin
+    if (gpu_wq_awdone_nz && gwq_len[gwq_len_rd] != gwq_scan) $fatal(1, "MISMATCH gwq_len");
+    if (gpu_wq_pop && !gpu_wq_last[active_gpuq_last_ptr])    $fatal(1, "MISMATCH gwq_pop_last");
+    if (gpu_wq_full && !gpu_wq_awdone_nz)                    $fatal(1, "MISMATCH gwq full without a whole burst");
+end
+`endif
+`elsif INCLUDE_FASTPATH
+`define GWQ_POP_LAST gpu_wq_last[active_gpuq_last_ptr]
+`endif
 // GPU_COMMIT_B commit FIFO: one entry per popped group (in pop order):
 // {carries the AW's WLAST, refused (SLVERR: no SDRAM write, so no commit
 // will come)}.  The head retires on a commit pulse (or at once if refused);
@@ -404,15 +441,50 @@ wire [2:0] gcb_commits_avail = gcb_commits + (s_bcommit ? 3'd1 : 3'd0);
 wire       gcb_head_err = gcb_err[gcb_rd];
 wire       gcb_retire = GPU_COMMIT_B && (gcb_count != 3'd0) &&
                         (gcb_head_err || (gcb_commits_avail != 3'd0));
+`ifdef INCLUDE_CPU_PORT2
+assign     m1_wr_done = active_wr && grant_m1 && s_bvalid;
+wire       gcb_push = gpu_wq_pop || m1_wr_done;
+`elsif INCLUDE_FASTPATH
+wire       gcb_push = gpu_wq_pop;
+`endif
+`ifdef INCLUDE_FASTPATH
+wire [2:0] gcb_count_next = gcb_count + (gcb_push ? 3'd1 : 3'd0)
+`else
 wire [2:0] gcb_count_next = gcb_count + (gpu_wq_pop ? 3'd1 : 3'd0)
+`endif
                                       - (gcb_retire ? 3'd1 : 3'd0);
 // Room for another GPU write group: registered (from the next count) so the
 // grant decision only sees one more flop input.
 reg        gcb_room_r;
 wire       gcb_room = !GPU_COMMIT_B || gcb_room_r;
+`ifdef INCLUDE_CPU_PORT2
+// The CPU port offers a write only when all its data is there, and may offer a
+// read at the same time.  Reads go first, but a waiting write is overtaken by
+// one of them at most.  With GPU_COMMIT_B its commit pulse takes a slot in the
+// commit FIFO, so it needs room there like a GPU write.
+reg  m1_wr_turn;
+wire m1_aw_req = m1_awvalid && gcb_room;
+wire m1_ar_req = m1_arvalid && !(m1_aw_req && m1_wr_turn);
+wire m1_wr_done;
+always @(posedge clk or posedge reset) begin
+    if (reset) m1_wr_turn <= 1'b0;
+    else if (arb_state == ST_WR && grant == 2'd1) m1_wr_turn <= 1'b0;
+    else if (arb_state == ST_RD && grant == 2'd1 && m1_awvalid) m1_wr_turn <= 1'b1;
+end
+`elsif INCLUDE_FASTPATH
+wire m1_aw_req = m1_awvalid;
+wire m1_ar_req = m1_arvalid;
+`endif
+`ifdef INCLUDE_FASTPATH
+wire cpu_pending = m1_ar_req | m1_aw_req;
+`endif
 wire [GPU_WQ_PTR_W:0] gpu_wq_awdone_next = gpu_wq_awdone
                      + ((m0_w_post_fire && m0_w_post_last) ? 1'b1 : 1'b0)
+`ifdef INCLUDE_FASTPATH
+                     - ((gpu_wq_pop && `GWQ_POP_LAST) ? 1'b1 : 1'b0);
+`else
                      - ((gpu_wq_pop && gpu_wq_last[active_gpuq_last_ptr]) ? 1'b1 : 1'b0);
+`endif
 // Legacy: drain as soon as two entries (or a lone final beat) are queued, so
 // an 8-beat AW streaming in at one beat per cycle is cut into 2 + 6.
 // GPU_WQ_WHOLE_BURST=1: wait until the head AW's final beat is queued (a
@@ -422,13 +494,21 @@ wire [GPU_WQ_PTR_W:0] gpu_wq_awdone_next = gpu_wq_awdone
 // Unless masked beats merge, a run cannot grow past a partial-strobe entry, so
 // a partial head, or a partial second entry, drains at once (4-bit compares on
 // the first two entries, next to the legacy head WLAST test).
+`ifdef INCLUDE_LEAN_QUEUES
+`ifdef INCLUDE_SDRAM_WQ_MLAB
+`define GWQ_PART(P) (!gpu_wq_full_strobe[P])
+`endif
+`endif
+`ifndef GWQ_PART
+`define GWQ_PART(P) (gpu_wq_strb[P] != 4'hF)
+`endif
 wire       gpu_wq_head_ready = !gpu_wq_empty && gcb_room
                             && (GPU_WQ_WHOLE_BURST
                                 ? (gpu_wq_awdone_nz || gpu_wq_full ||
                                    (!GPU_WQ_MASKED_MERGE &&
-                                    ((gpu_wq_strb[gwq_p0] != 4'hF) ||
+                                    (`GWQ_PART(gwq_p0) ||
                                      ((gpu_wq_count >= 4'd2) &&
-                                      (gpu_wq_strb[gwq_p1] != 4'hF)))))
+                                      `GWQ_PART(gwq_p1)))))
                                 : (gpu_wq_last[gpu_wq_rd_ptr] ||
                                    (gpu_wq_count >= 4'd2)));
 // Combinational (not registered) so the burst length reflects the queue at the
@@ -457,11 +537,91 @@ wire       gpu_wq_high     = (gpu_wq_count >= GPU_WQ_HIGH_WATERMARK);
 wire [3:0] gpu_wq_read_budget_limit = gpu_wq_high ? 4'd1 : GPU_WRITE_READ_BUDGET;
 wire       gpu_wq_read_budget_spent = (gpu_reads_since_write >= gpu_wq_read_budget_limit);
 wire       gpu_wq_should_drain = gpu_wq_head_ready &&
+`ifdef INCLUDE_FASTPATH
+                                 (!m0_ar_req || gpu_wq_read_budget_spent);
+`else
                                  (!m0_arvalid || gpu_wq_read_budget_spent);
+`endif
 
+// INCLUDE_GPU_WQ_YIELD: a posted GPU write can wait while its queue still has room for another whole burst, a CPU
+// read cannot.  Such a write group lets waiting CPU reads pass, WQ_YIELD_MAX in a row at most, so fences and flips
+// that wait for the queue stay bounded.
+`ifdef INCLUDE_GPU_WQ_YIELD
+`ifndef WQ_YIELD_MAX
+`define WQ_YIELD_MAX 4
+`endif
+reg        gpu_wq_roomy;            // registered: room for a whole burst
+reg  [3:0] wq_yields;               // CPU reads granted before the waiting write group
+reg        wq_may_yield;            // registered: wq_yields below the limit
+wire       gpu_wq_yield = m1_ar_req && gpu_wq_roomy && wq_may_yield;
+always @(posedge clk or posedge reset) begin
+    if (reset) begin
+        gpu_wq_roomy <= 1'b0; wq_yields <= 4'd0; wq_may_yield <= 1'b1;
+    end else begin
+        gpu_wq_roomy <= (gpu_wq_free >= 8);
+        if (gpu_wq_empty || active_wr_gpuq) begin
+            wq_yields <= 4'd0; wq_may_yield <= 1'b1;
+        end else if (active_rd && grant_m1 && s_arvalid && s_arready) begin
+            wq_yields <= wq_yields + 4'd1; wq_may_yield <= (wq_yields + 4'd1 < `WQ_YIELD_MAX);
+        end
+    end
+end
+`elsif INCLUDE_FASTPATH
+wire       gpu_wq_yield = 1'b0;
+`endif
+
+`ifdef INCLUDE_SDRAM_OVERLAP
+// ---- Overlapped reads ----------------------------------------------------
+// A read keeps the command phase (ST_RD) only until the slave has taken its
+// AR.  This owner queue then routes its data, and the next transaction may be
+// granted once at most RD_TAIL beats of the only outstanding read are still to
+// come: early enough to wait in io_sdram when that burst ends, late enough
+// that a request arriving meanwhile is not held up by a long lead.
+// io_sdram executes in grant order, so ordering between masters is unchanged.
+`ifndef SDRAM_OVERLAP_TAIL
+`define SDRAM_OVERLAP_TAIL 6
+`endif
+reg  [1:0] ro_count;                // reads whose last beat was not delivered yet (0..2)
+reg  [3:0] ro_own, ro_own2;         // one-hot master of the oldest and of the second read
+reg  [7:0] ro_left, ro_len2;        // beats still to come, minus 1
+reg        grant_ok;                // registered: a new transaction may be granted
+// The slave answers in the cycle after it has taken an address.  A master that
+// is reset in between (Reset Enter from the host reaches the CPU and the GPU,
+// not this path) has dropped its request by then, but its data will come.
+wire       rd_ar_fire = (BUFFERED_SLAVE ? s_arvalid : (arb_state == ST_RD)) && s_arready;
+wire       rd_beat    = s_rvalid && s_rready;
+wire       rd_end     = rd_beat && s_rlast;
+wire [3:0] rd_new_own = {grant_m3, grant_m2, grant_m1, grant_m0};
+wire       rd_to_head = rd_ar_fire && (ro_count == (rd_end ? 2'd1 : 2'd0));
+wire [1:0] ro_count_n = ro_count + (rd_ar_fire ? 2'd1 : 2'd0) - (rd_end ? 2'd1 : 2'd0);
+wire [7:0] ro_left_n  = rd_to_head ? s_arlen : rd_end ? ro_len2 : ro_left - {7'd0, rd_beat};
+always @(posedge clk or posedge reset) begin
+    if (reset) begin
+        ro_count <= 2'd0; ro_own <= 4'd0; ro_own2 <= 4'd0;
+        ro_left <= 8'd0;  ro_len2 <= 8'd0; grant_ok <= 1'b1;
+    end else begin
+        ro_count <= ro_count_n;
+        ro_left  <= ro_left_n;
+        if (rd_to_head)  ro_own <= rd_new_own;
+        else if (rd_end) ro_own <= ro_own2;
+        if (rd_ar_fire && !rd_to_head) begin
+            ro_own2 <= rd_new_own; ro_len2 <= s_arlen;
+        end else if (rd_end) ro_own2 <= 4'd0;
+        grant_ok <= (ro_count_n == 2'd0) ||
+                    ((ro_count_n == 2'd1) && (ro_left_n < `SDRAM_OVERLAP_TAIL));
+    end
+end
+// The GPU core routes read data by its own state: one read at a time.
+wire m0_ar_req = m0_arvalid && !ro_own[0];
+wire rd_completing = 1'b0;          // ST_RD is left on the AR handshake
+`else
+`ifdef INCLUDE_FASTPATH
+wire m0_ar_req = m0_arvalid;
+`endif
 // Completion guards: on the cycle bvalid/rlast fires, the slave returns to
 // S_IDLE while the arbiter is still registered in ST_WR/ST_RD.
 wire rd_completing = active_rd && s_rvalid && s_rlast;
+`endif
 wire wr_completing = active_wr && s_bvalid;
 
 // The legacy single-transaction slave drops READY after one address. A
@@ -537,14 +697,23 @@ always @(posedge clk or posedge reset) begin
         end
 
         if (gpu_wq_pop) begin
+`ifdef INCLUDE_FASTPATH
+            if (!GPU_COMMIT_B && `GWQ_POP_LAST)
+`else
             if (!GPU_COMMIT_B && gpu_wq_last[active_gpuq_last_ptr])
+`endif
                 m0_bvalid_q <= 1'b1;
             gpu_wq_rd_ptr <= gpu_wq_rd_ptr + active_gpuq_awlen + 3'd1;
         end
 
         if (GPU_COMMIT_B) begin
+`ifdef INCLUDE_FASTPATH
+            if (gcb_push) begin
+                gcb_last[gcb_wr] <= gpu_wq_pop && `GWQ_POP_LAST;
+`else
             if (gpu_wq_pop) begin
                 gcb_last[gcb_wr] <= gpu_wq_last[active_gpuq_last_ptr];
+`endif
                 gcb_err[gcb_wr]  <= (s_bresp != 2'b00);
                 gcb_wr <= gcb_wr + 2'd1;
             end
@@ -576,12 +745,24 @@ always @(posedge clk or posedge reset) begin
             gpu_reads_since_write <= 4'd0;
 
         case (arb_state)
+`ifdef INCLUDE_FASTPATH
+        ST_IDLE:
+`ifdef INCLUDE_SDRAM_OVERLAP
+        if (grant_ok)
+`endif
+        begin
+`else
         ST_IDLE: begin
+`endif
             if (cpu_pending && gpu_deficit >= `GC_CPU_FAIR_THRESHOLD) begin
                 grant <= 2'd1;
                 active_wr_gpuq <= 1'b0;
                 gpu_deficit <= 4'd0;
+`ifdef INCLUDE_FASTPATH
+                arb_state <= m1_ar_req ? ST_RD : ST_WR;
+`else
                 arb_state <= m1_arvalid ? ST_RD : ST_WR;
+`endif
                 if (brg_pending) brg_deficit <= brg_deficit_inc;
             end else if (brg_pending && brg_deficit >= BRG_FAIR_THRESHOLD) begin
                 // Bridge-starvation guard (see header).  Below the CPU
@@ -611,7 +792,11 @@ always @(posedge clk or posedge reset) begin
                 arb_state <= ST_RD;
                 if (cpu_pending) gpu_deficit <= gpu_deficit + 4'd1;
                 if (brg_pending) brg_deficit <= brg_deficit_inc;
+`ifdef INCLUDE_FASTPATH
+            end else if (m0_ar_req && !gpu_wq_should_drain) begin
+`else
             end else if (m0_arvalid && !gpu_wq_should_drain) begin
+`endif
                 grant <= 2'd0;
                 active_wr_gpuq <= 1'b0;
                 arb_state <= ST_RD;
@@ -621,7 +806,11 @@ always @(posedge clk or posedge reset) begin
                     gpu_reads_since_write <= 4'd0;
                 if (cpu_pending) gpu_deficit <= gpu_deficit + 4'd1;
                 if (brg_pending) brg_deficit <= brg_deficit_inc;
+`ifdef INCLUDE_FASTPATH
+            end else if (gpu_wq_head_ready && !gpu_wq_yield) begin
+`else
             end else if (gpu_wq_head_ready) begin
+`endif
                 grant <= 2'd0;
                 active_wr_gpuq <= 1'b1;
                 active_gpuq_awlen <= gpu_wq_drain_awlen;
@@ -631,20 +820,32 @@ always @(posedge clk or posedge reset) begin
                 gpu_reads_since_write <= 4'd0;
                 if (cpu_pending) gpu_deficit <= gpu_deficit + 4'd1;
                 if (brg_pending) brg_deficit <= brg_deficit_inc;
+`ifdef INCLUDE_FASTPATH
+            end else if (m0_ar_req) begin
+`else
             end else if (m0_arvalid) begin
+`endif
                 grant <= 2'd0;
                 active_wr_gpuq <= 1'b0;
                 arb_state <= ST_RD;
                 gpu_reads_since_write <= 4'd0;
                 if (cpu_pending) gpu_deficit <= gpu_deficit + 4'd1;
                 if (brg_pending) brg_deficit <= brg_deficit_inc;
+`ifdef INCLUDE_FASTPATH
+            end else if (m1_ar_req) begin
+`else
             end else if (m1_arvalid) begin
+`endif
                 grant <= 2'd1;
                 active_wr_gpuq <= 1'b0;
                 arb_state <= ST_RD;
                 gpu_deficit <= 4'd0;
                 if (brg_pending) brg_deficit <= brg_deficit_inc;
+`ifdef INCLUDE_FASTPATH
+            end else if (m1_aw_req) begin
+`else
             end else if (m1_awvalid) begin
+`endif
                 grant <= 2'd1;
                 active_wr_gpuq <= 1'b0;
                 arb_state <= ST_WR;
@@ -671,8 +872,14 @@ always @(posedge clk or posedge reset) begin
         end
 
         ST_RD: begin
+`ifdef INCLUDE_SDRAM_OVERLAP
+            // No address on offer and no answer due: the master was reset.
+            if (rd_ar_fire || !s_arvalid)
+                arb_state <= ST_IDLE;
+`else
             if (s_rvalid && s_rready && s_rlast)
                 arb_state <= ST_IDLE;
+`endif
         end
 
         ST_WR: begin
@@ -741,18 +948,30 @@ assign m1_arready = (active_rd && grant_m1) ? ar_ready_once : 1'b0;
 assign m2_arready = (active_rd && grant_m2) ? ar_ready_once : 1'b0;
 assign m3_arready = (active_rd && grant_m3) ? ar_ready_once : 1'b0;
 
+`ifdef INCLUDE_SDRAM_OVERLAP
+assign m0_rvalid = ro_own[0] && s_rvalid;
+assign m1_rvalid = ro_own[1] && s_rvalid;
+assign m2_rvalid = ro_own[2] && s_rvalid;
+assign m3_rvalid = ro_own[3] && s_rvalid;
+`else
 assign m0_rvalid = (active_rd && grant_m0) ? s_rvalid : 1'b0;
 assign m1_rvalid = (active_rd && grant_m1) ? s_rvalid : 1'b0;
 assign m2_rvalid = (active_rd && grant_m2) ? s_rvalid : 1'b0;
 assign m3_rvalid = (active_rd && grant_m3) ? s_rvalid : 1'b0;
+`endif
 
 // Honor each read master's RREADY.  M1 (CPU), M2 (bridge) and M3 (AudioMix)
 // can back-pressure; M0 (GPU) has no RREADY because its read consumer (tex
 // cache / DMA) captures every beat the cycle m_rvalid lands, so it is
 // contractually always ready and tied to 1'b1.
+`ifdef INCLUDE_SDRAM_OVERLAP
+assign s_rready = (!ro_own[1] || m1_rready) && (!ro_own[2] || m2_rready) &&
+                  (!ro_own[3] || m3_rready);
+`else
 assign s_rready = active_rd ? (grant_m1 ? m1_rready :
                                grant_m2 ? m2_rready :
                                grant_m3 ? m3_rready : 1'b1) : 1'b1;
+`endif
 
 assign m0_rdata  = s_rdata;
 assign m1_rdata  = s_rdata;
@@ -786,7 +1005,11 @@ assign m2_bresp  = s_bresp;
 // from the queue), so its bursts can never underrun → safe for native slave
 // streaming.  CPU/bridge writes pass through and may stall, so wcont=0 keeps
 // them on the serialized path.
+`ifdef INCLUDE_CPU_PORT2
+assign s_wcont = active_wr_gpuq || (active_wr && grant_m1);
+`else
 assign s_wcont = active_wr_gpuq;
+`endif
 
 // Diagnostic taps
 assign dbg_arb_state   = arb_state;

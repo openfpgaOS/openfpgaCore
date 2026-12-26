@@ -390,6 +390,10 @@ module axi_periph_slave #(
     output wire        snac_enable,        // 1=SNAC mode (cart pins from CPU), 0=UART mode
 
     // GPU register interface
+`ifdef INCLUDE_RING_PUSH
+    input  wire        ring_push,        // from cpu_system's posted-write queue: one word for the GPU command ring
+    input  wire [31:0] ring_push_data,
+`endif
     output reg         gpu_reg_wr,
     output reg  [3:0]  gpu_reg_addr,
     output reg  [31:0] gpu_reg_wdata,
@@ -1073,6 +1077,7 @@ wire [2:0] target_err_s = {target_err_sync[2][2], target_err_sync[1][2], target_
 
 reg rtc_valid_meta, rtc_valid_s;
 
+`ifndef INCLUDE_LEAN_INPUT
 reg [31:0] cont1_key_meta, cont1_key_s;
 reg [31:0] cont1_joy_meta, cont1_joy_s;
 reg [15:0] cont1_trig_meta, cont1_trig_s;
@@ -1085,6 +1090,7 @@ reg [15:0] cont3_trig_meta, cont3_trig_s;
 reg [31:0] cont4_key_meta, cont4_key_s;
 reg [31:0] cont4_joy_meta, cont4_joy_s;
 reg [15:0] cont4_trig_meta, cont4_trig_s;
+`endif
 
 // Controller buses are sampled state, not edge pulses.  Keep only the two
 // synchronizer flops needed by this clock domain; the APF synch_2 helper also
@@ -1093,6 +1099,7 @@ always @(posedge clk) begin
     rtc_valid_meta  <= rtc_valid;
     rtc_valid_s     <= rtc_valid_meta;
 
+`ifndef INCLUDE_LEAN_INPUT
     cont1_key_meta  <= cont1_key;
     cont1_key_s     <= cont1_key_meta;
     cont1_joy_meta  <= cont1_joy;
@@ -1120,6 +1127,7 @@ always @(posedge clk) begin
     cont4_joy_s     <= cont4_joy_meta;
     cont4_trig_meta <= cont4_trig;
     cont4_trig_s    <= cont4_trig_meta;
+`endif
 end
 
 // ============================================
@@ -1131,9 +1139,58 @@ reg [3:0] input_irq_mask;
 reg       input_overflow;
 reg [15:0] input_seq;
 
+`ifdef INCLUDE_LEAN_INPUT
+// One shared synchroniser: two samples of a word, two clocks apart, must agree
+// before the word is stored, so it is never stored half changed. A stored
+// change sets the flag for the event FIFO.
+reg  [3:0]  iscan_word;      // {slot, field}: slot 1, 2, 3, 0 = pad 1 to 4; field 1 key, 2 joystick, 3 trigger
+reg  [2:0]  iscan_phase;
+reg  [31:0] iscan_a, iscan_b, iscan_src;
+reg         iscan_same, iscan_diff;
+reg  [11:0] input_chg;       // {trigger, joystick, key} of pad 4, 3, 2, 1
+(* ramstyle = "MLAB, no_rw_check" *) reg [31:0] input_mem [0:15];
+wire        iscan_port = (state == S_IDLE);          // the CPU reads in other states only
+wire [31:0] input_mem_q = input_mem[iscan_port ? iscan_word : {input_slot_sel[1:0], input_field_sel}];
+wire        iscan_store = (iscan_phase == 3'd7) && iscan_port && iscan_same && iscan_diff && (iscan_word[1:0] != 2'd0);
+always @(*) begin
+    case (iscan_word)
+        {2'd1, 2'd1}: iscan_src = cont1_key;
+        {2'd1, 2'd2}: iscan_src = cont1_joy;
+        {2'd1, 2'd3}: iscan_src = {16'b0, cont1_trig};
+        {2'd2, 2'd1}: iscan_src = cont2_key;
+        {2'd2, 2'd2}: iscan_src = cont2_joy;
+        {2'd2, 2'd3}: iscan_src = {16'b0, cont2_trig};
+        {2'd3, 2'd1}: iscan_src = cont3_key;
+        {2'd3, 2'd2}: iscan_src = cont3_joy;
+        {2'd3, 2'd3}: iscan_src = {16'b0, cont3_trig};
+        {2'd0, 2'd1}: iscan_src = cont4_key;
+        {2'd0, 2'd2}: iscan_src = cont4_joy;
+        default:      iscan_src = {16'b0, cont4_trig};
+    endcase
+end
+always @(posedge clk) begin
+    if (reset) begin
+        iscan_word  <= 4'd0;
+        iscan_phase <= 3'd0;
+    end else if (iscan_port || (iscan_phase < 3'd6)) begin
+        iscan_phase <= iscan_phase + 3'd1;
+        if (iscan_phase == 3'd7) iscan_word <= iscan_word + 4'd1;
+    end
+    if (iscan_phase == 3'd1 || iscan_phase == 3'd3) iscan_a <= iscan_src;
+    if (iscan_phase == 3'd2) iscan_b <= iscan_a;
+    if (iscan_phase == 3'd5) iscan_same <= (iscan_a == iscan_b);
+    if (iscan_phase == 3'd6) iscan_diff <= (input_mem_q != iscan_b);
+    if (iscan_store) input_mem[iscan_word] <= iscan_b;
+end
+// synthesis translate_off
+integer iscan_i;
+initial for (iscan_i = 0; iscan_i < 16; iscan_i = iscan_i + 1) input_mem[iscan_i] = 32'd0;
+// synthesis translate_on
+`else
 reg [31:0] input_prev_key0, input_prev_key1, input_prev_key2, input_prev_key3;
 reg [31:0] input_prev_joy0, input_prev_joy1, input_prev_joy2, input_prev_joy3;
 reg [15:0] input_prev_trig0, input_prev_trig1, input_prev_trig2, input_prev_trig3;
+`endif
 reg [1:0]  input_scan_slot;
 
 // Compare-before-mux: the old 80-bit cur/prev 4:1 mux pair fed ONLY the
@@ -1141,6 +1198,12 @@ reg [1:0]  input_scan_slot;
 // Twelve fixed per-slot comparators plus one 3-bit 4:1 result mux replace
 // two 80-bit 4:1 mux banks + three comparators — same values on the same
 // cycle, materially fewer ALUTs.
+`ifdef INCLUDE_LEAN_INPUT
+wire [2:0] input_chg_slot0 = input_chg[2:0];
+wire [2:0] input_chg_slot1 = input_chg[5:3];
+wire [2:0] input_chg_slot2 = input_chg[8:6];
+wire [2:0] input_chg_slot3 = input_chg[11:9];
+`else
 wire [2:0] input_chg_slot0 = {cont1_trig_s != input_prev_trig0,
                               cont1_joy_s  != input_prev_joy0,
                               cont1_key_s  != input_prev_key0};
@@ -1153,6 +1216,7 @@ wire [2:0] input_chg_slot2 = {cont3_trig_s != input_prev_trig2,
 wire [2:0] input_chg_slot3 = {cont4_trig_s != input_prev_trig3,
                               cont4_joy_s  != input_prev_joy3,
                               cont4_key_s  != input_prev_key3};
+`endif
 
 reg [2:0] input_event_fields;
 always @(*) begin
@@ -1164,7 +1228,14 @@ always @(*) begin
     endcase
 end
 wire [1:0] input_event_slot = input_scan_slot;
+`ifdef INCLUDE_LEAN_INPUT
+// The three words of a pad are visited one after the other. Its event waits
+// until the scanner has moved on, so changes that arrive together stay one event.
+wire       input_event_valid = input_irq_mask[input_scan_slot] && (|input_event_fields)
+                            && (iscan_word[3:2] != input_scan_slot + 2'd1);
+`else
 wire       input_event_valid = input_irq_mask[input_scan_slot] && (|input_event_fields);
+`endif
 
 wire        input_fifo_empty;
 wire        input_fifo_full;
@@ -1206,6 +1277,9 @@ always @(posedge clk) begin
     if (reset) begin
         input_irq_mask <= 4'b0;
         input_overflow <= 1'b0;
+`ifdef INCLUDE_LEAN_INPUT
+        input_chg <= 12'd0;
+`endif
         input_seq <= 16'd0;
         input_scan_slot <= 2'd0;
         input_fifo_clear <= 1'b1;
@@ -1215,6 +1289,9 @@ always @(posedge clk) begin
 
         if (sysreg_wr_fire && req_addr[8] && req_addr[7:2] == 6'd1) begin // INPUT_IRQ_MASK (0x104)
             input_irq_mask <= req_wdata[3:0];
+`ifdef INCLUDE_LEAN_INPUT
+            input_chg <= 12'd0;
+`else
             input_prev_key0 <= cont1_key_s;
             input_prev_key1 <= cont2_key_s;
             input_prev_key2 <= cont3_key_s;
@@ -1227,11 +1304,15 @@ always @(posedge clk) begin
             input_prev_trig1 <= cont2_trig_s;
             input_prev_trig2 <= cont3_trig_s;
             input_prev_trig3 <= cont4_trig_s;
+`endif
         end
 
         if (sysreg_wr_fire && req_addr[8] && req_addr[7:2] == 6'd2) begin // INPUT_IRQ_CLEAR (0x108)
             if (req_wdata[0]) begin
                 input_fifo_clear <= 1'b1;
+`ifdef INCLUDE_LEAN_INPUT
+                input_chg <= 12'd0;
+`else
                 input_prev_key0 <= cont1_key_s;
                 input_prev_key1 <= cont2_key_s;
                 input_prev_key2 <= cont3_key_s;
@@ -1244,6 +1325,7 @@ always @(posedge clk) begin
                 input_prev_trig1 <= cont2_trig_s;
                 input_prev_trig2 <= cont3_trig_s;
                 input_prev_trig3 <= cont4_trig_s;
+`endif
             end
             if (req_wdata[3])
                 input_overflow <= 1'b0;
@@ -1254,49 +1336,92 @@ always @(posedge clk) begin
                 input_seq <= input_seq + 16'd1;
                 case (input_event_slot)
                     2'd0: begin
+`ifdef INCLUDE_LEAN_INPUT
+                        input_chg[2:0] <= 3'd0;
+`else
                         input_prev_key0 <= cont1_key_s;
                         input_prev_joy0 <= cont1_joy_s;
                         input_prev_trig0 <= cont1_trig_s;
+`endif
                     end
                     2'd1: begin
+`ifdef INCLUDE_LEAN_INPUT
+                        input_chg[5:3] <= 3'd0;
+`else
                         input_prev_key1 <= cont2_key_s;
                         input_prev_joy1 <= cont2_joy_s;
                         input_prev_trig1 <= cont2_trig_s;
+`endif
                     end
                     2'd2: begin
+`ifdef INCLUDE_LEAN_INPUT
+                        input_chg[8:6] <= 3'd0;
+`else
                         input_prev_key2 <= cont3_key_s;
                         input_prev_joy2 <= cont3_joy_s;
                         input_prev_trig2 <= cont3_trig_s;
+`endif
                     end
                     default: begin
+`ifdef INCLUDE_LEAN_INPUT
+                        input_chg[11:9] <= 3'd0;
+`else
                         input_prev_key3 <= cont4_key_s;
                         input_prev_joy3 <= cont4_joy_s;
                         input_prev_trig3 <= cont4_trig_s;
+`endif
                     end
                 endcase
             end
         end
 
         if (!input_irq_mask[0]) begin
+`ifdef INCLUDE_LEAN_INPUT
+            input_chg[2:0] <= 3'd0;
+`else
             input_prev_key0 <= cont1_key_s;
             input_prev_joy0 <= cont1_joy_s;
             input_prev_trig0 <= cont1_trig_s;
+`endif
         end
         if (!input_irq_mask[1]) begin
+`ifdef INCLUDE_LEAN_INPUT
+            input_chg[5:3] <= 3'd0;
+`else
             input_prev_key1 <= cont2_key_s;
             input_prev_joy1 <= cont2_joy_s;
             input_prev_trig1 <= cont2_trig_s;
+`endif
         end
         if (!input_irq_mask[2]) begin
+`ifdef INCLUDE_LEAN_INPUT
+            input_chg[8:6] <= 3'd0;
+`else
             input_prev_key2 <= cont3_key_s;
             input_prev_joy2 <= cont3_joy_s;
             input_prev_trig2 <= cont3_trig_s;
+`endif
         end
         if (!input_irq_mask[3]) begin
+`ifdef INCLUDE_LEAN_INPUT
+            input_chg[11:9] <= 3'd0;
+`else
             input_prev_key3 <= cont4_key_s;
             input_prev_joy3 <= cont4_joy_s;
             input_prev_trig3 <= cont4_trig_s;
+`endif
         end
+`ifdef INCLUDE_LEAN_INPUT
+        // Last, so that a new change wins over a clear in the same clock.
+        if (iscan_store) begin
+            case (iscan_word[3:2])
+                2'd1:    input_chg[2:0]  <= input_chg[2:0]  | (3'd1 << (iscan_word[1:0] - 2'd1));
+                2'd2:    input_chg[5:3]  <= input_chg[5:3]  | (3'd1 << (iscan_word[1:0] - 2'd1));
+                2'd3:    input_chg[8:6]  <= input_chg[8:6]  | (3'd1 << (iscan_word[1:0] - 2'd1));
+                default: input_chg[11:9] <= input_chg[11:9] | (3'd1 << (iscan_word[1:0] - 2'd1));
+            endcase
+        end
+`endif
     end
 end
 
@@ -1677,9 +1802,11 @@ wire [5:0]  sysreg_word        = req_addr[7:2];
 wire        input_slot_read    = sysreg_input_page
                                && (req_addr[7:4] >= 4'h1)
                                && (req_addr[7:4] <= 4'h4);
+`ifndef INCLUDE_LEAN_INPUT
 reg [31:0] input_slot_key_rdata;
 reg [31:0] input_slot_joy_rdata;
 reg [15:0] input_slot_trig_rdata;
+`endif
 reg        input_slot_irq_en_rdata;
 reg [31:0] input_slot_rdata;
 
@@ -1710,6 +1837,17 @@ always @(*) begin
     end
 end
 
+`ifdef INCLUDE_LEAN_INPUT
+always @(*) begin
+    case (input_slot_sel)
+        4'h1:    input_slot_irq_en_rdata = input_irq_mask[0];
+        4'h2:    input_slot_irq_en_rdata = input_irq_mask[1];
+        4'h3:    input_slot_irq_en_rdata = input_irq_mask[2];
+        default: input_slot_irq_en_rdata = input_irq_mask[3];
+    endcase
+    input_slot_rdata = (input_field_sel == 2'd0) ? {23'b0, input_slot_irq_en_rdata, 7'b0, 1'b1} : input_mem_q;
+end
+`else
 always @(*) begin
     case (input_slot_sel)
         4'h1: begin
@@ -1745,6 +1883,7 @@ always @(*) begin
         default: input_slot_rdata = {16'b0, input_slot_trig_rdata};
     endcase
 end
+`endif
 
 // System register read mux
 always @(*) begin
@@ -2268,6 +2407,16 @@ always @(posedge clk or posedge reset) begin
         mix_irq_clear_wr <= 1'b0;   // one-cycle pulse
         audio_sample_wr  <= 1'b0;   // one-cycle pulse (CPU PCM push)
         hps_clkreq_wr    <= 1'b0;   // one-cycle pulse (HPS_CLK_CTRL write)
+
+`ifdef INCLUDE_RING_PUSH
+        // The queue holds back other register accesses until this word has left it, so no GPU access of the FSM below
+        // can fall into the same cycle.
+        if (ring_push) begin
+            gpu_reg_wr    <= 1'b1;
+            gpu_reg_addr  <= 4'd1;
+            gpu_reg_wdata <= ring_push_data;
+        end
+`endif
 
         case (state)
 

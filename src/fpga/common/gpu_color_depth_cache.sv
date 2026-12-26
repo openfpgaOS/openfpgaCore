@@ -321,6 +321,9 @@ always @* begin
 end
 
 always @(posedge clk) begin
+`ifdef INCLUDE_DATA_NO_RESET
+    begin
+`else
     if(!reset_n) begin
         state<=INIT; walk<=0; slot<=0; live_lines<=0;
         addr<=0; left<=0; read_op<=0; bypass_whole<=0; maintenance<=0;
@@ -332,6 +335,7 @@ always @(posedge clk) begin
         s_rvalid<=0; s_rdata<=0; s_rlast<=0; s_bvalid<=0;
         hits<=0; misses<=0; writebacks<=0; protocol_error<=0;
     end else begin
+`endif
         s_rvalid<=0; s_rlast<=0; s_bvalid<=0;
         case(state)
             INIT: begin
@@ -498,6 +502,18 @@ always @(posedge clk) begin
             default: begin protocol_error<=1; state<=INIT; walk<=0; live_lines<=0; end
         endcase
     end
+`ifdef INCLUDE_DATA_NO_RESET
+    // Reset last, so it overrides the assignments above.  Control registers only:
+    // data registers are written before they are read.
+    if (!reset_n) begin
+        state<=INIT; walk<=0; live_lines<=0;
+        maintenance<=0;
+        by_posted<=0; fwd_stop<=0;
+        hot0_valid<=0; hot1_valid<=0;
+        s_rvalid<=0; s_rlast<=0; s_bvalid<=0;
+        hits<=0; misses<=0; writebacks<=0; protocol_error<=0;
+    end
+`endif
 end
 initial begin
     if(WAYS<2 || (WAYS & (WAYS-1))!=0 || SET_BITS<1 || WORD_BITS<1 || WORD_BITS>8 || TAG_BITS<1)

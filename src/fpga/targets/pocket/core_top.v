@@ -1960,22 +1960,36 @@ end
     synch_3 sync_ds_openfile(cpu_target_dataslot_openfile, target_dataslot_openfile, clk_74a);
     synch_3 sync_ds_getfile(cpu_target_dataslot_getfile, target_dataslot_getfile, clk_74a);
 
+`ifndef INCLUDE_LEAN_CDC
     reg [15:0]  cpu_ds_id_sync1, cpu_ds_id_sync2;
     reg [31:0]  cpu_ds_slotoffset_sync1, cpu_ds_slotoffset_sync2;
     reg [31:0]  cpu_ds_bridgeaddr_sync1, cpu_ds_bridgeaddr_sync2;
     reg [31:0]  cpu_ds_length_sync1, cpu_ds_length_sync2;
     reg [31:0]  cpu_ds_param_sync1, cpu_ds_param_sync2;
     reg [31:0]  cpu_ds_resp_sync1, cpu_ds_resp_sync2;
+`endif
 
     reg target_dataslot_read_1, target_dataslot_write_1, target_dataslot_openfile_1;
+`ifdef INCLUDE_LEAN_CDC
+    // Written together with the request flag and held until the acknowledge
+    // (axi_periph_slave); core_bridge_cmd copies them when the command starts.
+    wire [15:0]  target_dataslot_id = cpu_target_dataslot_id;
+    wire [31:0]  target_dataslot_slotoffset = cpu_target_dataslot_slotoffset;
+    wire [31:0]  target_dataslot_bridgeaddr = cpu_target_dataslot_bridgeaddr;
+    wire [31:0]  target_dataslot_length = cpu_target_dataslot_length;
+    wire [31:0]  target_buffer_param_struct = cpu_target_buffer_param_struct;
+    wire [31:0]  target_buffer_resp_struct = cpu_target_buffer_resp_struct;
+`else
     reg [15:0]  target_dataslot_id;
     reg [31:0]  target_dataslot_slotoffset;
     reg [31:0]  target_dataslot_bridgeaddr;
     reg [31:0]  target_dataslot_length;
     reg [31:0]  target_buffer_param_struct;
     reg [31:0]  target_buffer_resp_struct;
+`endif
 
     always @(posedge clk_74a) begin
+`ifndef INCLUDE_LEAN_CDC
         cpu_ds_id_sync1 <= cpu_target_dataslot_id;
         cpu_ds_id_sync2 <= cpu_ds_id_sync1;
         cpu_ds_slotoffset_sync1 <= cpu_target_dataslot_slotoffset;
@@ -1988,11 +2002,13 @@ end
         cpu_ds_param_sync2 <= cpu_ds_param_sync1;
         cpu_ds_resp_sync1 <= cpu_target_buffer_resp_struct;
         cpu_ds_resp_sync2 <= cpu_ds_resp_sync1;
+`endif
 
         target_dataslot_read_1 <= target_dataslot_read;
         target_dataslot_write_1 <= target_dataslot_write;
         target_dataslot_openfile_1 <= target_dataslot_openfile;
 
+`ifndef INCLUDE_LEAN_CDC
         if ((target_dataslot_read && !target_dataslot_read_1) ||
             (target_dataslot_write && !target_dataslot_write_1) ||
             (target_dataslot_openfile && !target_dataslot_openfile_1)) begin
@@ -2003,6 +2019,7 @@ end
             target_buffer_param_struct <= cpu_ds_param_sync2;
             target_buffer_resp_struct <= cpu_ds_resp_sync2;
         end
+`endif
     end
 
 // ============================================================
@@ -2117,6 +2134,13 @@ wire save_dt_commit_event = save_dt_commit_sync[1] ^ save_dt_commit_sync[2];
 // arrives — the OS writes the selector registers strictly before the
 // SAVE_DT_SIZE commit write, so all of these are settled long before the
 // commit toggle crosses).
+`ifdef INCLUDE_LEAN_CDC
+// The selector registers of axi_periph_slave are already registers of clk_cpu.
+wire [3:0]  save_dt_slot_latch = cpu_save_dt_slot;
+wire [31:0] save_dt_size_latch = cpu_save_dt_size;
+wire [9:0]  save_dt_word_latch = cpu_save_dt_word;
+wire        save_dt_word_mode_latch = cpu_save_dt_word_mode;
+`else
 reg [3:0]  save_dt_slot_latch;
 reg [31:0] save_dt_size_latch;
 reg [9:0]  save_dt_word_latch;
@@ -2127,6 +2151,7 @@ always @(posedge clk_cpu) begin
     save_dt_word_latch <= cpu_save_dt_word;
     save_dt_word_mode_latch <= cpu_save_dt_word_mode;
 end
+`endif
 
 // CDC the latched values (they're stable for many cycles before commit rises)
 reg [3:0]  save_dt_slot_sync;
@@ -2190,7 +2215,11 @@ always @(posedge clk_cpu) begin
     dt_rtoggle_sync1 <= dt_result_toggle;
     dt_rtoggle_sync2 <= dt_rtoggle_sync1;
 end
+`ifdef INCLUDE_LEAN_CDC
+assign cpu_dt_query_data = dt_result_sync1;   // changes one clock before valid at the latest
+`else
 assign cpu_dt_query_data = dt_result_sync2;
+`endif
 assign cpu_dt_query_valid = (dt_rtoggle_sync2 == cpu_dt_query_toggle);
 
 // Datatable port-A arbiter: CPU reads have priority, then APF port-B writes
@@ -2498,8 +2527,15 @@ assign video_hs = vidout_hs;
         (vrr_vt_clamped < crt_v_total_min) ? crt_v_total_min : vrr_vt_clamped;
 
     // VexiiRiscv CPU system — AXI4 bus routing
+`ifdef INCLUDE_RING_PUSH
+    wire        cpu_ring_push;
+    wire [31:0] cpu_ring_push_data;
+`endif
     cpu_system cpu (
         .clk(clk_cpu),
+`ifdef INCLUDE_RING_PUSH
+        .ring_push(cpu_ring_push), .ring_push_data(cpu_ring_push_data),
+`endif
         .reset_n(reset_n_cpu_core),
         // SDRAM AXI4 master interface
         .m_sdram_arvalid(cpu_m_sdram_arvalid),
@@ -2778,7 +2814,11 @@ assign video_hs = vidout_hs;
         .save_dt_word(cpu_save_dt_word),
         .save_dt_word_mode(cpu_save_dt_word_mode),
         .save_dt_commit(cpu_save_dt_commit),
+`ifdef INCLUDE_LEAN_CDC
+        .app_id(app_id_sync1),      // written once, before the CPU leaves reset
+`else
         .app_id(app_id_sync2),
+`endif
         .analogizer_settings(analogizer_settings_cpu),
         .analogizer_hoffset(signed_hoff_cpu),
         .analogizer_voffset(signed_voff_cpu),
@@ -2809,6 +2849,9 @@ assign video_hs = vidout_hs;
         .snac_pin_in(snac_pin_in),
         .snac_enable(snac_enable),
         // GPU register interface
+`ifdef INCLUDE_RING_PUSH
+        .ring_push(cpu_ring_push), .ring_push_data(cpu_ring_push_data),
+`endif
         .gpu_reg_wr(gpu_reg_wr),
         .gpu_reg_addr(gpu_reg_addr),
         .gpu_reg_wdata(gpu_reg_wdata),
@@ -2823,6 +2866,31 @@ assign video_hs = vidout_hs;
     // DMA engine removed — apps use CPU memcpy instead
 
     // Slave → io_sdram pulse adapter
+`ifdef INCLUDE_SDRAM_FASTCMD
+    // The slave's command outputs are registers: hand them to io_sdram in the
+    // same cycle, once per command.
+    reg sdram_accepted_r;
+    reg sdram_cmd_forwarded;
+    wire sdram_cmd_take = !ram1_word_queue_pending && !sdram_cmd_forwarded && sdram_fast_reset_n &&
+                          (sdram_slave_rd || sdram_slave_wr);
+    always @(*) begin
+        ram1_word_rd           = sdram_cmd_take && sdram_slave_rd;
+        ram1_word_wr           = sdram_cmd_take && sdram_slave_wr;
+        ram1_word_addr         = sdram_slave_addr;
+        ram1_word_data         = sdram_slave_wdata;
+        ram1_word_wstrb        = sdram_slave_wstrb;
+        ram1_word_data_next    = sdram_slave_preload_wdata;
+        ram1_word_wstrb_next   = sdram_slave_preload_wstrb;
+        ram1_word_burst_len    = sdram_slave_burst_len;
+        ram1_word_burst_wr_len = sdram_slave_burst_wr_len;
+    end
+    always @(posedge clk_ram_controller) begin
+        sdram_accepted_r <= sdram_cmd_take;
+        if (!sdram_fast_reset_n)                    sdram_cmd_forwarded <= 0;
+        else if (sdram_cmd_take)                    sdram_cmd_forwarded <= 1;
+        else if (!sdram_slave_rd && !sdram_slave_wr) sdram_cmd_forwarded <= 0;
+    end
+`else
     reg sdram_accepted_r;
     reg sdram_cmd_forwarded;
     always @(posedge clk_ram_controller) begin
@@ -2862,6 +2930,7 @@ assign video_hs = vidout_hs;
             sdram_accepted_r <= 0;
         end
     end
+`endif
 
     // bridge_to_sdram (the direct SD->SDRAM bridge write master) REMOVED — it
     // corrupted the loaded image on silicon and the only SDRAM-dest path is now
@@ -2902,7 +2971,7 @@ assign video_hs = vidout_hs;
         // INCLUDE_SDRAM_WHOLE_BURSTS (os25): drain a GPU burst only once its
         // final beat is queued, instead of splitting 8-beat bursts 2 + 6.
         .GPU_WQ_WHOLE_BURST(`ifdef INCLUDE_SDRAM_WHOLE_BURSTS 1 `else 0 `endif),
-        .GPU_WRITE_QUEUE_DEPTH(`ifdef INCLUDE_GPU_WQ16 16 `else 8 `endif),
+        .GPU_WRITE_QUEUE_DEPTH(`ifdef GPU_WQ_ENTRIES `GPU_WQ_ENTRIES `else `ifdef INCLUDE_GPU_WQ16 16 `else 8 `endif `endif),
 `ifdef INCLUDE_OS30_SDRAM166
         .BUFFERED_SLAVE(1'b1)
 `else
@@ -4175,18 +4244,40 @@ module bridge_cram0_write_fifo #(
     output wire                   full,
     output wire [ADDR_WIDTH:0]    count
 );
+`ifdef INCLUDE_LEAN_QUEUES
+    (* ramstyle = "no_rw_check" *) reg [WIDTH-1:0] mem [0:DEPTH-1];
+`else
     reg [WIDTH-1:0] mem [0:DEPTH-1];
+`endif
     reg [ADDR_WIDTH-1:0] rd_ptr = {ADDR_WIDTH{1'b0}};
     reg [ADDR_WIDTH-1:0] wr_ptr = {ADDR_WIDTH{1'b0}};
     reg [ADDR_WIDTH:0] used = {(ADDR_WIDTH+1){1'b0}};
     localparam [ADDR_WIDTH:0] DEPTH_COUNT = DEPTH;
 
+`ifdef INCLUDE_LEAN_QUEUES
+    // Clocked read of the next head, so the block RAM needs no bypass registers.
+    // A word written to the empty queue is offered one clock later.
+    reg [WIDTH-1:0] head;
+    reg fresh = 1'b0;
+    assign empty = (used == {(ADDR_WIDTH+1){1'b0}}) || fresh;
+    assign full = (used == DEPTH_COUNT);
+    assign count = used;
+    assign dout = head;
+`else
     assign empty = (used == {(ADDR_WIDTH+1){1'b0}});
     assign full = (used == DEPTH_COUNT);
     assign count = used;
     assign dout = mem[rd_ptr];
+`endif
 
     wire pop_ok = pop && !empty;
+`ifdef INCLUDE_LEAN_QUEUES
+    wire [ADDR_WIDTH-1:0] rd_next = rd_ptr + {{(ADDR_WIDTH-1){1'b0}}, pop_ok};
+    always @(posedge clk) begin
+        head  <= mem[rd_next];
+        fresh <= !reset && push && (!full || pop_ok) && (wr_ptr == rd_next);
+    end
+`endif
     wire push_ok = push && (!full || pop_ok);
 
     always @(posedge clk) begin

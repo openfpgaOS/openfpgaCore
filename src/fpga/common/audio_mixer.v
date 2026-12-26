@@ -230,17 +230,36 @@ localparam CPU_FSM_Q_DEPTH  = 64;
 localparam CPU_FSM_Q_ADDR_W = 6;
 localparam CPU_FSM_Q_DATA_W = 28;
 localparam [CPU_FSM_Q_ADDR_W:0] CPU_FSM_Q_COUNT_DEPTH = CPU_FSM_Q_DEPTH;
+`ifdef INCLUDE_LEAN_QUEUES
+(* ramstyle = "no_rw_check" *) reg [CPU_FSM_Q_DATA_W-1:0] cpu_fsm_q_mem [0:CPU_FSM_Q_DEPTH-1];
+`else
 reg [CPU_FSM_Q_DATA_W-1:0] cpu_fsm_q_mem [0:CPU_FSM_Q_DEPTH-1];
+`endif
 reg [CPU_FSM_Q_ADDR_W-1:0] cpu_fsm_q_wr_ptr;
 reg [CPU_FSM_Q_ADDR_W-1:0] cpu_fsm_q_rd_ptr;
 reg [CPU_FSM_Q_ADDR_W:0]   cpu_fsm_q_count;
 
 wire cpu_fsm_q_empty = (cpu_fsm_q_count == {CPU_FSM_Q_ADDR_W+1{1'b0}});
 wire cpu_fsm_q_full  = (cpu_fsm_q_count == CPU_FSM_Q_COUNT_DEPTH);
+`ifdef INCLUDE_LEAN_QUEUES
+reg  cpu_fsm_q_fresh;     // the head was written in the last clock: its read comes next
+wire cpu_fsm_q_drain = (state == S_IDLE) && !cpu_fsm_q_empty && !cpu_fsm_q_fresh;
+`else
 wire cpu_fsm_q_drain = (state == S_IDLE) && !cpu_fsm_q_empty;
+`endif
 assign voice_wr_ready = !cpu_fsm_q_full || cpu_fsm_q_drain;
 wire cpu_fsm_q_push  = cpu_fsm_wr && voice_wr_ready;
+`ifdef INCLUDE_LEAN_QUEUES
+// Clocked read of the next head, so the block RAM needs no bypass registers.
+wire [CPU_FSM_Q_ADDR_W-1:0] cpu_fsm_q_rd_next = cpu_fsm_q_rd_ptr + {{CPU_FSM_Q_ADDR_W-1{1'b0}}, cpu_fsm_q_drain};
+reg  [CPU_FSM_Q_DATA_W-1:0] cpu_fsm_q_front;
+always @(posedge clk) begin
+    cpu_fsm_q_front <= cpu_fsm_q_mem[cpu_fsm_q_rd_next];
+    cpu_fsm_q_fresh <= reset_n && cpu_fsm_q_push && (cpu_fsm_q_wr_ptr == cpu_fsm_q_rd_next);
+end
+`else
 wire [CPU_FSM_Q_DATA_W-1:0] cpu_fsm_q_front = cpu_fsm_q_mem[cpu_fsm_q_rd_ptr];
+`endif
 wire [4:0]  cpu_fsm_commit_voice   = cpu_fsm_q_front[27:23];
 wire        cpu_fsm_commit_is_vol  = cpu_fsm_q_front[22];
 wire [21:0] cpu_fsm_commit_payload = cpu_fsm_q_front[21:0];

@@ -1,0 +1,4 @@
+# Keep the two SDRAM clocks on the global clock lines of the shipped os25 fit (controller clock line 5, chip clock line 8).
+# With the chip clock on lines 4 to 7 and the controller clock on 8 to 11 the SDRAM input loses about 0.7 ns.
+set_location_assignment CLKCTRL_G5 -to "core_top:ic|mf_pllram_95:mp_ram|altera_pll:altera_pll_i|outclk_wire[0]~CLKENA0"
+set_location_assignment CLKCTRL_G8 -to "core_top:ic|mf_pllram_95:mp_ram|altera_pll:altera_pll_i|outclk_wire[1]~CLKENA0"

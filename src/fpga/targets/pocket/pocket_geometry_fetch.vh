@@ -80,7 +80,12 @@ always @* begin
 end
 always @(posedge clk)begin
     output_data<=queue[output_addr[6:0]];
+`ifdef INCLUDE_SHORT_PATHS2
+    // At most 127 of the 128 words are in use, so this slot is free; only write_ptr waits for emit.
+    queue[write_ptr[6:0]]<=word_out;
+`else
     if(emit)queue[write_ptr[6:0]]<=word_out;
+`endif
 end
 always @(posedge clk)begin
     if(!reset_n)begin

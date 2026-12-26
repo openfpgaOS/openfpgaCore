@@ -79,6 +79,9 @@ module gpu_tex_cache #(
     // Port A — texture fetch (existing interface; gpu_core wiring
     // unchanged from the SDP-era cache).
     input  wire         req_valid,
+`ifdef INCLUDE_SHORT_PATHS2
+    input  wire         req_avail,      // req_valid, provided that the outstanding lookup is answered
+`endif
     output wire         req_ready,
     input  wire  [25:0] req_addr,
     input  wire         req_wide,
@@ -340,8 +343,19 @@ wire [B_WORD_BITS-1:0] addr_word_b = req_addr_b[B_LINE_BITS-1:2];
 wire prime_b = state_fillout_prime && lat_port
             && (!req_valid_b || (pipe_b_live && held_valid_b));
 
+`ifdef INCLUDE_SHORT_PATHS2
+// In S_PIPE an enabled read always belongs to a request.  In S_FILL_OUT port A's answer is a register, so the
+// consumer's request does not depend on the tag compare; req_avail says so without the compare in its logic.
+wire read_new_a = state_pipe_ready || req_avail;
+wire [SET_BITS-1:0]    read_set_a  = read_new_a ? addr_set_a  : lat_set;
+wire [WORD_BITS-1:0]   read_word_a = read_new_a ? addr_word_a : lat_word;
+`ifdef VERILATOR
+always @(posedge clk) if (reset_n && !flush_block && ((state_pipe_ready && req_valid && !pipe_miss_a) || (state_fillout_ready && !lat_port)) && read_new_a != req_valid) $display("MISMATCH tex read address");
+`endif
+`else
 wire [SET_BITS-1:0]    read_set_a  = req_valid ? addr_set_a  : lat_set;
 wire [WORD_BITS-1:0]   read_word_a = req_valid ? addr_word_a : lat_word;
+`endif
 wire                   read_en_a   = !flush_block
     && ((state_pipe_ready && req_valid && !pipe_miss_a)
         || (state_fillout_ready && !lat_port));
@@ -378,8 +392,18 @@ wire                   read_en_b   = accept_b || prime_b;
 // to implement OLD_DATA for a collision that cannot occur.
 // With a separate port-B store, a port-B fill writes only that store.
 wire fill_to_b  = SPLIT_B && lat_port;
+`ifdef INCLUDE_DATA_NO_RESET
+wire write_ok = 1'b1;   // S_INIT invalidates every line after a reset
+`elsif INCLUDE_FASTPATH
+wire write_ok = reset_n;
+`endif
+`ifdef INCLUDE_FASTPATH
+wire data_write = write_ok && (state == S_FILL_DATA) && axi_rvalid && !fill_to_b;
+wire tag_write = write_ok && ((state == S_INIT) || (data_write && axi_rlast));
+`else
 wire data_write = reset_n && (state == S_FILL_DATA) && axi_rvalid && !fill_to_b;
 wire tag_write = reset_n && ((state == S_INIT) || (data_write && axi_rlast));
+`endif
 `ifdef POCKET_TEX_TIMING
 // No read can use port A during a fill, including gaps between data
 // beats and fills to the separate B store. Keep AXI valid and store
@@ -493,6 +517,31 @@ wire [7:0] byte_from_fill =
     (lat_addr[1:0] == 2'd2) ? fill_target_word[23:16] : fill_target_word[31:24];
 wire [15:0] hw_from_fill = lat_addr[1] ? fill_target_word[31:16] : fill_target_word[15:0];
 
+`ifdef INCLUDE_SHORT_PATHS
+// The requested bytes are selected when their beat arrives (one LUT: lat_* are stable during a fill).  A port has no
+// pipe hit while its own fill lands, so the registered fill_resp_valid_x can steer the response and the tag compare
+// stays out of the data path.  Without a valid response the data is unowned, as before.
+wire        fill_byte0  = lat_addr[0] && !lat_wide;
+wire [15:0] fill_resp_w = {lat_wide ? (lat_addr[1] ? axi_rdata[31:24] : axi_rdata[15:8]) : 8'b0,
+                           lat_addr[1] ? (fill_byte0 ? axi_rdata[31:24] : axi_rdata[23:16])
+                                       : (fill_byte0 ? axi_rdata[15:8]  : axi_rdata[7:0])};
+reg  [15:0] fill_resp_q;
+always @(posedge clk)
+    if (state == S_FILL_DATA && axi_rvalid && fill_beat == lat_beat) fill_resp_q <= fill_resp_w;
+assign resp_data = fill_resp_valid_a ? fill_resp_q
+                 : (pipe_wide_a ? hw_from_rd_a : {8'b0, byte_from_rd_a});
+wire [15:0] pipe_resp_data_b = fill_resp_valid_b ? fill_resp_q
+                 : (pipe_wide_b ? hw_from_rd_b : {8'b0, byte_from_rd_b});
+`ifdef VERILATOR
+wire [15:0] chk_fill = lat_wide ? hw_from_fill : {8'b0, byte_from_fill};
+wire [15:0] chk_a = pipe_hit_a ? (pipe_wide_a ? hw_from_rd_a : {8'b0, byte_from_rd_a}) : chk_fill;
+wire [15:0] chk_b = pipe_hit_b ? (pipe_wide_b ? hw_from_rd_b : {8'b0, byte_from_rd_b}) : chk_fill;
+always @(posedge clk) if (reset_n) begin
+    if (resp_valid && resp_data != chk_a) $fatal(1, "MISMATCH tex resp a");
+    if (pipe_b_live && (pipe_hit_b || fill_resp_valid_b) && pipe_resp_data_b != chk_b) $fatal(1, "MISMATCH tex resp b");
+end
+`endif
+`else
 assign resp_data   = pipe_hit_a
     ? (pipe_wide_a ? hw_from_rd_a : {8'b0, byte_from_rd_a})
     : (lat_wide    ? hw_from_fill : {8'b0, byte_from_fill});
@@ -501,10 +550,14 @@ assign resp_data   = pipe_hit_a
 wire [15:0] pipe_resp_data_b = pipe_hit_b
     ? (pipe_wide_b ? hw_from_rd_b : {8'b0, byte_from_rd_b})
     : (lat_wide    ? hw_from_fill : {8'b0, byte_from_fill});
+`endif
 assign resp_data_b = held_valid_b ? held_data_b : pipe_resp_data_b;
 
 // ---- Main FSM ----
 always @(posedge clk) begin
+`ifdef INCLUDE_DATA_NO_RESET
+    begin
+`else
     if (!reset_n) begin
         state       <= S_INIT;
         init_counter <= 0;
@@ -532,6 +585,7 @@ always @(posedge clk) begin
         lat_port    <= 0;
         flush_pending <= 1'b0;
     end else begin
+`endif
         // Latch any flush pulse regardless of state.  Cleared when we
         // enter S_INIT below.
         if (flush)
@@ -777,6 +831,23 @@ always @(posedge clk) begin
         default: state <= S_PIPE;
         endcase
     end
+`ifdef INCLUDE_DATA_NO_RESET
+    // Reset last, so it overrides the assignments above.  Control registers only:
+    // data registers are written before they are read.
+    if (!reset_n) begin
+        state       <= S_INIT;
+        init_counter <= 0;
+        pipe_valid_a <= 0;
+        pipe_valid_b <= 0;
+        pipe_b_live  <= 1'b0;
+        held_valid_b <= 1'b0;
+        fill_resp_valid_a <= 0;
+        fill_resp_valid_b <= 0;
+        axi_arvalid <= 0;
+        fill_beat   <= 0;
+        flush_pending <= 1'b0;
+    end
+`endif
 end
 
 endmodule

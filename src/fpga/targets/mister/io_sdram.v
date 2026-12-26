@@ -256,6 +256,12 @@ assign dbg_io = {1'b0, (refresh_pending != 3'd0), state[5:0]};
     reg [31:0] word_data_next_captured;
     reg [3:0]  word_wstrb_next_captured;
     reg [3:0]  word_burst_len_captured;
+`ifdef INCLUDE_LINE_WRAP
+    // CPU data cache line fill: a read with word_burst_wr_len != 0 starts at any
+    // word and wraps in its 16-word line, so it never leaves the open row.
+    reg        word_wrap_captured;
+    reg        rd_wrap;
+`endif
     reg [3:0]  word_burst_wr_len_captured;
     reg [3:0]  wr_burst_remaining;
     // Rolling-preload bookkeeping for native burst writes.  Every native
@@ -695,6 +701,9 @@ always @(posedge controller_clk) begin
             phy_ba <= burst_addr[24:23];
             phy_a[10] <= 1'b0;  // early: next addr-consuming cmd (PRECHG or column) carries A10=0
             length <= burst_len;
+`ifdef INCLUDE_LINE_WRAP
+            rd_wrap <= 1'b0;
+`endif
             word_busy <= 1;
             req_row_hit <= row_open_v[trk(burst_addr[24:23])] &&
                            ((BANK_ROW_TRACK != 0) ||
@@ -722,6 +731,9 @@ always @(posedge controller_clk) begin
             phy_a[10] <= 1'b0;  // early: next addr-consuming cmd carries A10=0
             word_busy <= 1;
             length <= {7'd0, word_burst_len_captured} + 11'd1;
+`ifdef INCLUDE_LINE_WRAP
+            rd_wrap <= word_wrap_captured;
+`endif
 
             req_row_hit <= pending_row_hit;
             req_need_prechg <= pending_need_prechg;
@@ -1161,6 +1173,9 @@ always @(posedge controller_clk) begin
 `endif
 
         length <= length - 1'b1;
+`ifdef INCLUDE_LINE_WRAP
+        if (rd_wrap) addr[4:1] <= addr[4:1] + 4'd1; else
+`endif
         addr <= addr + 2'd2;  // BL=2: skip 2 half-word addresses per READ
 
         // Always go to ST_READ_3 for second BL=2 data beat
@@ -1174,7 +1189,11 @@ always @(posedge controller_clk) begin
             // All READs issued, drain pipeline
             read_newrow <= 0;
             state <= ST_READ_5;
+`ifdef INCLUDE_LINE_WRAP
+        end else if(!rd_wrap && addr[9:0] <= 10'd1) begin
+`else
         end else if(addr[9:0] <= 10'd1) begin
+`endif
             // Near end of row, need to activate next row
             read_newrow <= 1;
             state <= ST_READ_5;
@@ -1351,6 +1370,9 @@ always @(posedge controller_clk) begin
         word_rd_queue <= 1;
         word_addr_captured <= word_addr;
         word_burst_len_captured <= word_burst_len;
+`ifdef INCLUDE_LINE_WRAP
+        word_wrap_captured <= word_burst_wr_len[0];
+`endif
     end
     if(burst_rd) begin
         burst_rd_queue <= 1;

@@ -1077,6 +1077,9 @@ end
 // issue logic (single configuration: pipelined fragment processor is
 // always on).
 wire        tex_req_valid;
+`ifdef INCLUDE_SHORT_PATHS2
+wire        tex_req_avail;              // tex_req_valid, provided that the outstanding lookup is answered
+`endif
 wire [25:0] tex_req_addr;
 wire        tex_req_wide;
 wire        tex_req_ready;
@@ -1109,6 +1112,9 @@ gpu_tex_cache #(
     .flush(tex_flush_req),
     // Port A — texture fetch (existing wiring, unchanged)
     .req_valid(tex_req_valid),
+`ifdef INCLUDE_SHORT_PATHS2
+    .req_avail(tex_req_avail),
+`endif
     .req_ready(tex_req_ready),
     .req_addr(tex_req_addr),
     .req_wide(tex_req_wide),
@@ -4621,9 +4627,16 @@ localparam FBWQ_DEPTH = 16;
 // 0 or 16 — so a same-cycle same-address read-during-write never occurs.
 // Tried M10K for addr/strb to buy os30 LABs: no win (it still failed to fit,
 // and the delta sat inside this design's packing noise), so MLAB stays.
+`ifdef INCLUDE_LEAN_QUEUES
+// The strobes use the spare bits of the address MLABs. The data memory has one
+// clocked read, so its own output register is m_wr_wdata.
+(* ramstyle = "MLAB, no_rw_check" *) reg [GPU_ADDR_W+3:0] fbwq_addr [0:FBWQ_DEPTH-1];
+(* ramstyle = "M10K, no_rw_check" *) reg [31:0] fbwq_data [0:FBWQ_DEPTH-1];
+`else
 (* ramstyle = "MLAB, no_rw_check" *) reg [GPU_ADDR_W-1:0] fbwq_addr [0:FBWQ_DEPTH-1];
 reg [31:0] fbwq_data [0:FBWQ_DEPTH-1];
 (* ramstyle = "MLAB, no_rw_check" *) reg [3:0]  fbwq_strb [0:FBWQ_DEPTH-1];
+`endif
 reg [15:0] fbwq_link_next;
 // Shadow of the most-recently-enqueued entry (== the array slots at
 // fbwq_prev_wr_ptr, which is only ever the last slot written).  The
@@ -4652,8 +4665,15 @@ reg [GPU_ADDR_W-1:0] fbwq_stage_addr;
 reg [31:0] fbwq_stage_data;
 reg [3:0]  fbwq_stage_strb;
 reg        fbwq_stage_link_tail;
+`ifdef INCLUDE_GPU_STALL_REGS
+// Registered with fbwq_count (timing: both start the write-can-issue cone).
+reg        fbwq_empty_r, fbwq_full_r;
+wire       fbwq_empty = fbwq_empty_r;
+wire       fbwq_full  = fbwq_full_r;
+`else
 wire       fbwq_empty = (fbwq_count == 5'd0);
 wire       fbwq_full  = (fbwq_count == 5'd16);
+`endif
 
 // The combiner sits between the two existing registered write skid slots.
 // Its output still traverses the AXI queue: fences wait for real B responses.
@@ -4902,20 +4922,44 @@ end endgenerate
 // coalescing pixels while the SDRAM slave has a short AW/W hiccup.  Keep the
 // outstanding-B cap at 14 to prevent the 4-bit counter from overflowing if
 // SDRAM is slow to drain.
+`ifdef INCLUDE_GPU_STALL_REGS
+// Registered with m_wr_inflight (timing: near-full stalls the whole fragment pipe).
+reg  wr_near_full_r, wr_none_r;
+wire m_wr_inflight_near_full = wr_near_full_r;
+`else
 wire m_wr_inflight_near_full = (m_wr_inflight >= 4'd14);
+`ifdef INCLUDE_FASTPATH
+wire wr_none_r = (m_wr_inflight == 4'b0);
+`endif
+`endif
 
 wire m_wr_chan_busy = m_wr_awvalid || m_wr_wvalid;
 wire fb_write_drain_complete = !z_flush_valid
                              && !z_src_pending_valid
                              && !wc_busy && !fbwq_req_valid && !fbwq_stage_valid && fbwq_empty
+`ifdef INCLUDE_FASTPATH
+                             && wr_none_r && !m_wr_chan_busy;
+`else
                              && (m_wr_inflight == 4'b0) && !m_wr_chan_busy;
+`endif
 `ifdef INCLUDE_GPU_RENDER_CACHE
 assign cache_clear_bypass = cmd_is_clear_rect;
 assign cache_soft_reset   = soft_reset;
 assign cache_tex_flush    = tex_flush_req;
+`ifdef INCLUDE_SHORT_PATHS2
+// The request comes from a register: one cycle later at the start and at the end. memory_barrier_done does not depend on
+// the request: it needs a finished flush, or a cache without lines and without work.
+reg memory_barrier_req_r;
+always @(posedge clk)
+    memory_barrier_req_r <= reset_n && (state == S_EXECUTE)
+        && (cmd_class == CMDCLS_FENCE || cmd_class == CMDCLS_FLIP || cmd_class == CMDCLS_CLEAR_RECT)
+        && fb_write_drain_complete;
+assign memory_barrier_req = memory_barrier_req_r;
+`else
 assign memory_barrier_req = (state == S_EXECUTE)
     && (cmd_class == CMDCLS_FENCE || cmd_class == CMDCLS_FLIP || cmd_class == CMDCLS_CLEAR_RECT)
     && fb_write_drain_complete;
+`endif
 `endif
 
 wire fbwq_output_idle = !m_wr_awvalid && !m_wr_wvalid;
@@ -5011,6 +5055,10 @@ wire fbwq_start_now = !fbwq_empty && fbwq_drain_can_load
 wire fbwq_continue_now = m_wr_wvalid && m_wr_wready && (fbwq_burst_remaining != 4'd0);
 wire fbwq_pop_now = fbwq_start_now || fbwq_continue_now || fbwq_w_chain_start;
 wire [4:0] fbwq_pop_count = fbwq_pop_now ? 5'd1 : 5'd0;
+`ifdef INCLUDE_LEAN_QUEUES
+wire [GPU_ADDR_W+3:0] fbwq_head = fbwq_addr[fbwq_rd_ptr];     // {strobes, address}
+always @(posedge clk) if (fbwq_pop_now) m_wr_wdata <= fbwq_data[fbwq_rd_ptr];
+`endif
 // Push side keys on the REGISTERED count only.  The old `|| fbwq_pop_now`
 // term dragged m_wr_awready/m_wr_wready — the SDRAM arbiter's combinational
 // grant cone, which sees every other master incl. the audio mixer — through
@@ -5080,9 +5128,43 @@ wire fbwq_can_push = !fbwq_req_valid || fbwq_req_to_stage_now || fbwq_swap_now;
 wire fb_write_can_issue = fbwq_can_push;
 wire [3:0] fbwq_prev_wr_ptr = fbwq_wr_ptr - 4'd1;
 wire fbwq_has_tail_after_pop = (fbwq_count > fbwq_pop_count);
+`ifdef INCLUDE_GPU_STALL_REGS
+// The word matches of p3 with the accumulator and with the translucent group
+// are registers, updated wherever one of the compared registers is loaded.
+// The compares then start one cycle earlier (against p2b, the next p3) and the
+// late shift decision only loads them.  When the pipe shifts, a valid opaque
+// p3 has moved into the accumulator and a valid translucent p3 into the group.
+reg  acc_is_p3_r, group_is_p3_r;
+wire p2b_is_p3_w    = (p2b_fb_addr[GPU_ADDR_W-1:2] == p3_fb_addr[GPU_ADDR_W-1:2]);
+wire p2b_is_acc_w   = (p2b_fb_addr[GPU_ADDR_W-1:2] == fb_acc_addr[GPU_ADDR_W-1:2]);
+wire p2b_is_group_w = (p2b_fb_addr[GPU_ADDR_W-1:2] == blend_group_word_addr[GPU_ADDR_W-1:2]);
+wire p3_to_acc_w    = p3_valid && !p3_discard && !p3_flags[SPAN_TRANSLUC];
+wire p3_to_group_w  = p3_valid && !p3_discard &&  p3_flags[SPAN_TRANSLUC];
+wire acc_is_p3_w    = acc_is_p3_r;
+wire group_is_p3_w  = group_is_p3_r;
+`ifdef VERILATOR
+always @(posedge clk) if (reset_n && !soft_reset) begin
+    if (p3_valid && fb_acc_valid && acc_is_p3_r != (fb_acc_addr[GPU_ADDR_W-1:2] == p3_fb_addr[GPU_ADDR_W-1:2]))
+        $fatal(1, "MISMATCH acc_is_p3_r");
+    if (p3_valid && blend_group_active && group_is_p3_r != (blend_group_word_addr[GPU_ADDR_W-1:2] == p3_fb_addr[GPU_ADDR_W-1:2]))
+        $fatal(1, "MISMATCH group_is_p3_r");
+    if (wr_near_full_r != (m_wr_inflight >= 4'd14) || wr_none_r != (m_wr_inflight == 4'd0))
+        $fatal(1, "MISMATCH m_wr_inflight flags");
+    if (fbwq_empty_r != (fbwq_count == 5'd0) || fbwq_full_r != (fbwq_count == 5'd16))
+        $fatal(1, "MISMATCH fbwq_count flags");
+end
+`endif
+`elsif INCLUDE_FASTPATH
+wire acc_is_p3_w   = (fb_acc_addr[GPU_ADDR_W-1:2] == p3_fb_addr[GPU_ADDR_W-1:2]);
+wire group_is_p3_w = (blend_group_word_addr[GPU_ADDR_W-1:2] == p3_fb_addr[GPU_ADDR_W-1:2]);
+`endif
 wire p3_needs_fb_flush = p3_valid && !p3_discard && !p3_flags[SPAN_TRANSLUC]
+`ifdef INCLUDE_FASTPATH
+                       && fb_acc_valid && !acc_is_p3_w;
+`else
                        && fb_acc_valid
                        && (fb_acc_addr[GPU_ADDR_W-1:2] != p3_fb_addr[GPU_ADDR_W-1:2]);
+`endif
 wire fb_write_buffer_stall = p3_needs_fb_flush && !fb_write_can_issue;
 wire [GPU_ADDR_W-1:0] p3_fb_word_addr_w = p3_fb_addr & {{(GPU_ADDR_W-2){1'b1}}, 2'b00};
 
@@ -5260,7 +5342,11 @@ wire [15:0] cbw_p2_dst_w   = p2_fb_addr[1] ? cbw_p2_acc_w[31:16]
 wire cbw_p3_hit_w = (CBW_WORDS > 1) && cbw_valid[cbw_p3_idx]
                  && (cbw_base == p3_fb_addr[GPU_ADDR_W-1:CBW_LOW])
                  && !cbw_snoop_pending;
+`ifdef INCLUDE_FASTPATH
+wire cbw_p3_acc_same_w = fb_acc_valid && acc_is_p3_w;
+`else
 wire cbw_p3_acc_same_w = fb_acc_valid && (fb_acc_addr == p3_fb_word_addr_w);
+`endif
 wire cbw_p3_acc_owned_w = (CBW_WORDS > 1) && cbw_p3_acc_same_w
                       && (p3_fb_addr[1] ? (&fb_acc_mask[3:2]) : (&fb_acc_mask[1:0]));
 wire [31:0] cbw_p3_word_w = cbw_word[cbw_p3_idx];
@@ -5329,8 +5415,12 @@ wire [31:0] p3_fb_lane_data_mask_w = {{8{p3_fb_lane_mask_w[3]}},
                                       {8{p3_fb_lane_mask_w[2]}},
                                       {8{p3_fb_lane_mask_w[1]}},
                                       {8{p3_fb_lane_mask_w[0]}}};
+`ifdef INCLUDE_FASTPATH
+wire        fb_acc_p3_word_match = !fb_acc_valid || acc_is_p3_w;
+`else
 wire        fb_acc_p3_word_match = !fb_acc_valid
                                   || (fb_acc_addr == p3_fb_word_addr_w);
+`endif
 wire        fb_acc_blend_word_match = !fb_acc_valid
                                      || (fb_acc_addr == blend_group_word_addr);
 // Blend-resolved commit: the pixel's lane data is the repacked blend result
@@ -5343,7 +5433,11 @@ wire blend_group_pipe_block = (fbss == FBSS_IDLE)
                            && p3_valid
                            && !p3_discard
                            && (!p3_flags[SPAN_TRANSLUC]
+`ifdef INCLUDE_FASTPATH
+                               || !group_is_p3_w
+`else
                                || (blend_group_word_addr != p3_fb_word_addr_w)
+`endif
                                || (|(blend_group_mask & p3_fb_lane_mask_w)));
 assign fp_pipe_shift_blocked = (p1_valid && !p1_response_ready)
                             || (fbss != FBSS_IDLE)
@@ -5469,6 +5563,9 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
     assign tex_req_valid = (state == S_FRAG_PIPE) && (req_count != 0)
                         && (res_reserved < 3'd4)
                         && (!lookup_pending || tex_resp_valid);
+`ifdef INCLUDE_SHORT_PATHS2
+    assign tex_req_avail = (state == S_FRAG_PIPE) && (req_count != 0) && (res_reserved < 3'd4);
+`endif
     assign {tex_req_addr, tex_req_wide} = req_head;
 
     always @(posedge clk) begin
@@ -5527,6 +5624,9 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
     assign tex_req_valid = (state == S_FRAG_PIPE) && (req_count != 0)
                         && (res_reserved < 3'd4)
                         && (!lookup_pending || tex_resp_valid);
+`ifdef INCLUDE_SHORT_PATHS2
+    assign tex_req_avail = (state == S_FRAG_PIPE) && (req_count != 0) && (res_reserved < 3'd4);
+`endif
     assign {tex_req_addr, tex_req_wide} = req_head[REQ_W-1:TEX_META_W];
 
     always @(posedge clk) begin
@@ -5563,6 +5663,9 @@ end else begin : tex_single
     assign stream_result_valid = 1'b0;
     assign stream_result = 0;
     assign tex_req_valid = (state == S_FRAG_PIPE) && p0_valid && !p1_valid;
+`ifdef INCLUDE_SHORT_PATHS2
+    assign tex_req_avail = tex_req_valid;
+`endif
     assign tex_req_addr = fp_tex_addr_full;
     assign tex_req_wide = sp_truecolor;
 end endgenerate
@@ -6233,6 +6336,9 @@ always @(posedge clk) begin : main_fsm
     z_src_pending_applied = 1'b0;
     acc_drain_done = 1'b0;
 
+`ifdef INCLUDE_DATA_NO_RESET
+    begin
+`else
     if (!reset_n) begin
         state <= S_IDLE;
         ring_rdptr <= 0;
@@ -6242,6 +6348,9 @@ always @(posedge clk) begin : main_fsm
         fbwq_rd_ptr <= 4'b0;
         fbwq_wr_ptr <= 4'b0;
         fbwq_count  <= 5'b0;
+`ifdef INCLUDE_GPU_STALL_REGS
+        fbwq_empty_r <= 1'b1; fbwq_full_r <= 1'b0;
+`endif
         fbwq_aw_ahead_valid <= 1'b0;
         fbwq_aw_ahead_words <= 4'b0;
         fbwq_link_next <= 16'b0;
@@ -6308,6 +6417,9 @@ always @(posedge clk) begin : main_fsm
         geometry_sort_odd <= 1'b0;
         spanprod_compact_direct <= 1'b0;
         m_wr_inflight       <= 4'b0;
+`ifdef INCLUDE_GPU_STALL_REGS
+        wr_near_full_r <= 1'b0; wr_none_r <= 1'b1;
+`endif
         gpu_swap_req        <= 1'b0;
         gpu_swap_idx        <= 2'b0;
         pay_idx <= 0;
@@ -6488,6 +6600,7 @@ always @(posedge clk) begin : main_fsm
         spanprod_subpix_y <= 1'b0;
         st_fb_stride <= 320;
     end else begin
+`endif
         // Ring reset: set the read pointer to the start of ring BRAM.
         if (ring_reset) begin
             ring_rdptr <= 0;
@@ -6496,6 +6609,7 @@ always @(posedge clk) begin : main_fsm
 
         // Soft reset: return FSM to idle, deassert all bus signals
         if (soft_reset) begin
+`ifdef INCLUDE_DATA_NO_RESET
             state        <= S_IDLE;
             ring_rdptr   <= GEOMETRY_WORKER ? 12'd0 : ring_wrptr;
             ring_rd_addr <= GEOMETRY_WORKER ? 12'd0 : ring_wrptr;
@@ -6504,6 +6618,88 @@ always @(posedge clk) begin : main_fsm
             fbwq_rd_ptr  <= 4'b0;
             fbwq_wr_ptr  <= 4'b0;
             fbwq_count   <= 5'b0;
+`ifdef INCLUDE_GPU_STALL_REGS
+            fbwq_empty_r <= 1'b1; fbwq_full_r <= 1'b0;
+`endif
+            fbwq_aw_ahead_valid <= 1'b0;
+            fbwq_link_next <= 16'b0;
+            fbwq_burst_remaining <= 4'b0;
+            fbwq_req_valid <= 1'b0;
+            fbwq_stage_valid <= 1'b0;
+            fbwq_stage_link_tail <= 1'b0;
+            fb_acc_valid <= 0;
+            fb_acc_mask  <= 0;
+            z_acc_valid <= 1'b0;
+            z_acc_mask  <= 4'b0;
+            z_flush_valid <= 1'b0;
+            z_src_pending_valid <= 1'b0;
+            p0a_valid <= 1'b0;
+            p0_valid <= 1'b0;
+            p1_valid <= 1'b0;
+            p1_tex_ready <= 1'b0;
+            p2_valid <= 1'b0;
+            p2b_valid <= 1'b0;
+            p3_valid <= 1'b0;
+            p3_z_test <= 1'b0;
+            p3_z_write <= 1'b0;
+            sp_fastpath <= 1'b0;
+            prep_st <= PREP_IDLE;
+            sp_z_write_enable <= 1'b0;
+            sp_z_test_enable <= 1'b0;
+            sp_zinv_step_zero <= 1'b1;
+            sp_persp_q29_mode <= 1'b0;
+            sp_q29_z_enable <= 1'b0;
+            sp_z_value <= 32'sd0;
+            sp_z_value_step <= 32'sd0;
+            fbss         <= FBSS_IDLE;
+            ztest_acc_from_read <= 1'b0;
+            blend_arvalid <= 1'b0;
+            blend_arlen_r <= 2'd0;
+            zw_valid      <= 4'b0;
+            zw_fill_beat  <= 2'd0;
+            zw_fill_active <= 1'b0;
+            zw_fill_killed <= 0;
+            zw_snoop_pending <= 1'b0;
+            cbw_valid     <= 4'b0;
+            cbw_fill_beat <= 2'd0;
+            cbw_snoop_pending <= 1'b0;
+            blend_group_active <= 1'b0;
+            blend_group_mask <= 4'b0;
+            spanprod_active <= 1'b0;
+            spanprod_compact_direct <= 1'b0;
+            spanprod_direct_affine <= 1'b0;
+            cmd_is_draw_column_list <= 1'b0;
+            cmd_is_draw_param_tri <= 1'b0;
+            cmd_is_draw_vert_tri <= 1'b0;
+            cmd_is_draw_vert_tri_rgb <= 1'b0;
+            cmd_is_draw_param_tri_recs <= 1'b0;
+            cmd_is_draw_xform_tri <= 1'b0;
+            cmd_is_draw_xform_tri_rgb <= 1'b0;
+            cmd_is_draw_clip_tri <= 1'b0;
+            cmd_is_draw_indexed_tri <= 1'b0;
+            tri_state_valid <= 1'b0;
+            tri_start <= 1'b0;
+            tri_fill_idx <= 3'd0;
+            spanprod_q29_attr_shift <= 5'd0;
+            m_wr_inflight <= 4'b0;
+`ifdef INCLUDE_GPU_STALL_REGS
+            wr_near_full_r <= 1'b0; wr_none_r <= 1'b1;
+`endif
+            gpu_swap_req <= 1'b0;
+            transluc_lookup_fire <= 1'b0;
+            cmap_pending_valid <= 1'b0;
+`else
+            state        <= S_IDLE;
+            ring_rdptr   <= GEOMETRY_WORKER ? 12'd0 : ring_wrptr;
+            ring_rd_addr <= GEOMETRY_WORKER ? 12'd0 : ring_wrptr;
+            m_wr_awvalid <= 0;
+            m_wr_wvalid  <= 0;
+            fbwq_rd_ptr  <= 4'b0;
+            fbwq_wr_ptr  <= 4'b0;
+            fbwq_count   <= 5'b0;
+`ifdef INCLUDE_GPU_STALL_REGS
+            fbwq_empty_r <= 1'b1; fbwq_full_r <= 1'b0;
+`endif
             fbwq_aw_ahead_valid <= 1'b0;
             fbwq_aw_ahead_words <= 4'b0;
             fbwq_link_next <= 16'b0;
@@ -6583,12 +6779,16 @@ always @(posedge clk) begin : main_fsm
             spanprod_q29_attr_shift <= 5'd0;
 
             m_wr_inflight <= 4'b0;
+`ifdef INCLUDE_GPU_STALL_REGS
+            wr_near_full_r <= 1'b0; wr_none_r <= 1'b1;
+`endif
             gpu_swap_req <= 1'b0;
             transluc_lookup_fire <= 1'b0;
 
             cmap_pending_valid <= 1'b0;
             cmap_pending_addr <= 26'b0;
             cmap_pending_off  <= 18'b0;
+`endif
         end else begin
             // ------------------------------------------------------------
             // Always-on housekeeping (runs every non-reset cycle).
@@ -6640,6 +6840,13 @@ always @(posedge clk) begin : main_fsm
                 2'b01: m_wr_inflight <= m_wr_inflight - 4'd1;
                 default: ;
             endcase
+`ifdef INCLUDE_GPU_STALL_REGS
+            case ({m_wr_awvalid && m_wr_awready, m_wr_bvalid})
+                2'b10: begin wr_near_full_r <= (m_wr_inflight >= 4'd13); wr_none_r <= 1'b0; end
+                2'b01: begin wr_near_full_r <= (m_wr_inflight == 4'd15); wr_none_r <= (m_wr_inflight == 4'd1); end
+                default: ;
+            endcase
+`endif
             // Clear accepted AW/W beats globally so the write channel drains
             // independently from the producer FSM.
             if (m_wr_awvalid && m_wr_awready)
@@ -9329,6 +9536,10 @@ always @(posedge clk) begin : main_fsm
                                 ? {8'b0, cmap_rd_data} : p2b_color;
                 p3_flags     <= p2b_flags;
                 p3_fb_addr   <= p2b_fb_addr;
+`ifdef INCLUDE_GPU_STALL_REGS
+                acc_is_p3_r   <= p3_to_acc_w   ? p2b_is_p3_w : p2b_is_acc_w;
+                group_is_p3_r <= p3_to_group_w ? p2b_is_p3_w : p2b_is_group_w;
+`endif
 `ifdef INCLUDE_GPU_SELECTIVE_READ_WAIT
                 p3_fb_srw_tag <= srw_tag(p2b_fb_addr);
                 p3_z_srw_tag  <= srw_tag(p2b_z_addr);
@@ -9749,7 +9960,11 @@ always @(posedge clk) begin : main_fsm
                             blend_group_mask      <= p3_fb_lane_mask_w;
                             blend_group_src_data  <= p3_fb_lane_data_w;
                             p3_consumed = 1'b1;
+`ifdef INCLUDE_FASTPATH
+                        end else if (group_is_p3_w
+`else
                         end else if (blend_group_word_addr == p3_fb_word_addr_w
+`endif
                                   && !(|(blend_group_mask & p3_fb_lane_mask_w))) begin
                             blend_group_mask <= blend_group_mask | p3_fb_lane_mask_w;
                             blend_group_src_data <= blend_group_src_data
@@ -10179,6 +10394,9 @@ always @(posedge clk) begin : main_fsm
 
                             fb_acc_valid <= 1'b1;
                             fb_acc_addr  <= blend_group_word_addr;
+`ifdef INCLUDE_GPU_STALL_REGS
+                            acc_is_p3_r  <= group_is_p3_r;
+`endif
                             fb_acc_data  <= blend_result_word;
                             fb_acc_mask  <= blend_group_mask;
                             blend_group_active <= 1'b0;
@@ -10188,6 +10406,9 @@ always @(posedge clk) begin : main_fsm
                     end else begin
                         fb_acc_valid <= 1'b1;
                         fb_acc_addr  <= blend_group_word_addr;
+`ifdef INCLUDE_GPU_STALL_REGS
+                        acc_is_p3_r  <= group_is_p3_r;
+`endif
                         fb_acc_data  <= blend_result_word;
                         fb_acc_mask  <= (fb_acc_valid && fb_acc_addr == blend_group_word_addr)
                                       ? (fb_acc_mask | blend_group_mask)
@@ -11159,18 +11380,30 @@ always @(posedge clk) begin : main_fsm
             // --------------------------------------------------------
             if (fbwq_start_now) begin
                 m_wr_awvalid <= 1'b1;
+`ifdef INCLUDE_LEAN_QUEUES
+                m_wr_awaddr  <= {{(32-GPU_ADDR_W){1'b0}}, fbwq_head[GPU_ADDR_W-1:0]};
+`else
                 m_wr_awaddr  <= {{(32-GPU_ADDR_W){1'b0}}, fbwq_addr[fbwq_rd_ptr]};
+`endif
                 m_wr_awlen   <= {4'b0, fbwq_start_burst_words - 4'd1};
                 m_wr_wvalid  <= 1'b1;
+`ifdef INCLUDE_LEAN_QUEUES
+                m_wr_wstrb   <= fbwq_head[GPU_ADDR_W+:4];
+`else
                 m_wr_wdata   <= fbwq_data[fbwq_rd_ptr];
                 m_wr_wstrb   <= fbwq_strb[fbwq_rd_ptr];
+`endif
                 m_wr_wlast   <= (fbwq_start_burst_words == 4'd1);
                 fbwq_rd_ptr  <= fbwq_rd_ptr + 1'b1;
                 fbwq_burst_remaining <= fbwq_start_burst_words - 4'd1;
             end else if (fbwq_continue_now) begin
                 m_wr_wvalid  <= 1'b1;
+`ifdef INCLUDE_LEAN_QUEUES
+                m_wr_wstrb   <= fbwq_head[GPU_ADDR_W+:4];
+`else
                 m_wr_wdata   <= fbwq_data[fbwq_rd_ptr];
                 m_wr_wstrb   <= fbwq_strb[fbwq_rd_ptr];
+`endif
                 m_wr_wlast   <= (fbwq_burst_remaining == 4'd1);
                 fbwq_rd_ptr  <= fbwq_rd_ptr + 1'b1;
                 fbwq_burst_remaining <= fbwq_burst_remaining - 4'd1;
@@ -11178,8 +11411,12 @@ always @(posedge clk) begin : main_fsm
                 // First W beat of the pre-announced (AW-ahead) burst —
                 // back-to-back with the previous burst's last beat.
                 m_wr_wvalid  <= 1'b1;
+`ifdef INCLUDE_LEAN_QUEUES
+                m_wr_wstrb   <= fbwq_head[GPU_ADDR_W+:4];
+`else
                 m_wr_wdata   <= fbwq_data[fbwq_rd_ptr];
                 m_wr_wstrb   <= fbwq_strb[fbwq_rd_ptr];
+`endif
                 m_wr_wlast   <= (fbwq_aw_ahead_words == 4'd1);
                 fbwq_rd_ptr  <= fbwq_rd_ptr + 1'b1;
                 fbwq_burst_remaining <= fbwq_aw_ahead_words - 4'd1;
@@ -11194,7 +11431,11 @@ always @(posedge clk) begin : main_fsm
                 // are mutually exclusive: start requires the W channel
                 // idle, this requires it busy).
                 m_wr_awvalid <= 1'b1;
+`ifdef INCLUDE_LEAN_QUEUES
+                m_wr_awaddr  <= {{(32-GPU_ADDR_W){1'b0}}, fbwq_head[GPU_ADDR_W-1:0]};
+`else
                 m_wr_awaddr  <= {{(32-GPU_ADDR_W){1'b0}}, fbwq_addr[fbwq_rd_ptr]};
+`endif
                 m_wr_awlen   <= {4'b0, fbwq_start_burst_words - 4'd1};
                 fbwq_aw_ahead_valid <= 1'b1;
                 fbwq_aw_ahead_words <= fbwq_start_burst_words;
@@ -11207,9 +11448,14 @@ always @(posedge clk) begin : main_fsm
                 // on the swap condition (req links the array tail); the
                 // staged entry's own link is re-derived against its NEW
                 // predecessor — req's entry, the new tail.
+`ifdef INCLUDE_LEAN_QUEUES
+                fbwq_addr[fbwq_wr_ptr] <= {fbwq_req_strb,fbwq_req_addr};
+                fbwq_data[fbwq_wr_ptr] <= fbwq_req_data;
+`else
                 fbwq_addr[fbwq_wr_ptr] <= fbwq_req_addr;
                 fbwq_data[fbwq_wr_ptr] <= fbwq_req_data;
                 fbwq_strb[fbwq_wr_ptr] <= fbwq_req_strb;
+`endif
                 fbwq_tail_addr         <= fbwq_req_addr;
                 fbwq_tail_strb         <= fbwq_req_strb;
                 fbwq_link_next[fbwq_wr_ptr] <= 1'b0;
@@ -11218,9 +11464,14 @@ always @(posedge clk) begin : main_fsm
                 fbwq_wr_ptr            <= fbwq_wr_ptr + 1'b1;
                 fbwq_stage_link_tail   <= fbwq_stage_links_req_w;
             end else if (fbwq_stage_drain_now) begin
+`ifdef INCLUDE_LEAN_QUEUES
+                fbwq_addr[fbwq_wr_ptr] <= {fbwq_stage_strb,fbwq_stage_addr};
+                fbwq_data[fbwq_wr_ptr] <= fbwq_stage_data;
+`else
                 fbwq_addr[fbwq_wr_ptr] <= fbwq_stage_addr;
                 fbwq_data[fbwq_wr_ptr] <= fbwq_stage_data;
                 fbwq_strb[fbwq_wr_ptr] <= fbwq_stage_strb;
+`endif
                 fbwq_tail_addr         <= fbwq_stage_addr;
                 fbwq_tail_strb         <= fbwq_stage_strb;
                 fbwq_link_next[fbwq_wr_ptr] <= 1'b0;
@@ -11261,6 +11512,14 @@ always @(posedge clk) begin : main_fsm
             fbwq_count <= fbwq_count
                         + ((fbwq_stage_drain_now || fbwq_swap_now) ? 5'd1 : 5'd0)
                         - fbwq_pop_count;
+`ifdef INCLUDE_GPU_STALL_REGS
+            if ((fbwq_stage_drain_now || fbwq_swap_now) && !fbwq_pop_now) begin
+                fbwq_empty_r <= 1'b0; fbwq_full_r <= (fbwq_count == 5'd15);
+            end
+            if (fbwq_pop_now && !(fbwq_stage_drain_now || fbwq_swap_now)) begin
+                fbwq_empty_r <= (fbwq_count == 5'd1); fbwq_full_r <= 1'b0;
+            end
+`endif
 
             // Free-running z-step operand capture for the span EMIT's Q29
             // restore (see q29_zstep_op_r declaration for the timing story).
@@ -11329,6 +11588,144 @@ always @(posedge clk) begin : main_fsm
         spanprod_direct_sstep[spanprod_direct_sstep_wa] <= spanprod_direct_sstep_wd;
     if (spanprod_direct_tstep_we)
         spanprod_direct_tstep[spanprod_direct_tstep_wa] <= spanprod_direct_tstep_wd;
+`ifdef INCLUDE_DATA_NO_RESET
+    // Reset last, so it overrides the assignments above.  Control registers only:
+    // data registers are written before they are read.
+    if (!reset_n) begin
+        state <= S_IDLE;
+        ring_rdptr <= 0;
+        ring_rd_addr <= 0;
+        m_wr_awvalid <= 0;
+        m_wr_wvalid <= 0;
+        fbwq_rd_ptr <= 4'b0;
+        fbwq_wr_ptr <= 4'b0;
+        fbwq_count  <= 5'b0;
+`ifdef INCLUDE_GPU_STALL_REGS
+        fbwq_empty_r <= 1'b1; fbwq_full_r <= 1'b0;
+`endif
+        fbwq_aw_ahead_valid <= 1'b0;
+        fbwq_link_next <= 16'b0;
+        fbwq_burst_remaining <= 4'b0;
+        fbwq_req_valid <= 1'b0;
+        fbwq_stage_valid <= 1'b0;
+        fbwq_stage_link_tail <= 1'b0;
+        fb_acc_valid <= 0;
+        fb_acc_mask <= 0;
+        z_acc_valid <= 0;
+        z_acc_mask <= 0;
+        z_flush_valid <= 1'b0;
+        z_src_pending_valid <= 1'b0;
+        fence_reached <= 0;
+        cmd_type <= 0;
+        cmd_payload_words <= 0;
+        cmd_is_fence <= 0;
+        cmd_is_clear_rect <= 0;
+        cmd_is_draw_param_span_list <= 0;
+        cmd_is_draw_column_list <= 0;
+        cmd_is_draw_param_tri <= 0;
+        cmd_is_draw_vert_tri <= 0;
+        cmd_is_draw_vert_tri_rgb <= 0;
+        cmd_is_draw_param_tri_recs <= 0;
+        cmd_is_draw_xform_tri <= 0;
+        cmd_is_draw_xform_tri_rgb <= 0;
+        cmd_is_draw_clip_tri <= 0;
+        cmd_is_draw_indexed_tri <= 0;
+        xf_to_cache <= 1'b0;
+        xf_lit <= 1'b0;
+        g_zwarm <= 2'd0;
+        tri_state_valid <= 1'b0;
+        tri_start <= 1'b0;
+        tri_fill_idx <= 3'd0;
+        cmd_is_flip <= 0;
+        cmd_class <= CMDCLS_NONE;
+        geometry_cull <= 2'b00;
+        geometry_sort_odd <= 1'b0;
+        spanprod_compact_direct <= 1'b0;
+        m_wr_inflight       <= 4'b0;
+`ifdef INCLUDE_GPU_STALL_REGS
+        wr_near_full_r <= 1'b0; wr_none_r <= 1'b1;
+`endif
+        gpu_swap_req        <= 1'b0;
+        gpu_swap_idx        <= 2'b0;
+        pay_idx <= 0;
+        pay_remaining <= 0;
+        p0a_valid <= 0;
+        sp_rgb <= 0;
+        p0_valid <= 0;
+        p1_valid <= 0;
+        p1_tex_ready <= 1'b0;
+        p2_valid <= 0;
+        p2b_valid <= 0;
+        p3_valid <= 0;
+        p3_z_test <= 0; p3_z_write <= 0;
+        transluc_lookup_fire <= 1'b0;
+        cmap_pending_valid <= 1'b0;
+        fbss <= FBSS_IDLE;
+        ztest_acc_from_read <= 1'b0;
+        blend_arvalid    <= 0;
+        blend_arlen_r    <= 2'd0;
+        zw_valid         <= 4'b0;
+        zw_fill_beat     <= 2'd0;
+        zw_fill_active   <= 1'b0;
+        zw_fill_killed   <= 0;
+        zw_snoop_pending <= 1'b0;
+        cbw_valid        <= 4'b0;
+        cbw_fill_beat    <= 2'd0;
+        cbw_snoop_pending <= 1'b0;
+        blend_group_active <= 0;
+        blend_group_mask <= 0;
+        blend_lane_iter <= 0;
+        blend_lut_lane <= 0;
+        blend_p3_match_r <= 0;
+        src_done <= 0;
+        sp_fastpath <= 1'b0;
+        prep_st <= PREP_IDLE;
+        sp_clamp_enable <= 2'b00;
+        sp_z_write_enable <= 1'b0;
+        sp_z_test_enable <= 1'b0;
+        sp_persp_q29_mode <= 1'b0;
+        sp_q29_z_enable <= 1'b0;
+        sp_z_value <= 32'sd0;
+        sp_z_value_step <= 32'sd0;
+        spanprod_active <= 0;
+        spanprod_compact_direct <= 1'b0;
+        spanprod_direct_affine <= 1'b0;
+        spanprod_idx <= 0;
+        spanprod_record_count <= 0;
+        spanprod_records_left <= 0;
+        spanprod_calc_step <= 0;
+        spanprod_launch_step <= 3'd7;
+        spanprod_q29_attr_shift <= 5'd0;
+        spanprod_header_supported <= 1'b0;
+        spanprod_cnt_valid    <= 4'b0000;
+        spanprod_cmap_valid   <= 4'b0000;
+          sp_zinv_step_zero <= 1'b1;
+        persp_active <= 0;
+        sp_seg_left <= 0;
+        persp_seg_a_ready <= 0;
+        persp_prev_valid <= 0;
+        sp_scc <= 0; sp_tcc <= 0;
+        persp_first_done <= 0;
+        persp_pend_scc <= 0; persp_pend_tcc <= 0;
+        persp_seg_b_ready <= 0;
+        persp_swap_pending <= 1'b0;
+        persp_pss <= PSS_IDLE;
+        persp_pass <= PSS_PASS_ANCHOR;
+        pss_constz_go_r <= 1'b0;
+        pss_zinv_prev_negative <= 0;
+        pss_zinv_prev_nonzero <= 0;
+        pss_slope_divisor <= 5'd16;
+        pss_slope_s_neg <= 1'b0;
+        pss_slope_t_neg <= 1'b0;
+        pss_slope_s_corr <= 1'b0;
+        pss_slope_t_corr <= 1'b0;
+        pss_tail_advance <= 5'd0;
+        sp_tex_w_octave <= 16'h0000; sp_tex_h_octave <= 16'h0000;
+        sp_cd_combine <= 1'b0; spanprod_cd_combine <= 1'b0;
+        spanprod_subpix_y <= 1'b0;
+        st_fb_stride <= 320;
+    end
+`endif
 end
 
 // Colormap BRAM initialises to zero in Cyclone V M10K.

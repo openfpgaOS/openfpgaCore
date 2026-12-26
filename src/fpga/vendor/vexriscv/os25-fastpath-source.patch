@@ -1,0 +1,643 @@
+--- a/src/main/scala/vexiiriscv/Param.scala
++++ b/src/main/scala/vexiiriscv/Param.scala
+@@ -173,6 +173,8 @@
+   var lsuL1WritebackCount = 1
+   var lsuL1Coherency = false
+   var lsuL1TagsReadAsync = false
++  var lsuL1EarlyRestart = false
++  var lsuL1CriticalWordFirst = false
+   var lsuL1BankReadAt = 0
+   var lsuL1WayReadAt = 0
+   var lsuL1HitsAt = 1
+@@ -191,6 +193,11 @@
+   var fetchForkAt = 0
+   var btbSets = 512
+   var btbHashWidth = 16
++  var btbTargetWidth = 0
++  var btbWriteNoHalt = false
++  var rasRepair = true
++  var pathHistory = 0
++  var gshareHistoryWidth = 12
+   var embeddedJtagTap = false
+   var embeddedJtagInstruction = false
+   var embeddedJtagCd: ClockDomain = null
+@@ -688,6 +695,11 @@
+     opt[Unit]("without-late-alu") action { (v, c) => withLateAlu = false; storeRs2Late = false }
+     opt[Int]("btb-sets") action { (v, c) => btbSets = v }
+     opt[Int]("btb-hash-width") action { (v, c) => btbHashWidth = v }
++    opt[Int]("btb-target-width") action { (v, c) => btbTargetWidth = v }
++    opt[Unit]("btb-write-no-halt") action { (v, c) => btbWriteNoHalt = true }
++    opt[Unit]("ras-repair") action { (v, c) => rasRepair = true }
++    opt[Int]("path-history") action { (v, c) => pathHistory = v }
++    opt[Int]("gshare-history-width") action { (v, c) => gshareHistoryWidth = v }
+     opt[Unit]("regfile-async") action { (v, c) => regFileSync = false }
+     opt[Unit]("regfile-sync") action { (v, c) => regFileSync = true }
+     opt[Unit]("regfile-dual-ports") action { (v, c) => regFileDualPortRam = true }
+@@ -725,6 +737,8 @@
+     opt[Int]("lsu-l1-store-buffer-slots") action { (v, c) => lsuStoreBufferSlots = v }
+     opt[Int]("lsu-l1-store-buffer-ops") action { (v, c) => lsuStoreBufferOps = v }
+     opt[Unit]("lsu-l1-tags-read-async") action { (v, c) =>  lsuL1TagsReadAsync = true }
++    opt[Unit]("lsu-l1-early-restart") action { (v, c) => lsuL1EarlyRestart = true }
++    opt[Unit]("lsu-l1-critical-word-first") action { (v, c) => lsuL1EarlyRestart = true; lsuL1CriticalWordFirst = true }
+     opt[Int]("lsu-l1-bank-read-at") action { (v, c) => lsuL1BankReadAt = v }
+     opt[Int]("lsu-l1-way-read-at") action { (v, c) => lsuL1WayReadAt = v }
+     opt[Int]("lsu-l1-hits-at") action { (v, c) => lsuL1HitsAt = v }
+@@ -838,13 +852,17 @@
+         readAt = 0,
+         hitAt = 1+relaxedBtbHit.toInt,
+         jumpAt = 1+relaxedBtb.toInt,
+-        bootMemClear = bootMemClear
++        bootMemClear = bootMemClear,
++        targetWidth = btbTargetWidth,
++        writeNoHalt = btbWriteNoHalt,
++        withRasRepairOption = rasRepair
+       )
+     }
+     if(withGShare) {
+       plugins += new prediction.GSharePlugin (
+         memBytes = gshareBytes,
+-        historyWidth = 12,
++        historyWidth = gshareHistoryWidth,
++        pathShift = pathHistory,
+         readAt = gshareReadAt,
+         bootMemClear = bootMemClear,
+         banksCount = gshareBanks
+@@ -1082,7 +1100,9 @@
+         withCoherency  = lsuL1Coherency,
+         withCbm        = withRvcbm && !withRvcbmLlc,
+         bootMemClear = bootMemClear,
+-        tagsReadAsync  = lsuL1TagsReadAsync
++        tagsReadAsync  = lsuL1TagsReadAsync,
++        earlyRestart   = lsuL1EarlyRestart,
++        criticalWordFirst = lsuL1CriticalWordFirst
+       )
+ 
+       lsuHardwarePrefetch match {
+@@ -1118,6 +1138,7 @@
+             case "" => default
+             case "bitpasta" => pasta
+             case "vexii" => vexii
++            case "early" => (width: Int, radix: Int, area: Boolean) => new DivRadix(width, radix, early = true)
+           }
+         }
+       )
+--- a/src/main/scala/vexiiriscv/decode/AlignerPlugin.scala
++++ b/src/main/scala/vexiiriscv/decode/AlignerPlugin.scala
+@@ -79,10 +79,10 @@
+ 
+ 
+     firstSliceData += Fetch.ID
+-    lastSliceData += Prediction.BRANCH_HISTORY
++    // Path history : both fetch words of an instruction have the same one, unless a prediction cut the instruction (ALIGN_REDO), then the first is right
++    (if(Prediction.withPath) firstSliceData else lastSliceData) += Prediction.BRANCH_HISTORY
++    if(withBtb && !Prediction.withPath) lastSliceData ++= List(Prediction.WORD_SLICES_BRANCH, Prediction.WORD_SLICES_TAKEN)
+     if(withBtb) lastSliceData ++= List(
+-      Prediction.WORD_SLICES_BRANCH,
+-      Prediction.WORD_SLICES_TAKEN,
+       Prediction.WORD_JUMP_PC,
+       Prediction.WORD_JUMPED,
+       Prediction.WORD_JUMP_SLICE
+@@ -213,8 +213,8 @@
+           lane.up(Prediction.ALIGNED_JUMPED) := lane.up(Prediction.WORD_JUMPED) && didPrediction
+           lane.up(Prediction.ALIGNED_JUMPED_PC) := lane.up(Prediction.WORD_JUMP_PC)
+ //          lane.up(lane.LANE_SEL) clearWhen(lane.up(Prediction.WORD_JUMPED) && afterPrediction)
+-          lane.up(Prediction.ALIGNED_SLICES_BRANCH) := lane.up(Prediction.WORD_SLICES_BRANCH)
+-          lane.up(Prediction.ALIGNED_SLICES_TAKEN) := lane.up(Prediction.WORD_SLICES_TAKEN)
++          if(!Prediction.withPath) lane.up(Prediction.ALIGNED_SLICES_BRANCH) := lane.up(Prediction.WORD_SLICES_BRANCH)
++          if(!Prediction.withPath) lane.up(Prediction.ALIGNED_SLICES_TAKEN) := lane.up(Prediction.WORD_SLICES_TAKEN)
+           lane.up(Prediction.ALIGN_REDO) := extractor.redo
+         }
+       }
+--- a/src/main/scala/vexiiriscv/execute/BranchPlugin.scala
++++ b/src/main/scala/vexiiriscv/execute/BranchPlugin.scala
+@@ -212,16 +212,17 @@
+         val slice = PC(Fetch.SLICE_RANGE.get)
+         var shifter = CombInit(apply(Prediction.BRANCH_HISTORY))
+         // Apply the history changes of all the previous instruction slices
+-        for (sliceId <- 0 until Fetch.SLICE_COUNT - 1) {
++        if(!Prediction.withPath) for (sliceId <- 0 until Fetch.SLICE_COUNT - 1) {
+           when(slice < sliceId && Prediction.ALIGNED_SLICES_BRANCH(sliceId)) {
+             shifter \= (shifter ## Prediction.ALIGNED_SLICES_TAKEN(sliceId)).dropHigh(1)
+           }
+         }
+         // Apply the history changes for the current instruction
+-        when(BRANCH_CTRL === BranchCtrlEnum.B) {
++        if(!Prediction.withPath) when(BRANCH_CTRL === BranchCtrlEnum.B) {
+           shifter \= (shifter ## COND).dropHigh(1)
+         }
+-        next := shifter
++        // With path history, only a taken jump changes it, exactly as the BtbPlugin does it
++        next := (if(Prediction.withPath) COND.mux(Prediction.nextPath(Prediction.BRANCH_HISTORY, PC_LAST_SLICE), apply(Prediction.BRANCH_HISTORY)) else shifter)
+         fetched := Prediction.BRANCH_HISTORY
+       }
+ 
+--- a/src/main/scala/vexiiriscv/execute/lsu/LsuL1Bus.scala
++++ b/src/main/scala/vexiiriscv/execute/lsu/LsuL1Bus.scala
+@@ -72,17 +72,17 @@
+     //READ
+     axi.ar.valid := read.cmd.valid
+     axi.ar.addr  := read.cmd.address
+-    axi.ar.id    := read.cmd.id
++    axi.ar.id    := read.cmd.id.resized
+     axi.ar.cache := B"1111"
+     axi.ar.prot  := B"010"
+     axi.ar.len   := p.lineSize*8/p.dataWidth-1
+     axi.ar.size  := log2Up(p.dataWidth/8)
+-    axi.ar.setBurstINCR()
++    if(p.withWrap) axi.ar.setBurstWRAP() else axi.ar.setBurstINCR()
+     read.cmd.ready := axi.ar.ready
+ 
+     read.rsp.valid := axi.r.valid
+     read.rsp.data  := axi.r.data
+-    read.rsp.id    := axi.r.id
++    read.rsp.id    := axi.r.id.resized
+     read.rsp.error := !axi.r.isOKAY()
+     axi.r.ready    := (if(p.withReducedBandwidth) read.rsp.ready else True)
+ 
+@@ -92,7 +92,7 @@
+     val aw = awFiltred.stage()
+     axi.aw.valid := aw.valid
+     axi.aw.addr  := aw.address
+-    axi.aw.id    := aw.id
++    axi.aw.id    := aw.id.resized
+     axi.aw.cache := B"1111"
+     axi.aw.prot  := B"010"
+     axi.aw.len   := p.lineSize*8/p.dataWidth-1
+@@ -108,7 +108,7 @@
+     w.ready := axi.w.ready
+ 
+     write.rsp.valid :=  axi.b.valid
+-    write.rsp.id    :=  axi.b.id
++    write.rsp.id    :=  axi.b.id.resized
+     write.rsp.error := !axi.b.isOKAY()
+     axi.b.ready     :=  True
+   }.axi
+@@ -388,7 +388,8 @@
+                                 ackIdWidth : Int,
+                                 lineSize: Int,
+                                 withReducedBandwidth : Boolean,
+-                                withCoherency : Boolean){
++                                withCoherency : Boolean,
++                                withWrap : Boolean = false){ // read.cmd.address is the word to send first, the line wraps
+ 
+   val readIdWidth = log2Up(readIdCount)
+   val writeIdWidth = log2Up(writeIdCount)
+--- a/src/main/scala/vexiiriscv/execute/lsu/LsuL1Plugin.scala
++++ b/src/main/scala/vexiiriscv/execute/lsu/LsuL1Plugin.scala
+@@ -36,6 +36,8 @@
+   val REFILL_HIT = Payload(Bool()) // A ongoing refill is on the same cache set (this is just an optional detail, HAZARD is already set)
+   val WAIT_REFILL = Payload(cloneOf(REFILL_BUSY.get)) // Specifies which refill should be waited on before retrying the failed access (optional)
+   val WAIT_WRITEBACK = Payload(cloneOf(WRITEBACK_BUSY.get))
++  val WAIT_REFILL_EARLY = Payload(Bool()) // Early restart : the needed word can come before the end of WAIT_REFILL
++  val WAIT_REFILL_SKIP = Payload(UInt(log2Up(REFILL_WORDS) bits)) // Early restart : words which come before the needed one
+ 
+   // A few constants for other plugins to know about
+   val SETS = blocking[Int]
+@@ -43,6 +45,10 @@
+   val LINE_BYTES = blocking[Int]
+   val WRITEBACK_BUSY = blocking[Bits]
+   val REFILL_BUSY = blocking[Bits]
++  val EARLY_RESTART = blocking[Boolean]
++  val REFILL_WORDS = blocking[Int] // Memory words per cache line
++  val REFILL_COUNT = blocking[Vec[UInt]] // For each refill, number of words which are in the banks
++  val REFILL_BEAT = blocking[Bits] // For each refill, one more word is being written
+   val lockPort = blocking[LockPort]
+   val ackUnlock = blocking[Bool]
+   val freezeUnlock = blocking[Bool]
+@@ -103,7 +109,11 @@
+                   var withBypass: Boolean = false,
+                   var probeIdWidth: Int = -1,
+                   var ackIdWidth: Int = -1,
+-                  var bootMemClear : Boolean) extends FiberPlugin with InitService with LsuL1Service{
++                  var bootMemClear : Boolean,
++                  // earlyRestart      : loads and stores can use the words of a refill as soon as they are in the cache
++                  // criticalWordFirst : a refill starts with the word which missed, then wraps in the line
++                  var earlyRestart : Boolean = false,
++                  var criticalWordFirst : Boolean = false) extends FiberPlugin with InitService with LsuL1Service{
+ 
+   override def initHold(): Bool = !logic.initializer.done || bootMemClear.mux(logic.initializerMem.busy, False)
+ 
+@@ -116,7 +126,8 @@
+     ackIdWidth = ackIdWidth,
+     lineSize = lineSize,
+     withReducedBandwidth = false,
+-    withCoherency = withCoherency
++    withCoherency = withCoherency,
++    withWrap = criticalWordFirst
+   )
+ 
+   case class CoherencyWb() extends Bundle {
+@@ -147,6 +158,10 @@
+     SETS.set(setCount)
+     WAYS.set(wayCount)
+     LINE_BYTES.set(lineSize)
++    EARLY_RESTART.set(earlyRestart)
++    REFILL_WORDS.set(lineSize*8/memDataWidth)
++    assert(!(earlyRestart && withCoherency))
++    assert(!criticalWordFirst || earlyRestart)
+     lockPort.set(LockPort())
+     ackUnlock.set(False)
+     WRITEBACK_BUSY.soon()
+@@ -171,6 +186,7 @@
+     val memDataPerWay = waySize / bytePerMemWord
+     val memData = HardType(Bits(memDataWidth bits))
+     val memWordPerLine = lineSize / bytePerMemWord
++    val memWordRange = log2Up(lineSize) - 1 downto log2Up(bytePerMemWord)
+     val tagWidth = postTranslationWidth - log2Up(waySize)
+ 
+     val tagRange = postTranslationWidth - 1 downto log2Up(linePerWay * lineSize)
+@@ -228,6 +244,9 @@
+     val BANKS_MUXES = Payload(Vec.fill(bankCount)(Bits(cpuWordWidth bits)))
+     val HAZARD_FORCED = Payload(Bool())
+     val FREEZE_HAZARD = Payload(Bool())
++    val REFILL_COUNTS = Payload(Vec.fill(refillCount)(UInt(log2Up(memWordPerLine) + 1 bits))) // refill.slots.early.count when the banks were read
++    val WORD_ARRIVED = Payload(Bits(refillCount bits)) // If the access is in the line of that refill, its word was in the bank when the bank was read
++    val PLAIN_ACCESS = Payload(Bool()) // Not a flush nor a cache block management operation
+ 
+     val tagsWriteArbiter = new Reservation()
+     val bankWriteArbiter = new Reservation()
+@@ -349,6 +368,23 @@
+         val loadedDone = loadedCounter === loadedCounterMax
+         loadedCounter := loadedCounter + U(loaded && !loadedDone && !slotsFreeze).resized
+ 
++        // Early restart : the tag is written with the first word, then each word can be used once it is in its bank.
++        val early = earlyRestart generate new Area {
++          val first = if(criticalWordFirst) address(memWordRange) else U(0, log2Up(memWordPerLine) bits)
++          val ptr = Reg(UInt(log2Up(memWordPerLine) bits)) // Next word to write
++          val count = Reg(UInt(log2Up(memWordPerLine) + 1 bits)) // Number of words in the bank
++          val tagged = Reg(Bool()) // The new tag is written
++          val counter = Reg(UInt(log2Up(loadedCounterMax + 1) bits))
++          val visible = Reg(Bool()) // Every access in ctrlAt read its tags and its banks after the new tag was written (same delay as loadedCounter)
++          when(tagged && !slotsFreeze) {
++            when(counter === loadedCounterMax) {
++              visible := True
++            } otherwise {
++              counter := counter + 1
++            }
++          }
++        }
++
+         val free = !valid && withCoherency.mux(!c.ackValid, True)
+         val fire = valid && !slotsFreeze && loadedDone
+         valid clearWhen (fire)
+@@ -394,6 +430,13 @@
+           slot.priority.setAll()
+           slot.loadedCounter := 0
+           slot.victim := push.victim
++          if (earlyRestart) {
++            slot.early.ptr := (if(criticalWordFirst) push.address(memWordRange) else U(0))
++            slot.early.count := 0
++            slot.early.tagged := False
++            slot.early.counter := 0
++            slot.early.visible := False
++          }
+           if (withCoherency) {
+             slot.c.unique := push.unique
+             slot.c.data := push.data
+@@ -409,7 +452,8 @@
+         }
+ 
+         // Emit read memory requests
+-        val cmdAddress = slots.map(_.address(tagRange.high downto lineRange.low)).read(arbiter.sel) @@ U(0, lineRange.low bit)
++        val cmdAddressLow = if(criticalWordFirst) memWordRange.low else lineRange.low
++        val cmdAddress = slots.map(_.address(tagRange.high downto cmdAddressLow)).read(arbiter.sel) @@ U(0, cmdAddressLow bit)
+         bus.read.cmd.valid := arbiter.hit
+         bus.read.cmd.id := arbiter.sel
+         bus.read.cmd.address := cmdAddress
+@@ -434,7 +478,7 @@
+           writeReservation.takeIt()
+           assert(writeReservation.win)
+         }
+-        banksWrite.address := rspAddress(lineRange) @@ wordIndex
++        banksWrite.address := rspAddress(lineRange) @@ (if(criticalWordFirst) slots.map(_.early.ptr).read(bus.read.rsp.id) else wordIndex)
+         banksWrite.writeData := bus.read.rsp.data
+         banksWrite.writeMask.setAll()
+         for ((bank, bankId) <- banks.zipWithIndex) {
+@@ -505,6 +549,26 @@
+       }
+ 
+ 
++      val earlyWrite = earlyRestart generate new Area {
++        val beat = B(slots.map(s => bus.read.rsp.valid && bus.read.rsp.id === s.id))
++        slots.onMask(beat) { s =>
++          s.early.count := s.early.count + 1
++          s.early.ptr := s.early.ptr + 1
++        }
++        // Write the tag with the first word. The last word writes it again, with the errors of the whole line.
++        when(bus.read.rsp.valid && read.wordIndex === 0) {
++          read.reservation.takeIt()
++          waysWrite.mask(read.way) := True
++          waysWrite.address := read.rspAddress(lineRange)
++          waysWrite.tag.fault := bus.read.rsp.error
++          waysWrite.tag.address := read.rspAddress(tagRange)
++          waysWrite.tag.loaded := True
++          slots.onSel(bus.read.rsp.id)(_.early.tagged := True)
++        }
++        REFILL_COUNT.set(Vec(slots.map(_.early.count)))
++        REFILL_BEAT.set(beat)
++      }
++
+       REFILL_BUSY.set(B(slots.map(s => !s.loaded && !s.loadedSet)))
+     }
+ 
+@@ -726,6 +790,7 @@
+             bank.read.cmd.payload := readAddress
+           }
+         }
++        if(earlyRestart) for(s <- refill.slots) REFILL_COUNTS(s.id) := s.early.count
+       }
+ 
+       // Collect data banks read values
+@@ -744,6 +809,13 @@
+         }
+       }
+ 
++      // Early restart : was the needed word in the bank ?
++      // This is only looked at once refill.slots.early.visible is set, so the slot did not change since the banks were read.
++      val ea = earlyRestart generate new lane.Execute(bankReadAt+1){
++        WORD_ARRIVED := B(refill.slots.map(s => (MIXED_ADDRESS(memWordRange) - s.early.first) < REFILL_COUNTS(s.id)))
++        PLAIN_ACCESS := !FLUSH && withCbm.mux(!CLEAN && !INVALID, True)
++      }
++
+       // For each bank, mux the part of the data we really need.
+       val bm = new lane.Execute(bankMuxesAt){
+         for (bankId <- banks.indices) {
+@@ -822,6 +894,22 @@
+       }
+ 
+       assert(Global.HART_COUNT.get == 1)
++      // Early restart : may the access ignore the refill of its set ? Decided one stage before ctrlAt, so the ctrl stage has no
++      // additional logic. It can ignore it when :
++      // - it hits in another way, as only the refilled way changes (hit under refill)
++      // - it hits in the refilled way, read the new tag and its word was already there (early restart)
++      // early.counter at its end means that the tags and banks were read after the new tag was written (early.visible is the same for ctrlAt).
++      // Only true for a slot which is already in use : an access right behind the one which starts the refill has to wait.
++      val passPre = earlyRestart generate new lane.Execute(ctrlAt-1) {
++        assert(!withCoherency && ctrlAt-1 >= hitsAt && ctrlAt-1 >= bankReadAt+1)
++        val pass = B(refill.slots.map{s =>
++          val way = UIntToOh(s.way, wayCount)
++          val inWay = (WAYS_HITS & way).orR
++          val inOther = (WAYS_HITS & ~way).orR
++          s.valid && PLAIN_ACCESS && Mux(inWay, !inOther && s.early.counter === s.loadedCounterMax && WORD_ARRIVED(s.id), inOther)
++        })
++      }
++
+       // Precompute a few additional things to relax the ctrl data paths
+       val preCtrl = new lane.Execute(ctrlAt){
+         NEED_UNIQUE := STORE || ATOMIC
+@@ -847,7 +935,7 @@
+         val writebackPushHit = writeback.push.valid && setHit(ctrlNode(MIXED_ADDRESS).resize(postTranslationWidth), PHYSICAL_ADDRESS)
+         val refillStays    = refill.slots.map(s => s.valid && !s.loadedDone)
+         val writebackStays = writeback.slots.map(s => s.valid && !(s.timer.done && (s.fire || !s.busy)))
+-        val REFILL_HAZARDS_REG    = insert(B(refill.slots.map(s => refillStays(s.id) && setHit(s.address, PHYSICAL_ADDRESS) || refillPushHit && refill.free(s.id))))
++        val REFILL_HAZARDS_REG    = insert(B(refill.slots.map(s => refillStays(s.id) && setHit(s.address, PHYSICAL_ADDRESS) && (if(earlyRestart) !passPre.pass(s.id) else True) || refillPushHit && refill.free(s.id))))
+         val WRITEBACK_HAZARDS_REG = insert(B(writeback.slots.map(s => writebackStays(s.id) && setHit(s.address, PHYSICAL_ADDRESS) || writebackPushHit && writeback.free(s.id))))
+       }
+ 
+@@ -949,6 +1037,16 @@
+ 
+         WAIT_REFILL := refillHazards | refill.free.orMask(refill.full).andMask(!HAZARD && (askRefill || askUpgrade))
+         WAIT_WRITEBACK := 0
++        if(earlyRestart) {
++          // - our own refill was started : the needed word comes first
++          // - the access is in a line which is being refilled : wait for its word. Before the new tag can be seen, assume that this is the case,
++          //   the retry will tell.
++          // - another line of that set, or no free slot : wait for the end of a refill
++          val sel = OHToUInt(refillHazards)
++          val sameLine = refill.slots.map(s => !s.early.visible || (WAYS_HITS & UIntToOh(s.way, wayCount)).orR).read(sel)
++          WAIT_REFILL_EARLY := Mux(refillHazard, sameLine, !refill.full)
++          WAIT_REFILL_SKIP := Mux(refillHazard || !Bool(criticalWordFirst), PHYSICAL_ADDRESS(memWordRange) - refill.slots.map(_.early.first).read(sel), U(0))
++        }
+ 
+         when(SEL && !ABORD) {
+           assert(CountOne(Cat(askRefill, doUpgrade, doFlush)) < 2)
+--- a/src/main/scala/vexiiriscv/execute/lsu/LsuPlugin.scala
++++ b/src/main/scala/vexiiriscv/execute/lsu/LsuPlugin.scala
+@@ -262,12 +262,35 @@
+     class L1Waiter extends Area {
+       val refill = Reg(l1.WAIT_REFILL)
+       val valid = RegInit(False) clearWhen ((refill & ~l1.REFILL_BUSY).orR)
++      // With early restart, the needed word can be there before the end of the refill.
++      val early = l1.EARLY_RESTART.get generate new Area {
++        val enable = Reg(Bool())
++        val skip = Reg(l1.WAIT_REFILL_SKIP)
++        val reached = B(l1.REFILL_COUNT.get.zipWithIndex.map{case (count, i) => count > skip || count === skip && l1.REFILL_BEAT.get(i)})
++        valid clearWhen (enable && (refill & reached).orR)
++      }
++
++      // Timing : early.enable and early.skip only matter while valid is set, so they can follow the access in ctrl until then.
++      // This keeps the freeze and the trap logic out of their path. Only for waiters which never capture again while they wait.
++      var following = false
++      def follow(node : NodeBaseApi) = if(early != null) {
++        import node._
++        following = true
++        when(!this.valid) {
++          early.enable := l1.WAIT_REFILL_EARLY
++          early.skip := l1.WAIT_REFILL_SKIP
++        }
++      }
+ 
+       def capture(node : NodeBaseApi) = {
+         import node._
+         when(l1.WAIT_REFILL.orR) {
+           this.valid := True
+           this.refill := l1.WAIT_REFILL
++          if(early != null && !following) {
++            early.enable := l1.WAIT_REFILL_EARLY
++            early.skip := l1.WAIT_REFILL_SKIP
++          }
+         }
+       }
+     }
+@@ -958,6 +981,7 @@
+       }
+ 
+       // Handle store buffer retry
++      if(withStoreBuffer) storeBuffer.waitL1.follow(down)
+       if(withStoreBuffer) when(l1.SEL && FROM_WB && !elp.isFreezed() && !wb.selfHazard){
+         when(traps.l1Failed) { // Seems like the L1 cache had a miss
+           storeBuffer.ops.popPtr := storeBuffer.ops.freePtr
+--- a/src/main/scala/vexiiriscv/misc/DivRadix.scala
++++ b/src/main/scala/vexiiriscv/misc/DivRadix.scala
+@@ -32,7 +32,7 @@
+   * per cycle being solved). Radix 4 is supported by "brute-forcing" all 4 values
+   * the next 2 bits of the division could be, and selecting the biggest fit.
+   */
+-class DivRadix(width: Int, radix: Int) extends DivComp(width, radix match {
++class DivRadix(width: Int, radix: Int, early : Boolean = false) extends DivComp(width, radix match { // early : skip quotient digits that are zero because of the size of b too
+   case 2 => 1
+   case 4 => 2
+ }) {
+@@ -83,12 +83,20 @@
+     numerator := numerator |<< radixBits
+   }
+ 
+-  val sliceCount = 3
++  val sliceCount = if(early) width/4-1 else 3
+   val shiftWidth = width/(sliceCount+1)
+   val slices = io.cmd.a.subdivideIn(sliceCount+1 slices).tail
+   val slicesZero = slices.map(_ === 0)
+   val shiftSel = B((0 until sliceCount).map(i => slicesZero.drop(i).andR))
+-  val sel = OHToUInt(OHMasking.firstV2(True ## shiftSel))
++  val sel = if(!early) OHToUInt(OHMasking.firstV2(True ## shiftSel)) else {
++    // topA/topB : highest slice which isn't zero. The remainder starts with the slices of a above topA-topB : a value below the lowest bit of slice topB of b.
++    // b === 0 : topB is 0, every digit is 3 and the result stays full of ones.
++    val topA = OHToUInt(OHMasking.firstV2(True ## shiftSel))
++    val zeroB = io.cmd.b.subdivideIn(sliceCount+1 slices).tail.map(_ === 0)
++    val topB = OHToUInt(OHMasking.firstV2(True ## B((0 until sliceCount).map(i => zeroB.drop(i).andR))))
++    val diff = topA -^ topB
++    diff.msb ? U(0, widthOf(topA) bits) | diff.resize(widthOf(topA))
++  }
+   val wasBusy = RegNext(busy) init(False)
+   when(!busy){
+     busy   := io.cmd.valid
+--- a/src/main/scala/vexiiriscv/prediction/BtbPlugin.scala
++++ b/src/main/scala/vexiiriscv/prediction/BtbPlugin.scala
+@@ -33,7 +33,10 @@
+                 var readAt : Int = 0,
+                 var hitAt : Int = 1,
+                 var jumpAt : Int = 1,
+-                var bootMemClear : Boolean) extends FiberPlugin with FetchWordPrediction with InitService with RasRepairService {
++                var bootMemClear : Boolean,
++                var targetWidth : Int = 0,        // Stored target bits. The bits above come from the address of the jump. 0 => all
++                var writeNoHalt : Boolean = false, // Dual port RAM : the fetch goes on while the BTB is written, a word read during the write of its own set has no prediction
++                var withRasRepairOption : Boolean = true) extends FiberPlugin with FetchWordPrediction with InitService with RasRepairService {
+ 
+ 
+   override def useAccurateHistory: Boolean = jumpAt == 1
+@@ -42,7 +45,7 @@
+ 
+   override def initHold(): Bool = bootMemClear.mux(logic.initializer.busy, False)
+ 
+-  override def withRasRepair: Boolean = rasDepth > 0
++  override def withRasRepair: Boolean = withRasRepairOption && rasDepth > 0
+   override val RAS_PTR = Payload(UInt(log2Up(rasDepth max 2) bits))
+   case class RasRestoreSpec(age : Int, port : Flow[RasRestoreCmd])
+   val rasRestores = ArrayBuffer[RasRestoreSpec]()
+@@ -69,8 +72,10 @@
+ 
+     dp.hmKeys += Prediction.ALIGNED_JUMPED
+     dp.hmKeys += Prediction.ALIGNED_JUMPED_PC
+-    dp.hmKeys += Prediction.ALIGNED_SLICES_TAKEN
+-    dp.hmKeys += Prediction.ALIGNED_SLICES_BRANCH
++    if(!Prediction.withPath) {
++      dp.hmKeys += Prediction.ALIGNED_SLICES_TAKEN
++      dp.hmKeys += Prediction.ALIGNED_SLICES_BRANCH
++    }
+     if(rasDepth > 0) {
+       // First slice : for an instruction spanning two fetch words, the first word's pointer is the one before
+       // any prediction cut the instruction (ALIGN_REDO), and equals the second word's pointer otherwise.
+@@ -120,10 +125,12 @@
+ 
+ 
+     def getHash(value : UInt) = value(wordBytesWidth + log2Up(sets), hashWidth bits) //TODO better hash
++    val storedTargetWidth = if(targetWidth == 0) widthOf(PC_TARGET()) else targetWidth
++    def loadTarget(stored : UInt, wordPc : UInt) : UInt = if(targetWidth == 0) CombInit(stored) else wordPc.dropLow(Fetch.SLICE_RANGE_LOW.get + targetWidth).asUInt @@ stored
+     case class BtbEntry() extends Bundle {
+       val hash = UInt(hashWidth bits)
+       val sliceLow  = SLICE_LOW()
+-      val pcTarget = PC_TARGET()
++      val pcTarget = UInt(storedTargetWidth bits)
+       val isBranch, isPush, isPop = Bool()
+       val taken = !withCondPrediction generate Bool() //TODO remove
+     }
+@@ -177,7 +184,7 @@
+       for(data <- memWrite.data) {
+         data.hash := hash
+         data.sliceLow := cmd.pcOnLastSlice(SLICE_LOW_RANGE)
+-        data.pcTarget := cmd.pcTarget >> Fetch.SLICE_RANGE_LOW
++        data.pcTarget := (cmd.pcTarget >> Fetch.SLICE_RANGE_LOW).resized
+         data.isBranch := cmd.isBranch
+         data.isPush := cmd.isPush
+         data.isPop := cmd.isPop
+@@ -250,7 +257,7 @@
+       val correctionSent = RegInit(False) setWhen (isValid) clearWhen (up.isReady || up.isCancel)
+       val doIt = needIt && !correctionSent
+       val entry = OHMux.or(chunksTakenOh, chunksLogic.map(_.readRsp.ENTRY).map(this (_)), bypassIfSingle = true)
+-      val pcTarget = CombInit(entry.pcTarget)
++      val pcTarget = loadTarget(entry.pcTarget, WORD_PC)
+       if(withRas) when(entry.isPop){ pcTarget := ras.read }
+       val doItSlice = OHToUInt(chunksTakenOh) @@ entry.sliceLow
+ 
+@@ -278,9 +285,11 @@
+       // taken hit there was no jump, so do not report the RAS top for a pop entry : when the RAS happens to hold the
+       // right return address, a return missing the BTB (its set holding another return's entry) would look
+       // well predicted and never be learned. Same as pcTarget whenever a jump is taken.
+-      val reportedTarget = CombInit(entry.pcTarget)
++      val reportedTarget = loadTarget(entry.pcTarget, WORD_PC)
+       if(withRas) when(entry.isPop && chunksTakenOh.orR){ reportedTarget := ras.read }
+       WORD_JUMP_PC := reportedTarget << Fetch.SLICE_RANGE_LOW
++      // No entry for this word : report an address which never matches, so a taken jump is always learned, even if the entry of another jump has the same target
++      if(Prediction.withPath) WORD_JUMP_PC(0) := !chunksLogic.map(e => apply(e.hitCalc.HIT)).orR
+ 
+       // Apply the branch prediction to the current branch history
+       val history = historyPort.map { port =>
+@@ -298,8 +307,13 @@
+             layers(i + 1).history := doIt.mux(shifted, layers(i).history)
+           }
+ 
+-          port.valid := isValid && !correctionSent && chunksLogic.map(e => apply(e.hitCalc.HIT)).orR
+-          port.history := layers.last.history
++          if(Prediction.withPath) {
++            port.valid := doIt
++            port.history := Prediction.nextPath(Prediction.BRANCH_HISTORY, WORD_PC)
++          } else {
++            port.valid := isValid && !correctionSent && chunksLogic.map(e => apply(e.hitCalc.HIT)).orR
++            port.history := layers.last.history
++          }
+         }
+       }
+ 
+--- a/src/main/scala/vexiiriscv/prediction/GSharePlugin.scala
++++ b/src/main/scala/vexiiriscv/prediction/GSharePlugin.scala
+@@ -25,10 +25,12 @@
+                    var counterWidth : Int = 2,
+                    var readAsync : Boolean = false,
+                    var banksCount : Int = 1,
+-                   var bootMemClear: Boolean) extends FiberPlugin with FetchConditionalPrediction with HistoryUser with InitService {
++                   var bootMemClear: Boolean,
++                   var pathShift : Int = 0) extends FiberPlugin with FetchConditionalPrediction with HistoryUser with InitService {
+ 
+   override def useHistoryAt = readAt
+   override def historyWidthUsed = historyWidth
++  override def historyPathShift = pathShift
+   override def getPredictionAt(stageId: Int) = host[FetchPipelinePlugin].fetch(stageId)(GSHARE_COUNTER).map(_.msb)
+   override def initHold(): Bool = bootMemClear.mux(logic.initializer.busy, False)
+ 
+--- a/src/main/scala/vexiiriscv/prediction/LearnPlugin.scala
++++ b/src/main/scala/vexiiriscv/prediction/LearnPlugin.scala
+@@ -25,6 +25,7 @@
+ 
+   val logic = during build new Area {
+     Prediction.BRANCH_HISTORY_WIDTH.set((0 +: host.list[HistoryUser].map(_.historyWidthUsed)).max)
++    Prediction.PATH_SHIFT.set((0 +: host.list[HistoryUser].map(_.historyPathShift)).max)
+     learnLock.await()
+ 
+     val ups = host.list[LearnSource].flatMap(_.getLearnPort())
+--- a/src/main/scala/vexiiriscv/prediction/Service.scala
++++ b/src/main/scala/vexiiriscv/prediction/Service.scala
+@@ -33,6 +33,16 @@
+   def withHistory = BRANCH_HISTORY_WIDTH.get != 0
+   val BRANCH_HISTORY_WIDTH = blocking[Int]
+   val BRANCH_HISTORY = Payload(Bits(BRANCH_HISTORY_WIDTH bits)) // Used by the BranchPlugin to patch the branch history
++
++  // Path history (PATH_SHIFT != 0) : only taken jumps change the history, by the address of the fetch word which holds the end of the jump.
++  // A branch which isn't taken leaves it alone, so the words which were fetched behind it are predicted with the right history,
++  // even if the BTB redirects late (jumpAt = 2). The new history does not depend on what the BTB RAM delivers, apart from "taken".
++  val PATH_SHIFT = blocking[Int]
++  def withPath : Boolean = PATH_SHIFT.get != 0
++  def nextPath(history : Bits, jumpPc : UInt) : Bits = {
++    val word = jumpPc.asBits.dropLow(Fetch.SLICE_RANGE.get.high + 1)
++    (history << PATH_SHIFT.get).resize(BRANCH_HISTORY_WIDTH.get bits) ^ word.takeLow(PATH_SHIFT.get + 2).resize(BRANCH_HISTORY_WIDTH.get bits)
++  }
+ }
+ 
+ 
+@@ -56,6 +66,7 @@
+  */
+ trait HistoryUser {
+   def historyWidthUsed : Int
++  def historyPathShift : Int = 0 // Path history, see Prediction.nextPath
+ }
+ 
+ /**

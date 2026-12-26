@@ -736,7 +736,17 @@ endfunction
 // serves both; results steer to nxt_l_r/nxt_r_r via the existing state
 // enables.  The 2:1 mux adds one LUT level ahead of a compare chain the
 // 4-stage volume pipeline already made short.
+`ifdef INCLUDE_SHORT_PATHS
+// S_WR_VOL_MULT is always followed by S_WR_VOL_RAMP and then S_WR_VOL_RAMP_R, the only two users of the select.
+(* preserve, dont_retime *) reg ramp_is_l;
+always @(posedge clk) ramp_is_l <= (state == S_WR_VOL_MULT);
+`ifdef VERILATOR
+always @(posedge clk) if (reset_n && (state == S_WR_VOL_RAMP || state == S_WR_VOL_RAMP_R) && ramp_is_l != (state == S_WR_VOL_RAMP))
+    $fatal(1, "MISMATCH ramp select");
+`endif
+`else
 wire       ramp_is_l = (state == S_WR_VOL_RAMP);
+`endif
 wire [7:0] ramp_cur  = ramp_is_l ? cur_vol_l : cur_vol_r;
 wire [7:0] ramp_tgt  = ramp_is_l ? tgt_l_r   : tgt_r_r;
 wire [7:0] ramp_out  = ramp_step(ramp_cur, ramp_tgt, cur_vol_rate);

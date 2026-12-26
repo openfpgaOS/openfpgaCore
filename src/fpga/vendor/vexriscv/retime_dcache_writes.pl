@@ -37,14 +37,16 @@ for my $bank (@banks) {
     my $aw = width_of("${p}_write_payload_address");
     my $dw = width_of("${p}_write_payload_data");
     my $mw = width_of("${p}_write_payload_mask");
-    $dw == $mw * 8 or die "Unexpected D\$ bank symbol width in bank $bank\n";
+    my $sw = $dw / $mw;   # 8, or 9 with a valid bit per byte
+    $sw == 8 || $sw == 9 or die "Unexpected D\$ bank symbol width in bank $bank\n";
+    my $smsb = $sw - 1;
     my $rw = width_of("${p}_read_cmd_payload");
     $rw == $aw or die "Mismatched D\$ bank address widths in bank $bank\n";
 
     my @reads;
     for my $s (0 .. $mw - 1) {
-        my $lo = $s * 8;
-        my $hi = $lo + 7;
+        my $lo = $s * $sw;
+        my $hi = $lo + $smsb;
         my $read = "_zz_${p}_memsymbol_read" . ($s ? "_$s" : "");
         replace_once(
             "    if(${p}_write_payload_mask[$s] && ${p}_write_valid) begin\n" .
@@ -63,7 +65,9 @@ for my $bank (@banks) {
     my $amsb = $aw - 1;
     my $dmsb = $dw - 1;
     my $mmsb = $mw - 1;
-    my $declaration = "  reg [7:0] ${p}_mem_symbol0 [0:";
+    # Nine bits only fit in the same number of M10K blocks when they are used as 2K x 5
+    if ($sw == 9) { $source =~ s/^(  )(reg \[8:0\] ${p}_mem_symbol\d+ \[0:)/$1(* ramstyle = "M10K", max_depth = 2048 *) $2/mg; }
+    my $declaration = ($sw == 9 ? "  (* ramstyle = \"M10K\", max_depth = 2048 *) " : "  ") . "reg [$smsb:0] ${p}_mem_symbol0 [0:";
     my $state = "  reg [$mmsb:0] ${p}_wq_we;\n" .
         "  reg [$amsb:0] ${p}_wq_address;\n" .
         "  reg [$dmsb:0] ${p}_wq_data;\n" .

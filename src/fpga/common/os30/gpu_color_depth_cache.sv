@@ -183,6 +183,34 @@ wire [WAYS*META_BITS-1:0] meta_q;
 wire hot0_hit=hot0_valid && hot0_line==lookup_addr[ADDR_W-1:LINE_BITS];
 wire hot1_hit=hot1_valid && hot1_line==lookup_addr[ADDR_W-1:LINE_BITS];
 wire [INDEX_BITS-1:0] hot_slot=hot0_hit ? hot0_slot : hot1_slot;
+`ifdef INCLUDE_SHORT_PATHS
+// A write accept in IDLE owns s_awaddr, every later state owns addr. Separate compares keep the live AW address out of
+// the register inputs of the later states; the shared lookup mux only serves the read accept without REGISTER_READ_LOOKUP.
+wire hot0_aw=hot0_valid && hot0_line==s_awaddr[ADDR_W-1:LINE_BITS];
+wire hot1_aw=hot1_valid && hot1_line==s_awaddr[ADDR_W-1:LINE_BITS];
+`ifdef INCLUDE_SHORT_PATHS2
+// Only used in R_ACCEPT, the cycle after IDLE took s_araddr. The hot lines do not change in an IDLE cycle that accepts a read.
+reg hot0_ad, hot1_ad;
+always @(posedge clk) begin
+    hot0_ad<=hot0_valid && hot0_line==s_araddr[ADDR_W-1:LINE_BITS];
+    hot1_ad<=hot1_valid && hot1_line==s_araddr[ADDR_W-1:LINE_BITS];
+end
+`else
+wire hot0_ad=hot0_valid && hot0_line==addr[ADDR_W-1:LINE_BITS];
+wire hot1_ad=hot1_valid && hot1_line==addr[ADDR_W-1:LINE_BITS];
+`endif
+`elsif INCLUDE_FASTPATH
+wire hot0_aw=hot0_hit, hot1_aw=hot1_hit;
+wire hot0_ad=hot0_hit, hot1_ad=hot1_hit;
+`endif
+`ifdef INCLUDE_FASTPATH
+`ifdef VERILATOR
+always @(posedge clk) if(reset_n) begin
+    if(state==IDLE && s_awvalid && (hot0_aw!=hot0_hit || hot1_aw!=hot1_hit)) $fatal(1, "MISMATCH hot aw");
+    if(state==R_ACCEPT && (hot0_ad!=hot0_hit || hot1_ad!=hot1_hit)) $fatal(1, "MISMATCH hot ad");
+end
+`endif
+`endif
 wire [META_BITS-1:0] active_meta=meta_q[slot[WAY_BITS-1:0]*META_BITS+:META_BITS];
 wire old_dirty=bounds_fresh ? active_meta[1] : 1'b1;
 wire [WORD_BITS-1:0] old_first=bounds_fresh ? active_meta[2+:WORD_BITS] : current_first;
@@ -258,7 +286,17 @@ reg [WB_POST-1:0] wb_valid, wb_cross;   // cross: the burst also covers line+1
 reg [ADDR_W-LINE_BITS-1:0] wb_line [0:WB_POST-1];
 reg [WB_PTR-1:0] wb_head, wb_tail;
 wire wb_any=|wb_valid, wb_full=&wb_valid;
+`ifdef INCLUDE_SHORT_PATHS2
+wire [ADDR_W-LINE_BITS-1:0] cur_line=addr[ADDR_W-1:LINE_BITS];
+reg [ADDR_W-LINE_BITS-1:0] prev_line;   // addr is stable for a cycle before FILL_CHECK and FILL_AR
+always @(posedge clk) prev_line<=cur_line-1'b1;
+`ifdef VERILATOR
+always @(posedge clk) if(reset_n && (state==FILL_CHECK || state==FILL_AR) && prev_line!=cur_line-1'b1)
+    $fatal(1, "MISMATCH prev_line");
+`endif
+`else
 wire [ADDR_W-LINE_BITS-1:0] cur_line=addr[ADDR_W-1:LINE_BITS], prev_line=cur_line-1'b1;
+`endif
 reg fill_hazard;
 reg fill_hazard_r;
 wire fill_blocked=REGISTER_FILL_HAZARD ? fill_hazard_r : fill_hazard;
@@ -344,8 +382,12 @@ always @* begin
         // R_ACCEPT owns addr. Do not route the live IDLE address mux
         // through this RAM input: hot_slot is equivalent in this state,
         // but includes an otherwise unowned upstream AW tag comparison.
+`ifdef INCLUDE_SHORT_PATHS2
+        R_ACCEPT: data_ra={hot0_ad ? hot0_slot : hot1_slot,word_index};
+`else
         R_ACCEPT: data_ra={(hot0_valid && hot0_line==addr[ADDR_W-1:LINE_BITS])
                            ? hot0_slot : hot1_slot,word_index};
+`endif
         LOOK: data_ra={selected,word_index};
         ALLOC: begin meta_we=1; meta_w={tag,{(2*WORD_BITS){1'b0}},2'b01}; end
         WCLEAR: begin data_we=1; data_wa={slot,beat}; data_w=0; end
@@ -393,6 +435,9 @@ always @* begin
 end
 
 always @(posedge clk) begin
+`ifdef INCLUDE_DATA_NO_RESET
+    begin
+`else
     if(!reset_n) begin
         state<=INIT; walk<=0; slot<=0; live_lines<=0;
         addr<=0; left<=0; read_op<=0; bypass_whole<=0; maintenance<=0;
@@ -404,6 +449,7 @@ always @(posedge clk) begin
         s_rvalid<=0; s_rdata<=0; s_rlast<=0; s_bvalid<=0;
         hits<=0; misses<=0; writebacks<=0; protocol_error<=0;
     end else begin
+`endif
         s_rvalid<=0; s_rlast<=0; s_bvalid<=0;
         case(state)
             INIT: begin
@@ -429,9 +475,15 @@ always @(posedge clk) begin
                         bypass_whole<=1; state<=BY_AW;
                     end else begin
                         bypass_whole<=0; bounds_fresh<=1;
+`ifdef INCLUDE_FASTPATH
+                        if((hot0_aw || hot1_aw) && cacheable(s_awaddr)) begin
+                            hits<=hits+1;
+                            state<=(SPECULATE_WRITE_HOT0 && !hot0_aw) ? W_WAIT : W_GET;
+`else
                         if((hot0_hit || hot1_hit) && cacheable(s_awaddr)) begin
                             hits<=hits+1;
                             state<=(SPECULATE_WRITE_HOT0 && !hot0_hit) ? W_WAIT : W_GET;
+`endif
                         end else state<=LOOK;
                     end
                 end else if(s_arvalid) begin
@@ -450,8 +502,13 @@ always @(posedge clk) begin
             // overtake it. Both RAMs now see registered addr. Their outputs
             // are ready when R_WORD/LOOK execute on the next cycle.
             R_ACCEPT: begin
+`ifdef INCLUDE_FASTPATH
+                if((hot0_ad || hot1_ad) && cacheable(addr)) begin
+                    slot<=hot0_ad ? hot0_slot : hot1_slot; hits<=hits+1; state<=R_WORD;
+`else
                 if((hot0_hit || hot1_hit) && cacheable(addr)) begin
                     slot<=hot_slot; hits<=hits+1; state<=R_WORD;
+`endif
                 end else state<=LOOK;
             end
             LOOK_WAIT: state<=LOOK;
@@ -590,6 +647,18 @@ always @(posedge clk) begin
             default: begin protocol_error<=1; state<=INIT; walk<=0; live_lines<=0; end
         endcase
     end
+`ifdef INCLUDE_DATA_NO_RESET
+    // Reset last, so it overrides the assignments above.  Control registers only:
+    // data registers are written before they are read.
+    if (!reset_n) begin
+        state<=INIT; walk<=0; live_lines<=0;
+        maintenance<=0;
+        by_posted<=0; fwd_stop<=0;
+        hot0_valid<=0; hot1_valid<=0;
+        s_rvalid<=0; s_rlast<=0; s_bvalid<=0;
+        hits<=0; misses<=0; writebacks<=0; protocol_error<=0;
+    end
+`endif
 end
 initial begin
     if(WAYS<2 || (WAYS & (WAYS-1))!=0 || SET_BITS<1 || WORD_BITS<1 || WORD_BITS>8 || TAG_BITS<1)
