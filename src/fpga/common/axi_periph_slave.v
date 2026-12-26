@@ -398,6 +398,11 @@ module axi_periph_slave #(
     output reg  [3:0]  gpu_reg_addr,
     output reg  [31:0] gpu_reg_wdata,
     input  wire [31:0] gpu_reg_rdata,
+`ifdef INCLUDE_BLIT2D
+    // Sprite blitter: upper half of the GPU register page (0x4A000040), address and data as for the GPU
+    output reg         blit_reg_wr,
+    input  wire [31:0] blit_reg_rdata,
+`endif
 
     // CMD_FLIP side-port — single-cycle pulse from gpu_core when its
     // command processor reaches a CMD_FLIP and m_wr_* has drained.
@@ -813,6 +818,9 @@ localparam [31:0] HW_FEATURES_RESOLVED =
     | (INCLUDE_DEPTH ? 32'h0003_0000 : 32'h0000_0000) // bits 16..17
     | ((INCLUDE_PARAM_SPAN_Q29 != 0) ? 32'h0004_0000 : 32'h0000_0000) // bit 18 Q29 dynamic scale (os30 clears)
     | 32'h0000_0340    // MIDI(6) + FPU(8) + Save slots(9)
+`ifdef INCLUDE_BLIT2D
+    | 32'h0000_0020    // bit 5 OF_HW_BLIT2D: run-length sprite blitter (blit2d.v)
+`endif
     | FEAT_LINK
     | (INCLUDE_ANALOGIZER ? 32'h0000_0008 : 32'h0000_0000)
     | (INCLUDE_HW_MIXER   ? 32'h0000_0002 : 32'h0000_0000)  // bit 1  OF_HW_MIXER_HW: HW
@@ -2403,6 +2411,9 @@ always @(posedge clk or posedge reset) begin
         link_reg_wr <= 0;
         link_reg_rd <= 0;
         gpu_reg_wr <= 0;
+`ifdef INCLUDE_BLIT2D
+        blit_reg_wr <= 1'b0;
+`endif
         mix_voice_wr     <= 1'b0;   // one-cycle pulse
         mix_irq_clear_wr <= 1'b0;   // one-cycle pulse
         audio_sample_wr  <= 1'b0;   // one-cycle pulse (CPU PCM push)
@@ -2541,7 +2552,11 @@ always @(posedge clk or posedge reset) begin
                 REGION_CRAM0:  periph_rd_data_r <= cram0_mode_rdata;
                 REGION_LINK:   periph_rd_data_r <= link_reg_rdata;
                 REGION_UART:   periph_rd_data_r <= uart_rdata;
+`ifdef INCLUDE_BLIT2D
+                REGION_GPU:    periph_rd_data_r <= req_addr[6] ? blit_reg_rdata : gpu_reg_rdata;
+`else
                 REGION_GPU:    periph_rd_data_r <= gpu_reg_rdata;
+`endif
                 REGION_MIXER:  periph_rd_data_r <= mixer_rdata;
                 REGION_HPS:    periph_rd_data_r <= hps_rdata;
                 default:       periph_rd_data_r <= 32'h0;
@@ -2607,7 +2622,12 @@ always @(posedge clk or posedge reset) begin
                         uart_tx_fifo_we  <= 1'b1;
                     end
                     if (req_is_gpu) begin
+`ifdef INCLUDE_BLIT2D
+                        gpu_reg_wr    <= !req_addr[6];
+                        blit_reg_wr   <= req_addr[6];
+`else
                         gpu_reg_wr    <= 1'b1;
+`endif
                         gpu_reg_addr  <= req_addr[5:2];
                         gpu_reg_wdata <= req_wdata;
                     end

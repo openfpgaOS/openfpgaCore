@@ -72,6 +72,8 @@ ifeq ($(FASTPATH),1)
 include fastpath/fastpath.mk
 else ifneq ($(filter 1,$(SDRAM_142)),)
 $(error SDRAM_142=1 needs FASTPATH=1)
+else ifeq ($(BLIT2D),1)
+$(error BLIT2D=1 needs FASTPATH=1)
 endif
 VARIANT_DEFS := $(DEFS)
 

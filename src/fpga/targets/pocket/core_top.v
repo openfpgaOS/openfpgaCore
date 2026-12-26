@@ -2856,6 +2856,9 @@ assign video_hs = vidout_hs;
         .gpu_reg_addr(gpu_reg_addr),
         .gpu_reg_wdata(gpu_reg_wdata),
         .gpu_reg_rdata(gpu_reg_rdata),
+`ifdef INCLUDE_BLIT2D
+        .blit_reg_wr(blit_reg_wr), .blit_reg_rdata(blit_reg_rdata),
+`endif
         // CMD_FLIP side-port from gpu_core
         .gpu_swap_req(gpu_swap_req),
         .gpu_swap_idx(gpu_swap_idx),
@@ -3742,6 +3745,10 @@ wire        gpu_reg_wr;
 wire [3:0]  gpu_reg_addr;
 wire [31:0] gpu_reg_wdata;
 wire [31:0] gpu_reg_rdata;
+`ifdef INCLUDE_BLIT2D
+wire        blit_reg_wr;
+wire [31:0] blit_reg_rdata;
+`endif
 
 
 // GPU AXI4 read master (M0 on SDRAM arbiter)
@@ -4049,6 +4056,63 @@ gpu_color_depth_cache #(
     .hits(), .misses(), .writebacks(), .protocol_error()
 );
 `else
+`ifdef INCLUDE_BLIT2D
+// Sprite blitter (blit2d.v): owns the GPU's memory port from the first command to the answer of its last write.  It gets
+// it only while the GPU is idle; a GPU that starts meanwhile waits for its first address handshake.
+wire        blit_req, blit_arvalid, blit_awvalid, blit_wvalid, blit_wlast;
+wire [25:0] blit_araddr, blit_awaddr;
+wire [7:0]  blit_arlen, blit_awlen;
+wire [31:0] blit_wdata;
+wire [3:0]  blit_wstrb;
+reg         blit_own;
+// The GPU may take a read request back in the very clock in which the memory accepts it (its command fetch takes the
+// read port over from the texture cache, or software resets it).  Accepted reads are therefore counted by the answer
+// alone, and the port changes hands only after three clocks without any sign of the GPU.
+reg  [1:0]  gpu_rd_open;                 // GPU reads that have not delivered their last word yet
+reg  [1:0]  gpu_quiet;
+wire        gpu_rd_take = gpu_mem_rd_arready && !blit_own;
+wire        gpu_rd_end  = gpu_rd_rvalid && gpu_rd_rlast;
+wire        gpu_shows   = gpu_busy || gpu_rd_arvalid || gpu_wr_awvalid || gpu_rd_take || (gpu_rd_open != 2'd0);
+always @(posedge clk_cpu or negedge sdram_cpu_reset_n) begin
+    if (!sdram_cpu_reset_n) begin
+        blit_own    <= 1'b0;
+        gpu_rd_open <= 2'd0;
+        gpu_quiet   <= 2'd0;
+    end else begin
+        blit_own <= blit_own ? blit_req : (blit_req && (gpu_quiet == 2'd3) && !gpu_shows);
+        if (blit_own || gpu_shows)    gpu_quiet <= 2'd0;
+        else if (gpu_quiet != 2'd3)   gpu_quiet <= gpu_quiet + 2'd1;
+        if (gpu_rd_take != gpu_rd_end) gpu_rd_open <= gpu_rd_take ? gpu_rd_open + 2'd1 : gpu_rd_open - 2'd1;
+    end
+end
+blit2d blit (
+    .clk(clk_cpu), .reset_n(sdram_cpu_reset_n), .cpu_reset_n(reset_n_cpu_media),
+    .reg_wr(blit_reg_wr), .reg_addr(gpu_reg_addr[2:0]), .reg_wdata(gpu_reg_wdata), .reg_done(blit_reg_rdata),
+    .req(blit_req), .gnt(blit_own),
+    .m_arvalid(blit_arvalid), .m_arready(gpu_mem_rd_arready && blit_own), .m_araddr(blit_araddr), .m_arlen(blit_arlen),
+    .m_rvalid(gpu_mem_rd_rvalid && blit_own), .m_rdata(gpu_mem_rd_rdata), .m_rlast(gpu_mem_rd_rlast),
+    .m_awvalid(blit_awvalid), .m_awready(gpu_mem_wr_awready && blit_own), .m_awaddr(blit_awaddr), .m_awlen(blit_awlen),
+    .m_wvalid(blit_wvalid), .m_wready(gpu_mem_wr_wready && blit_own), .m_wdata(blit_wdata), .m_wstrb(blit_wstrb), .m_wlast(blit_wlast),
+    .m_bvalid(gpu_mem_wr_bvalid && blit_own)
+);
+assign gpu_mem_rd_arvalid = blit_own ? blit_arvalid : gpu_rd_arvalid;
+assign gpu_rd_arready     = gpu_mem_rd_arready && !blit_own;
+assign gpu_mem_rd_araddr  = blit_own ? {6'd0, blit_araddr} : gpu_rd_araddr;
+assign gpu_mem_rd_arlen   = blit_own ? blit_arlen : gpu_rd_arlen;
+assign gpu_rd_rvalid      = gpu_mem_rd_rvalid && !blit_own;
+assign gpu_rd_rdata       = gpu_mem_rd_rdata;
+assign gpu_rd_rlast       = gpu_mem_rd_rlast;
+assign gpu_mem_wr_awvalid = blit_own ? blit_awvalid : gpu_wr_awvalid;
+assign gpu_wr_awready     = gpu_mem_wr_awready && !blit_own;
+assign gpu_mem_wr_awaddr  = blit_own ? {6'd0, blit_awaddr} : gpu_wr_awaddr;
+assign gpu_mem_wr_awlen   = blit_own ? blit_awlen : gpu_wr_awlen;
+assign gpu_mem_wr_wvalid  = blit_own ? blit_wvalid : gpu_wr_wvalid;
+assign gpu_wr_wready      = gpu_mem_wr_wready && !blit_own;
+assign gpu_mem_wr_wdata   = blit_own ? blit_wdata : gpu_wr_wdata;
+assign gpu_mem_wr_wstrb   = blit_own ? blit_wstrb : gpu_wr_wstrb;
+assign gpu_mem_wr_wlast   = blit_own ? blit_wlast : gpu_wr_wlast;
+assign gpu_wr_bvalid      = gpu_mem_wr_bvalid && !blit_own;
+`else
 assign gpu_mem_rd_arvalid = gpu_rd_arvalid;
 assign gpu_rd_arready     = gpu_mem_rd_arready;
 assign gpu_mem_rd_araddr  = gpu_rd_araddr;
@@ -4066,6 +4130,7 @@ assign gpu_mem_wr_wdata   = gpu_wr_wdata;
 assign gpu_mem_wr_wstrb   = gpu_wr_wstrb;
 assign gpu_mem_wr_wlast   = gpu_wr_wlast;
 assign gpu_wr_bvalid      = gpu_mem_wr_bvalid;
+`endif
 `endif
 
 

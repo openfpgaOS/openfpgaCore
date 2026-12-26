@@ -104,3 +104,19 @@ DEFS += OS30_FIT_MARGIN_PS=300
 # For the boot screen.
 MEM_CLK_KHZ := 142500
 endif
+
+# Sprite blitter for the Diablo port (common/blit2d.v): BLIT2D=1 in addition to FASTPATH=1, own image (os20bab with the
+# audio bank) and own seed.
+#   make build VARIANT=os20 OS20_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 BLIT2D=1
+# It uses the memory port of the GPU while the GPU is idle. Programs that do not know it run as before.
+ifeq ($(BLIT2D),1)
+ifneq ($(VARIANT),os20)
+$(error BLIT2D=1 is made for os20)
+endif
+JOB         := os20-blit
+BITSTREAM   := os20b
+SEED_FILE   := seeds/os20-blit.seed
+PROFILE_QSF += fastpath/blit2d.qsf
+# Its writes are short groups: 16 posted ones, data latched at dispatch, and a waiting CPU read goes first.
+DEFS += INCLUDE_BLIT2D INCLUDE_SDRAM_WRITE_PIPE GPU_WQ_ENTRIES=16 INCLUDE_GPU_WQ_YIELD
+endif

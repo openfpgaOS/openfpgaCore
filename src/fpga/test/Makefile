@@ -746,6 +746,19 @@ review-regression: cpu-target-port lsu-shim sdram-response gpu-tex-cache-all axi
 	gpu-wrpath gpu-wstall scanout-race-pocket audio-mixer \
 	cram1-tex-chain cram1-cmap-chain cram1-cmap-refresh cram1-cmap-delay-min cram1-cmap-delay-max gpu-cram1-repro gpu-chain
 
+# Sprite blitter (BLIT2D=1 on os20): random sprites, tables, memory timing and resets against a C++ model.
+.PHONY: blit2d
+BLIT2D_SEEDS ?= 1 2 3 4 5 6 7 8
+BLIT2D_ROUNDS ?= 32
+blit2d: obj_dir_blit2d/Vblit2d
+	@for s in $(BLIT2D_SEEDS); do \
+		./obj_dir_blit2d/Vblit2d $$s $(BLIT2D_ROUNDS) || exit 1; \
+		./obj_dir_blit2d/Vblit2d $$s $(BLIT2D_ROUNDS) late || exit 1; \
+	done
+obj_dir_blit2d/Vblit2d: $(COMMON_DIR)/blit2d.v tb_blit2d_main.cpp blit2d_ref.h
+	$(VERILATOR) $(VERILATOR_FLAGS_NOTRACE) --x-assign unique --x-initial unique --public-flat-rw \
+		--top-module blit2d --Mdir obj_dir_blit2d $(filter %.v %.cpp,$^)
+
 # --- SDRAM ---
 sdram: $(SDRAM_DIR)/V$(SDRAM_TOP)
 	./$(SDRAM_DIR)/V$(SDRAM_TOP)

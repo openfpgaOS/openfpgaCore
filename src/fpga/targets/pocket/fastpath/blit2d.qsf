@@ -1,0 +1,2 @@
+# Sprite blitter of BLIT2D=1 (os20).
+set_global_assignment -name VERILOG_FILE ../../common/blit2d.v
