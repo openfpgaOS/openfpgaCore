@@ -625,7 +625,7 @@ SYSTEM_FLAGS = -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-CASEINCOMPLETE \
         gpu-wrpath gpu-wstall scanout-race scanout-race-pocket axi-periph bridge-cmd bridge-rx audio audio-mixer arbiter system system-mister run run-sram build clean \
         cram1-tex-chain cram1-cmap-chain gpu-cram1-repro
 
-all: sdram-all sram gpu gpu-persp axi-periph bridge-cmd bridge-rx audio audio-mixer arbiter hps-bridge hps-mouse hps-keyboard skid ddr3-fb
+all: sdram-all sram gpu gpu-persp axi-periph bridge-cmd ds-params bridge-rx audio audio-mixer arbiter hps-bridge hps-mouse hps-keyboard skid ddr3-fb
 
 .PHONY: cpu-target-port gpu-math lsu-coalescer-proof
 cpu-target-port: obj_dir_cpu_port/Vcpu_target_port obj_dir_cpu_port_per/Vcpu_target_port_per
@@ -667,6 +667,22 @@ obj_dir_cram0_%/Vtb_cram0_burst: $(CRAM0_TB_SRCS) $(TARGET_DIR)/os30/core_top.v 
 	$(VERILATOR) --cc --exe --build -O3 --x-initial unique -Wno-fatal -Wno-lint -Wno-MULTIDRIVEN \
 		$(CRAM0_TB_FLAGS) --top-module tb_cram0_burst --Mdir $(@D) -I$(@D) -I$(TARGET_DIR) -I$(COMMON_DIR) -I. \
 		$(CRAM0_TB_SRCS) $(@D)/fifo.v tb_cram0_burst_main.cpp
+
+# Data-slot commands: the CPU -> clk_74a parameter path of both Pocket
+# core_tops as it is, into the real core_bridge_cmd. _lean is the path of
+# FASTPATH=1 (INCLUDE_LEAN_CDC).
+.PHONY: ds-params
+DS_PARAMS_SRCS = tb_ds_params.v altsyncram_stub.v $(TARGET_DIR)/core_bridge_cmd.v \
+	$(TARGET_DIR)/apf/mf_datatable.v $(TARGET_DIR)/apf/common.v
+DS_PARAMS_RUNS = base base_lean os30 os30_lean
+ds-params: $(DS_PARAMS_RUNS:%=obj_dir_ds_params_%/Vtb_ds_params)
+	@for r in $(DS_PARAMS_RUNS); do printf '%s: ' $$r; ./obj_dir_ds_params_$$r/Vtb_ds_params || exit 1; done
+obj_dir_ds_params_%/Vtb_ds_params: $(DS_PARAMS_SRCS) $(TARGET_DIR)/core_top.v $(TARGET_DIR)/os30/core_top.v \
+		tb_ds_params_main.cpp tb_ds_params_section.py
+	@mkdir -p $(@D)
+	python3 tb_ds_params_section.py $(TARGET_DIR)/$(if $(findstring os30,$*),os30/)core_top.v $(@D)
+	$(VERILATOR) $(VERILATOR_FLAGS_NOTRACE) $(BRIDGE_CMD_FLAGS) -Wno-PINMISSING $(if $(findstring lean,$*),-DINCLUDE_LEAN_CDC) \
+		--top-module tb_ds_params --Mdir $(@D) -I$(@D) $(DS_PARAMS_SRCS) tb_ds_params_main.cpp
 
 .PHONY: lsu-shim
 lsu-shim: obj_dir_lsu_shim/Vlsu_axi_shim

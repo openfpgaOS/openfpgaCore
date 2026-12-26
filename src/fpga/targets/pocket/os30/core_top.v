@@ -2162,6 +2162,7 @@ end
     wire [31:0]  target_buffer_param_struct = cpu_target_buffer_param_struct;
     wire [31:0]  target_buffer_resp_struct = cpu_target_buffer_resp_struct;
 `else
+    reg target_dataslot_getfile_1;
     reg [15:0]  target_dataslot_id;
     reg [31:0]  target_dataslot_slotoffset;
     reg [31:0]  target_dataslot_bridgeaddr;
@@ -2191,9 +2192,12 @@ end
         target_dataslot_openfile_1 <= target_dataslot_openfile;
 
 `ifndef INCLUDE_LEAN_CDC
+        target_dataslot_getfile_1 <= target_dataslot_getfile;
+
         if ((target_dataslot_read && !target_dataslot_read_1) ||
             (target_dataslot_write && !target_dataslot_write_1) ||
-            (target_dataslot_openfile && !target_dataslot_openfile_1)) begin
+            (target_dataslot_openfile && !target_dataslot_openfile_1) ||
+            (target_dataslot_getfile && !target_dataslot_getfile_1)) begin
             target_dataslot_id <= cpu_ds_id_sync2;
             target_dataslot_slotoffset <= cpu_ds_slotoffset_sync2;
             target_dataslot_bridgeaddr <= cpu_ds_bridgeaddr_sync2;
