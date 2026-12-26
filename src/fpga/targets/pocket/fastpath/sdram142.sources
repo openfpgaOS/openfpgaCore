@@ -1,0 +1,2 @@
+# SDRAM_142=1 on os20 and os25: the SDRAM controller of os30.
+io_sdram.v os30/io_sdram.v

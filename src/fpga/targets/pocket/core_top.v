@@ -5,6 +5,26 @@
 // Instantiated by the real top-level: apf_top
 //
 
+// INCLUDE_OS30_SDRAM_FAST with INCLUDE_SDRAM_RATIO: SDRAM and picture fetch on a faster clock of the same PLL, as in os30/core_top.v
+`ifdef INCLUDE_OS30_SDRAM166
+`define OS30_SDRAM_BRIDGED
+`endif
+`ifdef INCLUDE_OS30_SDRAM_FAST
+`define OS30_SDRAM_BRIDGED
+`ifndef OS30_SDRAM_FAST_MHZ
+`define OS30_SDRAM_FAST_MHZ 133
+`endif
+`ifndef OS30_SDRAM_FAST_CLKOUT
+`define OS30_SDRAM_FAST_CLKOUT 2
+`endif
+`ifndef OS30_SDRAM_FAST_PHASE_PS
+`define OS30_SDRAM_FAST_PHASE_PS 0
+`endif
+`ifndef OS30_SDRAM_FAST_RD_HALF
+`define OS30_SDRAM_FAST_RD_HALF 1
+`endif
+`endif
+
 `default_nettype none
 
 module core_top (
@@ -1248,6 +1268,17 @@ wire            ram1_word_queue_pending;
 // a beat pair and the burst was refused instead of committed skewed).
 // Read-only at sysreg 0xCC; bready is tied high so bvalid is 1-cycle.
 wire [31:0] scanout_fetch_diag;
+`ifdef OS30_SDRAM_BRIDGED
+`ifdef EXCLUDE_SCANOUT_DIAG
+wire [31:0] scanout_fetch_diag_cpu = 32'd0;   // no short-fetch warning, as in os30 (EXCLUDE_SYSREG_DIAG_READBACK)
+`else
+// The scanout counts on the SDRAM clock. One register on each clock, so that only a plain register to register path crosses.
+(* preserve, dont_replicate *) reg [31:0] scanout_fetch_diag_ram;
+(* preserve, dont_replicate *) reg [31:0] scanout_fetch_diag_cpu;
+always @(posedge clk_ram_controller) scanout_fetch_diag_ram <= scanout_fetch_diag;
+always @(posedge clk_cpu) scanout_fetch_diag_cpu <= scanout_fetch_diag_ram;
+`endif
+`endif
 reg [31:0] sdram_wlast_errs = 32'd0;
 always @(posedge clk_cpu)
     if (arb_s_bvalid && arb_s_bresp == 2'b10)
@@ -2824,7 +2855,11 @@ assign video_hs = vidout_hs;
         .analogizer_voffset(signed_voff_cpu),
         .mouse_speed_pct(mouse_speed_cpu),
         .sdram_wlast_err(sdram_wlast_errs),
+`ifdef OS30_SDRAM_BRIDGED
+        .scanout_fetch_diag(scanout_fetch_diag_cpu),
+`else
         .scanout_fetch_diag(scanout_fetch_diag),
+`endif
         .analogizer_cpu_wr_toggle(analogizer_cpu_wr_toggle),
         .analogizer_cpu_wr_settings(analogizer_cpu_wr_settings),
         .analogizer_cpu_wr_hoffset(analogizer_cpu_wr_hoffset),
@@ -2954,7 +2989,9 @@ assign video_hs = vidout_hs;
     // the commit pulse, so the option is off there.
     localparam SDRAM_WRITE_PIPE =
 `ifdef INCLUDE_SDRAM_WRITE_PIPE
-  `ifdef INCLUDE_OS30_SDRAM166
+  `ifdef INCLUDE_SDRAM_RATIO
+        1;   // this bridge carries the commit pulse
+  `elsif OS30_SDRAM_BRIDGED
         0;
   `else
         1;
@@ -2975,7 +3012,7 @@ assign video_hs = vidout_hs;
         // final beat is queued, instead of splitting 8-beat bursts 2 + 6.
         .GPU_WQ_WHOLE_BURST(`ifdef INCLUDE_SDRAM_WHOLE_BURSTS 1 `else 0 `endif),
         .GPU_WRITE_QUEUE_DEPTH(`ifdef GPU_WQ_ENTRIES `GPU_WQ_ENTRIES `else `ifdef INCLUDE_GPU_WQ16 16 `else 8 `endif `endif),
-`ifdef INCLUDE_OS30_SDRAM166
+`ifdef OS30_SDRAM_BRIDGED
         .BUFFERED_SLAVE(1'b1)
 `else
         .BUFFERED_SLAVE(1'b0)
@@ -3080,7 +3117,7 @@ assign video_hs = vidout_hs;
     wire mem_s_bready, mem_s_wcont;
     wire mem_s_bcommit;
     wire sdram_fast_reset_n, sdram_cpu_reset_n;
-`ifdef INCLUDE_OS30_SDRAM166
+`ifdef OS30_SDRAM_BRIDGED
     // PLL reset only: the memory fabric must finish saves across CPU resets.
     reg [2:0] sdram_fast_reset_sync = 0;
     reg [2:0] sdram_cpu_reset_sync = 0;
@@ -3092,6 +3129,38 @@ assign video_hs = vidout_hs;
         else sdram_cpu_reset_sync <= {sdram_cpu_reset_sync[1:0], 1'b1};
     assign sdram_fast_reset_n = sdram_fast_reset_sync[2];
     assign sdram_cpu_reset_n = sdram_cpu_reset_sync[2];
+`ifdef INCLUDE_SDRAM_RATIO
+    wire scan_cfg_take;
+    // Both clocks from one PLL: single registers across, timed like any other path.
+    assign mem_s_bready = 1'b1;
+    sdram_ratio_bridge sdram_ratio (
+        .s_clk(clk_cpu), .m_clk(clk_ram_controller), .reset_n(pll_ram_locked),
+        .s_arvalid(arb_s_arvalid), .m_arvalid(mem_s_arvalid),
+        .s_arready(arb_s_arready), .m_arready(mem_s_arready),
+        .s_araddr(arb_s_araddr), .m_araddr(mem_s_araddr),
+        .s_arlen(arb_s_arlen), .m_arlen(mem_s_arlen),
+        .s_rvalid(arb_s_rvalid), .m_rvalid(mem_s_rvalid),
+        .s_rready(arb_s_rready), .m_rready(mem_s_rready),
+        .s_rdata(arb_s_rdata), .m_rdata(mem_s_rdata),
+        .s_rresp(arb_s_rresp), .m_rresp(mem_s_rresp),
+        .s_rlast(arb_s_rlast), .m_rlast(mem_s_rlast),
+        .s_awvalid(arb_s_awvalid), .m_awvalid(mem_s_awvalid),
+        .s_awready(arb_s_awready), .m_awready(mem_s_awready),
+        .s_awaddr(arb_s_awaddr), .m_awaddr(mem_s_awaddr),
+        .s_awlen(arb_s_awlen), .m_awlen(mem_s_awlen),
+        .s_wvalid(arb_s_wvalid), .m_wvalid(mem_s_wvalid),
+        .s_wready(arb_s_wready), .m_wready(mem_s_wready),
+        .s_wdata(arb_s_wdata), .m_wdata(mem_s_wdata),
+        .s_wstrb(arb_s_wstrb), .m_wstrb(mem_s_wstrb),
+        .s_wlast(arb_s_wlast), .m_wlast(mem_s_wlast),
+        .s_bvalid(arb_s_bvalid), .m_bvalid(mem_s_bvalid),
+        .s_bresp(arb_s_bresp), .m_bresp(mem_s_bresp),
+        .s_wcont(arb_s_wcont), .m_wcont(mem_s_wcont),
+        .s_bcommit(arb_s_bcommit), .m_bcommit(mem_s_bcommit),
+        // The picture output fetches on the fast clock itself.
+        .scan_req(1'b0), .m_scan_req(), .m_scan_done(1'b0), .scan_done(), .m_capture(scan_cfg_take)
+    );
+`else
     assign mem_s_wcont = 1'b0; // Clock crossing can insert WVALID bubbles.
     assign arb_s_bcommit = 1'b0; // SDRAM_WRITE_PIPE is 0 with the bridge.
     axi_sdram_clock_bridge sdram_clock_bridge (
@@ -3118,6 +3187,7 @@ assign video_hs = vidout_hs;
         .s_bresp(arb_s_bresp), .m_bresp(mem_s_bresp),
         .s_bready(1'b1), .m_bready(mem_s_bready)
     );
+`endif
 `else
     assign mem_s_arvalid = arb_s_arvalid;
     assign arb_s_arready = mem_s_arready;
@@ -3314,6 +3384,24 @@ assign video_hs = vidout_hs;
     wire        video_burst_data_valid;
     wire        video_burst_data_done;
     
+`ifdef INCLUDE_SDRAM_RATIO
+    // Picture settings: CPU clock registers, read by the scanout on the SDRAM clock.
+    wire [24:0] scan_fb_display_addr;
+    wire [2:0] scan_color_mode;
+    wire [9:0] scan_fb_width;
+    wire [9:0] scan_fb_height;
+    wire [15:0] scan_fb_stride;
+    wire [24:0] scan_analog_src_fb_addr;
+    wire [2:0] scan_analog_src_color_mode;
+    wire [9:0] scan_analog_src_fb_width;
+    wire [9:0] scan_analog_src_fb_height;
+    wire [15:0] scan_analog_src_fb_stride;
+    // One register on the fast clock takes all of them at the same edge, not at one that comes too soon after the CPU clock.
+    (* preserve, dont_replicate *) reg [127:0] scan_cfg;
+    always @(posedge clk_ram_controller) if (scan_cfg_take) scan_cfg <= {fb_display_addr, color_mode, fb_width, fb_height, fb_stride, analog_src_fb_addr, analog_src_color_mode, analog_src_fb_width, analog_src_fb_height, analog_src_fb_stride};
+    assign {scan_fb_display_addr, scan_color_mode, scan_fb_width, scan_fb_height, scan_fb_stride, scan_analog_src_fb_addr, scan_analog_src_color_mode, scan_analog_src_fb_width, scan_analog_src_fb_height, scan_analog_src_fb_stride} = scan_cfg;
+`endif
+
     video_CRT_scanout_indexed_BRAM #(
         // No Analogizer ⇒ no consumer for the analog raster: prune the
         // dedicated 240p fetch, the analog leg of the shared output
@@ -3376,11 +3464,19 @@ assign video_hs = vidout_hs;
         .analog_vblank(analogizer_scan_vblank),
         .analog_hsync(analogizer_scan_hsync),
         .analog_vsync(analogizer_scan_vsync),
+`ifdef INCLUDE_SDRAM_RATIO
+        .fb_base_addr(scan_fb_display_addr),
+        .color_mode(scan_color_mode),
+        .fb_width(scan_fb_width),
+        .fb_height(scan_fb_height),
+        .fb_stride(scan_fb_stride),
+`else
         .fb_base_addr(fb_display_addr),
         .color_mode(color_mode),
         .fb_width(fb_width),
         .fb_height(fb_height),
         .fb_stride(fb_stride),
+`endif
         .out_width(crt_h_active),
         .out_height(crt_v_active),
         // Analog framebuffer params, driven from the dedicated analog-fb
@@ -3388,11 +3484,19 @@ assign video_hs = vidout_hs;
         // buffer, geometry = the app's geometry held independently of the LCD.
         // In Pocket LCD = On/Off this equals the app the LCD shows; in Terminal
         // the LCD switches to the console while the analog keeps the app.
+`ifdef INCLUDE_SDRAM_RATIO
+        .analog_fb_base_addr(scan_analog_src_fb_addr),
+        .analog_color_mode(scan_analog_src_color_mode),
+        .analog_fb_width(scan_analog_src_fb_width),
+        .analog_fb_height(scan_analog_src_fb_height),
+        .analog_fb_stride(scan_analog_src_fb_stride),
+`else
         .analog_fb_base_addr(analog_src_fb_addr),
         .analog_color_mode(analog_src_color_mode),
         .analog_fb_width(analog_src_fb_width),
         .analog_fb_height(analog_src_fb_height),
         .analog_fb_stride(analog_src_fb_stride),
+`endif
         // Output geometry = the LCD output size (crt_h/v_active), NOT the app's
         // native FB size. The analog vertical scaler then upscales the native
         // app (e.g. 320x240) to fill the 480p frame, exactly like the LCD/vidout
@@ -4175,7 +4279,10 @@ mf_pllbase mp1 (
 // derived-clock paths (ic|mp_ram|altera_pll_i|...) hold for both.  The
 // actual frequency is advertised to firmware via CLK_FREQ_HZ (sysreg 0xD4,
 // CLK_HZ parameter on axi_periph_slave below).
-`ifdef INCLUDE_OS30_SDRAM166
+`ifdef INCLUDE_OS30_SDRAM_FAST
+mf_pllram_fast #(.MHZ(`OS30_SDRAM_FAST_MHZ),
+                 .PHASE_PS(`OS30_SDRAM_FAST_PHASE_PS)) mp_ram (
+`elsif INCLUDE_OS30_SDRAM166
 mf_pllram_166 mp_ram (
 `elsif INCLUDE_CLK90
 mf_pllram_90 mp_ram (
@@ -4190,11 +4297,11 @@ mf_pllram_133 mp_ram (
     .rst            ( 0 ),
     .outclk_0       ( clk_ram_controller ),
     .outclk_1       ( clk_ram_chip ),
-    .outclk_2       ( `ifdef INCLUDE_OS30_SDRAM166 clk_cpu `endif ),
+    .outclk_2       ( `ifdef OS30_SDRAM_BRIDGED clk_cpu `endif ),
     .locked         ( pll_ram_locked )
 );
 
-`ifndef INCLUDE_OS30_SDRAM166
+`ifndef OS30_SDRAM_BRIDGED
 assign clk_cpu = clk_ram_controller;
 `endif
 
@@ -4226,7 +4333,17 @@ io_sdram #(
     .BANK_ROW_TRACK(0)
 `endif
     , .WR_DATA_LATCH(SDRAM_WRITE_PIPE)
-`ifdef INCLUDE_OS30_SDRAM166
+`ifdef INCLUDE_OS30_SDRAM_FAST
+    // Cycle counts of the 166 MHz preset are also legal (slightly long) at
+    // 133/150 MHz.  Refresh every 7.36 us as at 100 MHz.
+    , .FAST_166(1)
+    , .REFRESH_INTERVAL((`OS30_SDRAM_FAST_MHZ == 166) ? 1227 :
+                        (`OS30_SDRAM_FAST_MHZ == 150) ? 1104 :
+                        (`OS30_SDRAM_FAST_MHZ == 142) ? 1050 :   // INCLUDE_SDRAM_RATIO
+                        981)
+    , .FAST_RD_HALF(`OS30_SDRAM_FAST_RD_HALF)
+    , .FAST_CLKOUT(`OS30_SDRAM_FAST_CLKOUT)
+`elsif INCLUDE_OS30_SDRAM166
     , .FAST_166(1), .REFRESH_INTERVAL(1222)
 `elsif INCLUDE_CLK90
     // 90 MHz: rescale the refresh divider (736 x 11.11 ns = 8.18 us would

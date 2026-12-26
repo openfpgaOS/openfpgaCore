@@ -1,0 +1,3 @@
+# Area, for the images that are almost full: os30, and os20 with the sprite blitter, at SDRAM_142=1.
+set_global_assignment -name PRE_MAPPING_RESYNTHESIS OFF
+set_global_assignment -name AUTO_RESOURCE_SHARING ON

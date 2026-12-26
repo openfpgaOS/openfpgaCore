@@ -409,7 +409,8 @@ firmware: bootloader job-mif os
 # A variant profile (e.g. os30 OS30_HALFLIFE=1) may append its own settings file.
 VARIANT_QSF := $(wildcard variants/$(VARIANT).qsf) $(PROFILE_QSF)
 # Optional exact-source snapshots for one variant; other variants retain the master.
-VARIANT_SOURCE_MAP := $(wildcard variants/$(VARIANT).sources)
+# A profile (fastpath/fastpath.mk) may add its own map.
+VARIANT_SOURCE_MAP := $(wildcard variants/$(VARIANT).sources) $(PROFILE_SOURCE_MAP)
 NETLIST_EXTRA_FILES := $(VARIANT_QSF) $(VARIANT_SOURCE_MAP) $(wildcard variants/$(VARIANT).sdc)
 ifneq ($(filter INCLUDE_AUDIO_MIXER_BANK INCLUDE_AUDIO_MIXER_COMPACT,$(VARIANT_DEFS)),)
 NETLIST_EXTRA_FILES += os30_audio_mixer_compact.vh

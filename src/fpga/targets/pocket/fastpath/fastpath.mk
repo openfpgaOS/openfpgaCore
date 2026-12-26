@@ -83,28 +83,6 @@ DEFS += INCLUDE_GEOM_PIPE INCLUDE_VTX_THROUGH INCLUDE_DERIVE_PIPELINE INCLUDE_TR
 DEFS += INCLUDE_EW_SKIP_ZEROS INCLUDE_EW_EARLY INCLUDE_PERSP_PAIR
 endif
 
-# SDRAM and its controller at 142.5 MHz, CPU and GPU stay at 95 MHz (3:2, one PLL). SDRAM_142=1 in addition to FASTPATH=1.
-#   make build VARIANT=os30 OS30_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_142=1
-# The logic closes timing. The memory pins cannot be signed off on paper at this rate, so the timing report shows them as
-# failed. Clock phase and read point (fastpath/sdram142.qsf) come from a 30 minute test on one Pocket, where 29 of 48
-# phases had no errors.
-ifeq ($(SDRAM_142),1)
-ifneq ($(VARIANT),os30)
-$(error SDRAM_142=1 is made for os30)
-endif
-JOB         := $(VARIANT)-sdram142
-BITSTREAM   := $(VARIANT)m
-SEED_FILE   := seeds/$(VARIANT)-sdram142.seed
-PROFILE_QSF := $(filter-out fastpath/clocks.qsf,$(PROFILE_QSF)) fastpath/sdram142.qsf
-# Timing only: shorter SDRAM controller paths, a register behind the line address product of the picture output (one clock
-# more per line), and the burst length of the render cache from its own register.
-DEFS += INCLUDE_SDRAM_SHORT INCLUDE_SDRAM_SHORT2 INCLUDE_SCAN_CALC_PIPE INCLUDE_RC_FIRST_LEN
-# The fitter aims for 0.3 ns more than needed on the SDRAM clock and half of it on the CPU clock (core_constraints.sdc).
-DEFS += OS30_FIT_MARGIN_PS=300
-# For the boot screen.
-MEM_CLK_KHZ := 142500
-endif
-
 # Sprite blitter for the Diablo port (common/blit2d.v): BLIT2D=1 in addition to FASTPATH=1, own image (os20bab with the
 # audio bank) and own seed.
 #   make build VARIANT=os20 OS20_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 BLIT2D=1
@@ -119,4 +97,39 @@ SEED_FILE   := seeds/os20-blit.seed
 PROFILE_QSF += fastpath/blit2d.qsf
 # Its writes are short groups: 16 posted ones, data latched at dispatch, and a waiting CPU read goes first.
 DEFS += INCLUDE_BLIT2D INCLUDE_SDRAM_WRITE_PIPE GPU_WQ_ENTRIES=16 INCLUDE_GPU_WQ_YIELD
+endif
+
+# SDRAM and its controller at 142.5 MHz, CPU and GPU stay at 95 MHz (3:2, one PLL). SDRAM_142=1 in addition to FASTPATH=1,
+# on os20 with or without BLIT2D=1.
+#   make build VARIANT=os30 OS30_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_142=1
+#   make build VARIANT=os25 OS25_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_142=1
+#   make build VARIANT=os20 OS20_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_142=1 BLIT2D=1
+# The logic closes timing. The memory pins cannot be signed off on paper at this rate, so the timing report shows them as
+# failed. Clock phase and read point (fastpath/sdram142.qsf) come from a 30 minute test on one Pocket, where 29 of 48
+# phases had no errors.
+ifeq ($(SDRAM_142),1)
+JOB         := $(VARIANT)$(if $(filter 1,$(BLIT2D)),-blit)-sdram142
+BITSTREAM   := $(BITSTREAM:f=)m
+SEED_FILE   := seeds/$(JOB).seed
+PROFILE_QSF := $(filter-out fastpath/clocks.qsf,$(PROFILE_QSF)) fastpath/sdram142.qsf
+# Timing only: shorter SDRAM controller paths and a register behind the line address product of the picture output (one
+# clock more per line).
+DEFS += INCLUDE_SDRAM_SHORT INCLUDE_SCAN_CALC_PIPE
+ifeq ($(VARIANT),os30)
+PROFILE_QSF += fastpath/sdram142-area.qsf
+# Timing only: more short controller paths, and the burst length of the render cache from its own register.
+DEFS += INCLUDE_SDRAM_SHORT2 INCLUDE_RC_FIRST_LEN
+# The fitter aims for 0.3 ns more than needed on the SDRAM clock and half of it on the CPU clock (core_constraints.sdc).
+DEFS += OS30_FIT_MARGIN_PS=300
+else
+# The controller of os30 has the read and clock options for this rate.
+PROFILE_SOURCE_MAP := fastpath/sdram142.sources
+endif
+ifeq ($(BLIT2D),1)
+# os20 is almost full with the blitter: area settings, and no counter for short picture fetches (it only prints a warning).
+PROFILE_QSF += fastpath/sdram142-area.qsf
+DEFS += EXCLUDE_SCANOUT_DIAG
+endif
+# For the boot screen.
+MEM_CLK_KHZ := 142500
 endif
