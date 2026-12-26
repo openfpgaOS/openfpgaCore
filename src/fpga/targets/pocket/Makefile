@@ -357,6 +357,14 @@ bootloader:
 	    printf "$(C_OK)[boot] Done$(C_RESET)\n"; \
 	fi
 
+# A build whose SDRAM does not run at the CPU clock (MEM_CLK_KHZ, fastpath/fastpath.mk) gets its own copy of the
+# boot ROM image with that clock in it, for the boot screen. Quartus looks for firmware.mif in the job's folder first.
+.PHONY: job-mif
+job-mif: bootloader
+	@mkdir -p $(BDIR)
+	@rm -f $(BDIR)/firmware.mif
+	$(if $(MEM_CLK_KHZ),@python3 $(ROOT_DIR)/tools/mif_memory_clock.py firmware.mif $(BDIR)/firmware.mif $(MEM_CLK_KHZ))
+
 os:
 	@printf "$(C_HEAD)[os]$(C_RESET) Building os.bin...\n"
 	@$(FW_MAKE) os.bin TARGET=$(TARGET)
@@ -366,7 +374,7 @@ os:
 # The MIF patch runs in the SAME containerized Quartus as the build (exec
 # mode of quartus-container.sh) — patching a container-built .sof with a
 # host Quartus is exactly the compiler mixing this Makefile forbids.
-firmware: bootloader os
+firmware: bootloader job-mif os
 	@if [ -f $(QOUT)/$(PROJECT).sof ]; then \
 		printf "$(C_HEAD)[fw]$(C_RESET) Patching .sof MIF with new bootloader ($(VARIANT))...\n"; \
 		$(QRUN) bash -c 'quartus_cdb $(PROJECT) --update_mif && quartus_asm $(PROJECT)' > /dev/null 2>&1; \
@@ -466,6 +474,7 @@ $(BDIR)/ap_core.qsf: ap_core.qsf ap_core.qpf $(SEED_INPUT) variants/$(VARIANT).m
 	@# all-zeros (Critical Warning 127003) → the boot ROM is dead and the core
 	@# never starts.  This is the container-build "stopped booting" bug.
 	@echo "set_global_assignment -name SEARCH_PATH $(CURDIR)" >> $(BDIR)/ap_core.qsf.tmp
+	$(if $(MEM_CLK_KHZ),@sed -i.bak 's#$(CURDIR)/firmware.mif$$#$(CURDIR)/$(BDIR)/firmware.mif#' $(BDIR)/ap_core.qsf.tmp && rm -f $(BDIR)/ap_core.qsf.tmp.bak)
 	@cp ap_core.qpf $(BDIR)/ap_core.qpf
 	@mv $(BDIR)/ap_core.qsf.tmp $(BDIR)/ap_core.qsf
 	@printf "  $(C_OK)qsf$(C_RESET) → $(BDIR)/ (abspath sources + $(VARIANT) macros + seed $(SEED))\n"
@@ -496,7 +505,7 @@ compile: build
 #   docker build -t openfpgaos-quartus tools/docker/   (tools/docker/Dockerfile)
 # Outputs land in $(BDIR) (its own db/ + output_files/), fully isolated per job,
 # with the VERILOG_MACROs + SEED baked into $(BDIR)/ap_core.qsf.
-build: $(PROJECT_CPU) bootloader $(BDIR)/ap_core.qsf
+build: $(PROJECT_CPU) bootloader job-mif $(BDIR)/ap_core.qsf
 	@test -n "$(SEED)" || { printf "$(C_ERR)[fpga] No seed stored for VARIANT=$(VARIANT) — expected $(SEED_FILE)$(C_RESET)\n"; exit 1; }
 	@# Seed/netlist pairing guard: a stored seed is only meaningful on the
 	@# exact netlist it was swept on — ANY RTL delta reshuffles placement

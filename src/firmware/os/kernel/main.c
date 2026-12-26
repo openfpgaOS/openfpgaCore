@@ -112,12 +112,19 @@ static void boot_logo(const char *color) {
     of_term_puts("    /_/_/_/___\\___/_/ |_|\n");
     of_term_puts("   / __ \\/ __/\n");
     of_term_puts("  / /_/ /\\ \\\n");
-    of_term_puts("  \\____/___/  \033[93mv1.0.0\033[0m\n\n");
+    of_term_puts("  \\____/___/  \033[93mv1.1.0\033[0m\n\n");
 }
 
 static void status_ok(void) {
     of_term_puts(" \033[92mOK\033[0m\n");
 }
+
+/* SDRAM clock in kHz, behind the marker 'MCLK'.  It sits in the boot ROM image,
+ * which belongs to one bitstream: a build whose SDRAM does not run at the CPU
+ * clock writes its value there (tools/mif_memory_clock.py).  0: CPU clock.
+ * volatile: the compiler must not use the value of this file. */
+__attribute__((section(".rodata.boot.memory_clock"), used))
+static const volatile uint32_t boot_memory_clock[2] = { 0x4B4C434Du, 0u };
 
 static void status_fail(void) {
     of_term_puts(" \033[91mFAIL\033[0m\n");
@@ -490,9 +497,15 @@ void os_main(void) {
      * CLK_FREQ_HZ (0xD4).  On a self-tuning (CLK_AUTOTUNE) core this is
      * the one persistent on-screen proof of which clock the board chose
      * — a marginal-module board that dropped to 90 MHz shows it here,
-     * which is exactly what a field photo needs to say. */
-    of_term_printf("  Clock.............  %u MHz\n",
-                   (unsigned)((CPU_FREQ_HZ + 500000u) / 1000000u));
+     * which is exactly what a field photo needs to say.
+     * CPU first, then SDRAM: "95/142.5 MHz". */
+    unsigned cpu_mhz = (unsigned)((CPU_FREQ_HZ + 500000u) / 1000000u);
+    unsigned mem_khz = (unsigned)boot_memory_clock[1];
+    unsigned mem_tenths = mem_khz ? (mem_khz + 50u) / 100u : cpu_mhz * 10u;
+    of_term_printf("  Clock.............  %u/%u", cpu_mhz, mem_tenths / 10u);
+    if (mem_tenths % 10u)
+        of_term_printf(".%u", mem_tenths % 10u);
+    of_term_puts(" MHz\n");
 
     /* Disk backend banner: SD = production (green), UART = service
      * host attached (yellow), none = file I/O will fail (red).

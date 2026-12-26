@@ -101,4 +101,6 @@ PROFILE_QSF := $(filter-out fastpath/clocks.qsf,$(PROFILE_QSF)) fastpath/sdram14
 DEFS += INCLUDE_SDRAM_SHORT INCLUDE_SDRAM_SHORT2 INCLUDE_SCAN_CALC_PIPE INCLUDE_RC_FIRST_LEN
 # The fitter aims for 0.3 ns more than needed on the SDRAM clock and half of it on the CPU clock (core_constraints.sdc).
 DEFS += OS30_FIT_MARGIN_PS=300
+# For the boot screen.
+MEM_CLK_KHZ := 142500
 endif
