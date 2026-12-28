@@ -18,7 +18,8 @@ module sync_fifo #(
     parameter WIDTH = 32,
     parameter DEPTH = 16,
     parameter ADDR_WIDTH = 4,
-    parameter RAMSTYLE = ""
+    parameter RAMSTYLE = "",
+    parameter REG_EMPTY = 0          // empty from a register, same value in the same cycle
 ) (
     input  wire                  clk,
     input  wire                  reset,
@@ -42,7 +43,19 @@ localparam [ADDR_WIDTH:0] COUNT_ZERO = {ADDR_WIDTH+1{1'b0}};
 localparam [ADDR_WIDTH:0] COUNT_ONE  = {{ADDR_WIDTH{1'b0}}, 1'b1};
 localparam [ADDR_WIDTH:0] COUNT_DEPTH = DEPTH;
 
-assign empty = (count == COUNT_ZERO);
+generate if (REG_EMPTY) begin : g_reg_empty
+    reg empty_r;
+    initial empty_r = 1'b1;
+    always @(posedge clk)
+        if (reset || clear) empty_r <= 1'b1;
+        else if (do_push != do_pop) empty_r <= do_pop && (count == COUNT_ONE);
+    assign empty = empty_r;
+`ifdef VERILATOR
+    always @(posedge clk) if (!reset && empty_r != (count == COUNT_ZERO)) $fatal(1, "MISMATCH sync_fifo empty");
+`endif
+end else begin : g_cmp_empty
+    assign empty = (count == COUNT_ZERO);
+end endgenerate
 assign full  = (count == COUNT_DEPTH);
 assign dout  = mem[rd_ptr];
 

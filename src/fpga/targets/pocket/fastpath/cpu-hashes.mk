@@ -5,3 +5,6 @@ FASTPATH_CPU_IN_os25  := 437329e8b958dac6c59797961abfb5c1f3dd94e26e167156bef2fe2
 FASTPATH_CPU_OUT_os25 := 2adbac73ee8ada11029e1d3f4748b174ef83be4b841f31d99dd27c4ca65a99d8
 FASTPATH_CPU_IN_os30  := cbaf14c304f4e564addd0de8c02cd965d946f78ca3f492a01d72b8c398350b4e
 FASTPATH_CPU_OUT_os30 := 830be6f34876235c044015af06e122902eaca4451ded96da42c097e200f43605
+# The same netlists after <variant>-latebranch-timing.patch instead: a conditional branch does not wait for a load.
+LATEBRANCH_CPU_OUT_os25 := e59528229e62bf32ec26cf2e6273fd494ab47bc720115681771517ffda49650e
+LATEBRANCH_CPU_OUT_os30 := 1eb321b8f3c5d7feabdca5adc879a6f98e907fe0d1968d196e22e3bd9cd807e5

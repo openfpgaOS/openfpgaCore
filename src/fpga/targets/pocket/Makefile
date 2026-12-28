@@ -70,10 +70,12 @@ endif
 # Opt-in: shorter memory path and the CPU for it, on top of the optimized profiles.
 ifeq ($(FASTPATH),1)
 include fastpath/fastpath.mk
-else ifneq ($(filter 1,$(SDRAM_142)),)
-$(error SDRAM_142=1 needs FASTPATH=1)
+else ifneq ($(filter 1,$(SDRAM_142) $(SDRAM_158) $(SDRAM_160)),)
+$(error SDRAM_142=1, SDRAM_158=1 and SDRAM_160=1 need FASTPATH=1)
 else ifeq ($(BLIT2D),1)
 $(error BLIT2D=1 needs FASTPATH=1)
+else ifeq ($(GPU_FLOW),1)
+$(error GPU_FLOW=1 needs FASTPATH=1)
 endif
 VARIANT_DEFS := $(DEFS)
 

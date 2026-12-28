@@ -91,7 +91,7 @@ wire burst_interrupt_w = cmd_is_rw_bst;   // shared RW/BST term (bank-blind)
 // 1) Registered cmd output in io_sdram (adds 1 cycle to cmd→model path)
 // 2) phy_dq_latched register in io_sdram (adds 1 cycle to model→capture path)
 // Net: model needs CAS-1 stages to align data with enable_dq_read_4.
-localparam CAS_LATENCY = 2;
+localparam CAS_LATENCY = `ifdef TB_CAS `TB_CAS `else 2 `endif ;
 localparam T_RCD       = 2;   // ACT to READ/WRITE
 localparam T_RP        = 2;   // Precharge to ACT
 localparam T_WR        = 2;   // Write recovery

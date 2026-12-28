@@ -59,6 +59,37 @@ io_sdram_test.v: $(TARGET_DIR)/io_sdram.v Makefile
 	  -e 's/phy_dq_neg <= phy_dq;/phy_dq_neg <= phy_dq_in;/' \
 	  $< > $@
 
+# The whole SDRAM path of the os30 core at 142.5 MHz: arbiter, clock bridge, slave, targets/pocket/os30/io_sdram.v and the
+# chip, with random traffic of all masters. Every byte is followed: order, answers, contents, longest waits, limits of the chip.
+# This is the soak test that the note about early freeing in axi_sdram_arbiter.v asks for. One seed of 700,000 clocks takes
+# some seconds; for more, run several side by side: make arb-write-soak SOAK_SEEDS="7 12".
+# With ARB_SOAK_DEFS="$(ARB_SOAK_BASE_DEFS)" ARB_SOAK_CFLAGS=-DSHORT_BURSTS it tests the path without INCLUDE_WR_OVERLAP and
+# INCLUDE_WQ_LINES; without INCLUDE_SDRAM_REF_WAIT it reports a row that a refresh closes too early (tRAS).
+ARB_SOAK_DIR = obj_dir_arb_write_soak
+ARB_SOAK_BASE_DEFS = INCLUDE_OS30_SDRAM_FAST INCLUDE_SDRAM_WQ_MLAB GC_ADAPTIVE_ARB INCLUDE_FASTPATH INCLUDE_SDRAM_OVERLAP INCLUDE_CPU_PORT2 \
+	INCLUDE_SDRAM_FASTCMD INCLUDE_LINE_WRAP INCLUDE_SDRAM_TIMING INCLUDE_LEAN_QUEUES INCLUDE_SDRAM_WRITE_PIPE INCLUDE_GPU_WQ_YIELD \
+	INCLUDE_SDRAM_SHORT INCLUDE_SDRAM_SHORT2 GPU_WQ_ENTRIES=32
+ARB_SOAK_DEFS = $(ARB_SOAK_BASE_DEFS) INCLUDE_WR_OVERLAP INCLUDE_WQ_LINES INCLUDE_SDRAM_REF_WAIT
+ARB_SOAK_CFLAGS =
+SOAK_SEEDS = 1 6
+SOAK_CLOCKS = 700000
+ARB_SOAK_SRCS = tb_sdram_path.v sdram_model_full.v pocket_sdram_timing_checker.sv $(COMMON_DIR)/axi_sdram_arbiter.v \
+	$(COMMON_DIR)/sync_fifo.v ../targets/mister/synch_3.v $(COMMON_DIR)/axi_sdram_slave.v $(TARGET_DIR)/os30/sdram_ratio_bridge.v \
+	io_sdram_os30_test.v
+.PHONY: arb-write-soak
+arb-write-soak: $(ARB_SOAK_DIR)/Vtb_sdram_path
+	./$< $(SOAK_SEEDS) $(SOAK_CLOCKS)
+$(ARB_SOAK_DIR)/Vtb_sdram_path: $(ARB_SOAK_SRCS) tb_sdram_path_main.cpp Makefile
+	$(VERILATOR) --cc --exe --build -O3 --assert -Wno-fatal -Wno-lint -Wno-style -Wno-BADVLTPRAGMA --x-assign fast --x-initial fast \
+		$(addprefix +define+,$(ARB_SOAK_DEFS)) -CFLAGS "-std=c++17 -O2 $(ARB_SOAK_CFLAGS)" \
+		--top-module tb_sdram_path --Mdir $(ARB_SOAK_DIR) $(ARB_SOAK_SRCS) tb_sdram_path_main.cpp
+io_sdram_os30_test.v: $(TARGET_DIR)/os30/io_sdram.v Makefile
+	sed \
+	  -e 's/inout   wire    \[15:0\]  phy_dq,/input   wire    [15:0]  phy_dq_in,\noutput  wire    [15:0]  phy_dq_out_port,\noutput  wire            phy_dq_oe_port,/' \
+	  -e "s/assign          phy_dq = phy_dq_oe ? phy_dq_out : 16'bZZZZZZZZZZZZZZZZ;/assign phy_dq_out_port = phy_dq_out;\nassign phy_dq_oe_port = phy_dq_oe;/" \
+	  -e 's/(phy_dq)/(phy_dq_in)/; s/<= phy_dq;/<= phy_dq_in;/' \
+	  $< > $@
+
 # Same split-DQ generation from the MISTER io_sdram copy (kept twinned
 # with pocket except the SS1 A[12:11] DQM write-mask mirror).  Used by
 # the system-sdram boot repro so the SHIPPING mister controller is the
@@ -1295,7 +1326,7 @@ OS30_CORE_SRCS = tb_gpu.v altsyncram_stub.v $(COMMON_DIR)/os30/gpu_core.v \
 	$(COMMON_DIR)/gpu_geometry_worker.v $(COMMON_DIR)/gpu_edge_walker.v \
 	$(COMMON_DIR)/os30/gpu_tex_cache.v $(COMMON_DIR)/os30/gpu_color_depth_cache.sv
 os30_z_window = $(if $(filter INCLUDE_Z_WINDOW16,$(1)),16,$(if $(filter INCLUDE_Z_WINDOW8,$(1)),8,$(if $(filter INCLUDE_Z_BURST,$(1)),4,1)))
-os30_cb_window = $(if $(filter INCLUDE_CB_WINDOW1,$(1)),1,$(if $(filter INCLUDE_CB_WINDOW2,$(1)),2,4))
+os30_cb_window = $(if $(filter INCLUDE_CB_WINDOW4,$(1)),4,$(if $(filter INCLUDE_CB_WINDOW1,$(1)),1,$(if $(filter INCLUDE_CB_WINDOW2,$(1)),2,4)))
 # $(call os30_core_flags,<variant defs>[,<combiner enable>])
 os30_core_flags = +define+GPU_TB_OS30_CORE -I$(TARGET_DIR) \
 	-CFLAGS "-std=c++17 -O2 -DGPU_TEST_OS30_LEAN -DGPU_TEST_TRUECOLOR -DGPU_TEST_NO_PALETTE -DGPU_TEST_NO_PARAM_TRI -DGPU_TEST_NO_PARAM_SPAN_Q29 -DGPU_TEST_XFORM $(if $(filter EXCLUDE_GPU_XFORM_MAC,$(1)),-DGPU_TEST_NO_MAC) -DGPU_TEST_NO_CLIP_TRI" \
@@ -1343,16 +1374,17 @@ gpu-blend-os30-optimized: $(GPU_BLEND_OS30_DIR)/V$(GPU_TOP)
 # Marked depth clears against normal ones, random commands on the os30 profile with the GPU options of FASTPATH=1.
 GPU_FAST_CLEAR_OS30_DIR = obj_dir_gpu_fast_clear_os30
 GPU_FAST_CLEAR_OS30_DEFS = INCLUDE_FASTPATH INCLUDE_RC_FAST_CLEAR INCLUDE_DATA_NO_RESET INCLUDE_GPU_STALL_REGS \
-	INCLUDE_SHORT_PATHS INCLUDE_SHORT_PATHS2 INCLUDE_LEAN_QUEUES
+	INCLUDE_SHORT_PATHS INCLUDE_SHORT_PATHS2 INCLUDE_LEAN_QUEUES INCLUDE_RC_LARGE_CLEAR
 .PHONY: gpu-fast-clear-os30
 gpu-fast-clear-os30: $(GPU_FAST_CLEAR_OS30_DIR)/V$(GPU_TOP)
 	./$< +rc_fast=150 +rc_seed=1
 	./$< +rc_fast=150 +rc_seed=2 +gpu_rd_latency=13 +gpu_rd_beat_gap=2 +gpu_wr_latency=15
-$(GPU_FAST_CLEAR_OS30_DIR)/V$(GPU_TOP): $(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP) gpu_rc_fast_clear.h
+$(GPU_FAST_CLEAR_OS30_DIR)/V$(GPU_TOP): $(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP) gpu_rc_fast_clear.h gpu_flow_commands.h
 	$(VERILATOR) $(VERILATOR_FLAGS) $(call os30_core_flags,$(OS30_OPTIMIZED_DEFS),0) $(addprefix +define+,$(OS30_OPTIMIZED_DEFS)) \
 		-GINCLUDE_CPU_RING=1 -GINCLUDE_COMMAND_DMA=0 -GINCLUDE_PARAM_SPAN_LIST=0 \
-		-CFLAGS "-DGPU_TEST_NO_COMMAND_DMA -DGPU_TEST_NO_PARAM_SPAN_LIST -DGPU_TEST_GEOMETRY" \
-		$(addprefix +define+,$(GPU_FAST_CLEAR_OS30_DEFS)) --top-module $(GPU_TOP) --Mdir $(GPU_FAST_CLEAR_OS30_DIR) -I$(COMMON_DIR) \
+		-CFLAGS "-DGPU_TEST_NO_COMMAND_DMA -DGPU_TEST_NO_PARAM_SPAN_LIST -DGPU_TEST_GEOMETRY $(if $(filter INCLUDE_RC_LARGE_CLEAR,$(GPU_FAST_CLEAR_OS30_DEFS)),-DGPU_TEST_LARGE_CLEAR) \
+			$(if $(filter INCLUDE_GEOM_SHORT,$(GPU_FAST_CLEAR_OS30_DEFS)),-DGPU_TEST_FLOW)" \
+		+define+GPU_TB_TEX_MEM $(addprefix +define+,$(GPU_FAST_CLEAR_OS30_DEFS)) --top-module $(GPU_TOP) --Mdir $(GPU_FAST_CLEAR_OS30_DIR) -I$(COMMON_DIR) \
 		$(OS30_CORE_SRCS) $(GPU_ACCEPT_CPP)
 
 # The acceptance and blend tests of the os30 profile with all GPU options of FASTPATH=1. The texture memory chain with the
@@ -1364,6 +1396,21 @@ GPU_FASTPATH_OS30_DEFS = $(GPU_FAST_CLEAR_OS30_DEFS) INCLUDE_GPU_FASTPATH INCLUD
 .PHONY: gpu-fastpath-os30
 gpu-fastpath-os30:
 	$(MAKE) gpu-acceptance-os30-optimized GPU_BLEND_OS30_DIR=obj_dir_gpu_fastpath_os30 VERILATOR="$(VERILATOR) $(addprefix +define+,$(GPU_FASTPATH_OS30_DEFS))"
+
+# The same tests and the marked clears with the os30 GPU options that came after release 1.1.0 (GPU_FLOW in fastpath.mk), and
+# their new commands against the older ones (gpu_flow_commands.h).
+# flow_sum: the pictures of the same GPU without INCLUDE_ROW_FLOW and INCLUDE_TRI_AHEAD.
+GPU_FLOW_OS30_DEFS = $(GPU_FASTPATH_OS30_DEFS) INCLUDE_RC_FIRST_LEN INCLUDE_LIGHT_CLAMP INCLUDE_GEOM_SHORT INCLUDE_Z_HALF_SAMPLE \
+	INCLUDE_Z_TURN INCLUDE_WRITE_FLOW INCLUDE_WQ_LINES INCLUDE_WR_OVERLAP INCLUDE_ZWO_LOOKAHEAD INCLUDE_Z_SOURCE_FLOW \
+	INCLUDE_SPAN_QUICK INCLUDE_TEX_PALETTE INCLUDE_RC_WB_BUFFER INCLUDE_RC_FILL_WRAP INCLUDE_PIPE_LEAN INCLUDE_TRI_LEAN \
+	INCLUDE_ROW_FLOW INCLUDE_TRI_AHEAD INCLUDE_BLEND_AHEAD INCLUDE_CB_WINDOW4 INCLUDE_TEX_HUM INCLUDE_TEX_B_FIRST
+.PHONY: gpu-flow-os30
+gpu-flow-os30:
+	$(MAKE) gpu-fast-clear-os30 GPU_FAST_CLEAR_OS30_DIR=obj_dir_gpu_fast_clear_flow_os30 GPU_FAST_CLEAR_OS30_DEFS="$(GPU_FLOW_OS30_DEFS)"
+	./obj_dir_gpu_fast_clear_flow_os30/V$(GPU_TOP) +flow=60 +flow_seed=1
+	./obj_dir_gpu_fast_clear_flow_os30/V$(GPU_TOP) +flow_ahead=120 +flow_seed=2 +flow_sum=2779b16bfd11762c +gpu_rd_latency=13 +gpu_rd_beat_gap=2 +gpu_wr_latency=15
+	./obj_dir_gpu_fast_clear_flow_os30/V$(GPU_TOP) +flow_reset=100 +flow_seed=1 +gpu_rd_latency=13 +gpu_rd_beat_gap=2 +gpu_wr_latency=15
+	$(MAKE) gpu-acceptance-os30-optimized GPU_BLEND_OS30_DIR=obj_dir_gpu_flow_os30 VERILATOR="$(VERILATOR) $(addprefix +define+,$(GPU_FLOW_OS30_DEFS)) -CFLAGS -DGPU_TEST_LIGHT_CLAMP"
 
 # The CPU-ring bench disables span lists. Only the first group of the
 # Half-Life exclusions (0x4B and texture mirror) applies to this build.
@@ -2045,7 +2092,7 @@ clean:
 	       obj_dir_gpu obj_dir_gpu_floor obj_dir_gpu_gpudemo \
 	       obj_dir_gpu_acceptance \
 	       obj_dir_cram1_tex_chain \
-	       obj_dir_cdc io_sdram_test.v
+	       obj_dir_cdc io_sdram_test.v io_sdram_os30_test.v $(ARB_SOAK_DIR)
 
 # ============================================================
 # gpu-transluc — MiSTer translucent-sprite span-dropout repro rig.

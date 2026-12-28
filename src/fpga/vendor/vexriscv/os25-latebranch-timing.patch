@@ -1,0 +1,1391 @@
+--- a/VexiiRiscv_os25_fastpath.v
++++ b/VexiiRiscv_os25_fastpath.v
+@@ -55,4 +55,7 @@
+   input  wire [1:0]    FetchL1Axi4Plugin_logic_axi_r_payload_resp,
+   input  wire          FetchL1Axi4Plugin_logic_axi_r_payload_last,
++  output wire          io_post_write,    // write address, data and mask into the free FIFO entry (once per store)
++  output reg           io_post_commit,   // the entry written last is valid (one cycle after the store left the stage)
++  input  wire          io_post_full,     // no free entry
+   output wire          LsuPlugin_logic_bus_cmd_valid,
+   input  wire          LsuPlugin_logic_bus_cmd_ready,
+@@ -2115,11 +2118,15 @@
+   reg [31:0] fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_raw;
+   reg [31:0] fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_held;
+-  (* preserve, dont_retime *) reg fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled;
+-  assign fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0 = fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled ? fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_raw : fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_held;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled_c0;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled_c1;
++  assign fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0[15:0] = fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled_c0 ? fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_raw[15:0] : fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_held[15:0];
++  assign fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0[31:16] = fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled_c1 ? fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_raw[31:16] : fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_held[31:16];
+   wire [31:0] fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1;
+   reg [31:0] fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_raw;
+   reg [31:0] fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_held;
+-  (* preserve, dont_retime *) reg fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled;
+-  assign fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1 = fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled ? fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_raw : fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_held;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled_c0;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled_c1;
++  assign fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1[15:0] = fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled_c0 ? fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_raw[15:0] : fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_held[15:0];
++  assign fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1[31:16] = fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled_c1 ? fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_raw[31:16] : fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_held[31:16];
+   reg        [0:0]    fetch_logic_ctrls_3_up_FetchL1Plugin_logic_PLRU_BYPASSED_0;
+   reg                 fetch_logic_ctrls_3_up_FetchL1Plugin_logic_WAYS_TAGS_0_loaded;
+@@ -2142,6 +2149,10 @@
+   reg [31:0] fetch_logic_ctrls_3_up_Fetch_WORD_PC_raw;
+   reg [31:0] fetch_logic_ctrls_3_up_Fetch_WORD_PC_held;
+-  (* preserve, dont_retime *) reg fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled;
+-  assign fetch_logic_ctrls_3_up_Fetch_WORD_PC = fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled ? fetch_logic_ctrls_3_up_Fetch_WORD_PC_raw : fetch_logic_ctrls_3_up_Fetch_WORD_PC_held;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c0;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c1;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c2;
++  assign fetch_logic_ctrls_3_up_Fetch_WORD_PC[7:0] = fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c0 ? fetch_logic_ctrls_3_up_Fetch_WORD_PC_raw[7:0] : fetch_logic_ctrls_3_up_Fetch_WORD_PC_held[7:0];
++  assign fetch_logic_ctrls_3_up_Fetch_WORD_PC[15:8] = fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c1 ? fetch_logic_ctrls_3_up_Fetch_WORD_PC_raw[15:8] : fetch_logic_ctrls_3_up_Fetch_WORD_PC_held[15:8];
++  assign fetch_logic_ctrls_3_up_Fetch_WORD_PC[31:16] = fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c2 ? fetch_logic_ctrls_3_up_Fetch_WORD_PC_raw[31:16] : fetch_logic_ctrls_3_up_Fetch_WORD_PC_held[31:16];
+   wire       [9:0]    fetch_logic_ctrls_1_down_Fetch_ID;
+   wire                fetch_logic_ctrls_1_down_Fetch_PC_FAULT;
+@@ -2164,6 +2175,10 @@
+   reg [31:0] fetch_logic_ctrls_2_up_Fetch_WORD_PC_raw;
+   reg [31:0] fetch_logic_ctrls_2_up_Fetch_WORD_PC_held;
+-  (* preserve, dont_retime *) reg fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled;
+-  assign fetch_logic_ctrls_2_up_Fetch_WORD_PC = fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled ? fetch_logic_ctrls_2_up_Fetch_WORD_PC_raw : fetch_logic_ctrls_2_up_Fetch_WORD_PC_held;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c0;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c1;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c2;
++  assign fetch_logic_ctrls_2_up_Fetch_WORD_PC[7:0] = fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c0 ? fetch_logic_ctrls_2_up_Fetch_WORD_PC_raw[7:0] : fetch_logic_ctrls_2_up_Fetch_WORD_PC_held[7:0];
++  assign fetch_logic_ctrls_2_up_Fetch_WORD_PC[15:8] = fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c1 ? fetch_logic_ctrls_2_up_Fetch_WORD_PC_raw[15:8] : fetch_logic_ctrls_2_up_Fetch_WORD_PC_held[15:8];
++  assign fetch_logic_ctrls_2_up_Fetch_WORD_PC[31:16] = fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c2 ? fetch_logic_ctrls_2_up_Fetch_WORD_PC_raw[31:16] : fetch_logic_ctrls_2_up_Fetch_WORD_PC_held[31:16];
+   wire                fetch_logic_ctrls_0_down_Fetch_PC_FAULT;
+   wire                fetch_logic_ctrls_0_down_isValid;
+@@ -2180,6 +2195,10 @@
+   reg [31:0] fetch_logic_ctrls_1_up_Fetch_WORD_PC_raw;
+   reg [31:0] fetch_logic_ctrls_1_up_Fetch_WORD_PC_held;
+-  (* preserve, dont_retime *) reg fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled;
+-  assign fetch_logic_ctrls_1_up_Fetch_WORD_PC = fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled ? fetch_logic_ctrls_1_up_Fetch_WORD_PC_raw : fetch_logic_ctrls_1_up_Fetch_WORD_PC_held;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c0;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c1;
++  (* preserve, dont_retime *) reg fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c2;
++  assign fetch_logic_ctrls_1_up_Fetch_WORD_PC[7:0] = fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c0 ? fetch_logic_ctrls_1_up_Fetch_WORD_PC_raw[7:0] : fetch_logic_ctrls_1_up_Fetch_WORD_PC_held[7:0];
++  assign fetch_logic_ctrls_1_up_Fetch_WORD_PC[15:8] = fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c1 ? fetch_logic_ctrls_1_up_Fetch_WORD_PC_raw[15:8] : fetch_logic_ctrls_1_up_Fetch_WORD_PC_held[15:8];
++  assign fetch_logic_ctrls_1_up_Fetch_WORD_PC[31:16] = fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c2 ? fetch_logic_ctrls_1_up_Fetch_WORD_PC_raw[31:16] : fetch_logic_ctrls_1_up_Fetch_WORD_PC_held[31:16];
+   wire                fetch_logic_ctrls_3_down_valid;
+   reg                 fetch_logic_ctrls_3_up_valid;
+@@ -2968,4 +2987,6 @@
+   reg        [9:0]    FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent;
+   reg        [24:0]   FpuPackerPlugin_logic_s2_mr;
++  reg        [3:0]    fp_m1;
++  wire                fp_mones = &fp_m1;
+   wire       [7:0]    FpuPackerPlugin_logic_pip_node_0_s0_EXP_SUBNORMAL;
+   reg        [3:0]    FpuPackerPlugin_logic_pip_node_0_s0_GROUP_OH;
+@@ -3756,5 +3777,5 @@
+   wire                early0_IntAluPlugin_logic_wb_valid;
+   wire       [31:0]   early0_IntAluPlugin_logic_wb_payload;
+-  (* keep , syn_keep *) reg        [31:0]   early0_IntAluPlugin_logic_alu_bitwise /* synthesis syn_keep = 1 */ ;
++  reg        [31:0]   early0_IntAluPlugin_logic_alu_bitwise;
+   wire       [31:0]   early0_IntAluPlugin_logic_alu_result;
+   wire                early0_BarrelShifterPlugin_logic_wb_valid;
+@@ -4475,4 +4496,11 @@
+   reg        [2:0]    LsuPlugin_logic_trapPort_payload_arg;
+   reg                 LsuPlugin_logic_flushPort_valid;
++  wire [5:0] fp_sh;
++  wire fp_ov, fp_un;
++  reg fp_j0_jal, fp_j0_jalr, fp_j0_push, fp_j0_pop;
++  reg [3:0] lb_hz; reg lb1, lb2, lb3, lb4, lb5, lb_fl, lm1_2, lm2_2, lm1_3, lm2_3, lm1_4, lb_sel, lb_jmp, lb_isB3; reg [2:0] lb_f3, lb_ras; reg [7:0] lb_hist;
++  wire lb_isb, lb_keep, lb_eq, lb_lt, lb_fix, lb_lane4;
++  reg ts_n, ts_m, ts_l, ts_t, ts_a, ts_io, ts_s, ts_f, ts_g, ts_e, ts_b0, ts_k0, ts_b1, ts_k1;
++  reg [1:0] tr_hits; reg tr_hit, tr_alw;
+   wire       [15:0]   LsuPlugin_logic_flushPort_payload_uopId;
+   wire                LsuPlugin_logic_flushPort_payload_self;
+@@ -4495,8 +4523,8 @@
+   reg        [31:0]   LsuPlugin_logic_iwb_payload;
+   reg                 LsuPlugin_logic_cbmCsr_invalIntoClean;
+-  wire                GSharePlugin_logic_mem_write_valid;
+-  wire       [10:0]   GSharePlugin_logic_mem_write_payload_address;
+-  wire       [1:0]    GSharePlugin_logic_mem_write_payload_data_0;
+-  wire       [1:0]    GSharePlugin_logic_mem_write_payload_data_1;
++  reg                 GSharePlugin_logic_mem_write_valid;
++  reg        [10:0]   GSharePlugin_logic_mem_write_payload_address;
++  reg        [1:0]    GSharePlugin_logic_mem_write_payload_data_0;
++  reg        [1:0]    GSharePlugin_logic_mem_write_payload_data_1;
+   wire                GSharePlugin_logic_mem_writes_0_valid;
+   wire       [10:0]   GSharePlugin_logic_mem_writes_0_payload_address;
+@@ -5364,42 +5392,52 @@
+   reg        [1:0]    AlignerPlugin_logic_buffer_mask;
+   reg        [1:0]    AlignerPlugin_logic_buffer_last;
+-  (* preserve, dont_retime *) reg al_buf_enabled;
++  (* preserve, dont_retime *) reg al_buf_enabled_c0;
++  (* preserve, dont_retime *) reg al_buf_enabled_c1;
++  (* preserve, dont_retime *) reg al_buf_enabled_c2;
++  (* preserve, dont_retime *) reg al_buf_enabled_c3;
++  (* preserve, dont_retime *) reg al_buf_enabled_c4;
++  (* preserve, dont_retime *) reg al_buf_enabled_c5;
++  (* preserve, dont_retime *) reg al_buf_enabled_c6;
+   wire [31:0] AlignerPlugin_logic_buffer_pc;
+   reg [31:0] AlignerPlugin_logic_buffer_pc_raw;
+   reg [31:0] AlignerPlugin_logic_buffer_pc_held;
+-  assign AlignerPlugin_logic_buffer_pc = al_buf_enabled ? AlignerPlugin_logic_buffer_pc_raw : AlignerPlugin_logic_buffer_pc_held;
++  assign AlignerPlugin_logic_buffer_pc[7:0] = al_buf_enabled_c0 ? AlignerPlugin_logic_buffer_pc_raw[7:0] : AlignerPlugin_logic_buffer_pc_held[7:0];
++  assign AlignerPlugin_logic_buffer_pc[15:8] = al_buf_enabled_c1 ? AlignerPlugin_logic_buffer_pc_raw[15:8] : AlignerPlugin_logic_buffer_pc_held[15:8];
++  assign AlignerPlugin_logic_buffer_pc[31:16] = al_buf_enabled_c2 ? AlignerPlugin_logic_buffer_pc_raw[31:16] : AlignerPlugin_logic_buffer_pc_held[31:16];
+   reg                 AlignerPlugin_logic_buffer_trap;
+   wire [2:0] AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR;
+   reg [2:0] AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR_raw;
+   reg [2:0] AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR_held;
+-  assign AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR = al_buf_enabled ? AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR_raw : AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR_held;
++  assign AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR[2:0] = al_buf_enabled_c3 ? AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR_raw[2:0] : AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR_held[2:0];
+   wire [9:0] AlignerPlugin_logic_buffer_hm_Fetch_ID;
+   reg [9:0] AlignerPlugin_logic_buffer_hm_Fetch_ID_raw;
+   reg [9:0] AlignerPlugin_logic_buffer_hm_Fetch_ID_held;
+-  assign AlignerPlugin_logic_buffer_hm_Fetch_ID = al_buf_enabled ? AlignerPlugin_logic_buffer_hm_Fetch_ID_raw : AlignerPlugin_logic_buffer_hm_Fetch_ID_held;
++  assign AlignerPlugin_logic_buffer_hm_Fetch_ID[9:0] = al_buf_enabled_c3 ? AlignerPlugin_logic_buffer_hm_Fetch_ID_raw[9:0] : AlignerPlugin_logic_buffer_hm_Fetch_ID_held[9:0];
+   wire [7:0] AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY;
+   reg [7:0] AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY_raw;
+   reg [7:0] AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY_held;
+-  assign AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY = al_buf_enabled ? AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY_raw : AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY_held;
++  assign AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY[7:0] = al_buf_enabled_c3 ? AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY_raw[7:0] : AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY_held[7:0];
+   wire [1:0] AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0;
+   reg [1:0] AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0_raw;
+   reg [1:0] AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0_held;
+-  assign AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0 = al_buf_enabled ? AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0_raw : AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0_held;
++  assign AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0[1:0] = al_buf_enabled_c3 ? AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0_raw[1:0] : AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0_held[1:0];
+   wire [1:0] AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1;
+   reg [1:0] AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1_raw;
+   reg [1:0] AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1_held;
+-  assign AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1 = al_buf_enabled ? AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1_raw : AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1_held;
++  assign AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1[1:0] = al_buf_enabled_c3 ? AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1_raw[1:0] : AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1_held[1:0];
+   wire [31:0] AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC;
+   reg [31:0] AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_raw;
+   reg [31:0] AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_held;
+-  assign AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC = al_buf_enabled ? AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_raw : AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_held;
++  assign AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC[7:0] = al_buf_enabled_c4 ? AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_raw[7:0] : AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_held[7:0];
++  assign AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC[15:8] = al_buf_enabled_c5 ? AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_raw[15:8] : AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_held[15:8];
++  assign AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC[31:16] = al_buf_enabled_c6 ? AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_raw[31:16] : AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_held[31:16];
+   wire  AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED;
+   reg  AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED_raw;
+   reg  AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED_held;
+-  assign AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED = al_buf_enabled ? AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED_raw : AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED_held;
++  assign AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED = al_buf_enabled_c3 ? AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED_raw : AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED_held;
+   wire [0:0] AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE;
+   reg [0:0] AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE_raw;
+   reg [0:0] AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE_held;
+-  assign AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE = al_buf_enabled ? AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE_raw : AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE_held;
++  assign AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE = al_buf_enabled_c3 ? AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE_raw : AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE_held;
+   wire       [63:0]   _zz_AlignerPlugin_logic_slices_data_0;
+   wire                when_AlignerPlugin_l240;
+@@ -6375,5 +6413,5 @@
+   wire       [4:0]    execute_lane0_bypasser_integer_RS1_sel;
+   wire       [3:0]    _zz_execute_ctrl1_down_integer_RS1_lane0;
+-  (* keep , syn_keep *) reg        [31:0]   _zz_execute_ctrl1_down_integer_RS1_lane0_1 /* synthesis syn_keep = 1 */ ;
++  reg        [31:0]   _zz_execute_ctrl1_down_integer_RS1_lane0_1;
+   wire                when_ExecuteLanePlugin_l196;
+   wire                execute_lane0_bypasser_integer_RS2_port_valid;
+@@ -6393,5 +6431,5 @@
+   wire       [4:0]    execute_lane0_bypasser_integer_RS2_sel;
+   wire       [3:0]    _zz_execute_ctrl1_down_integer_RS2_lane0;
+-  (* keep , syn_keep *) reg        [31:0]   _zz_execute_ctrl1_down_integer_RS2_lane0_1 /* synthesis syn_keep = 1 */ ;
++  reg        [31:0]   _zz_execute_ctrl1_down_integer_RS2_lane0_1;
+   wire                when_ExecuteLanePlugin_l196_1;
+   wire                execute_lane0_bypasser_integer_RS2_along_bypasses_0_checks_0_selfHit;
+@@ -7323,5 +7361,5 @@
+   assign _zz_LsuPlugin_pmaBuilder_io_onTransfers_0_addressHit = (|((LsuPlugin_pmaBuilder_io_addressBits & 32'h0) == 32'h0));
+   assign _zz_LsuPlugin_logic_onPma_io_rsp_io = (|((LsuPlugin_pmaBuilder_io_addressBits & 32'h70000000) == 32'h10000000));
+-  assign _zz_early0_BranchPlugin_logic_jumpLogic_history_next_1 = ({3'd0,execute_ctrl3_down_Prediction_BRANCH_HISTORY_lane0} <<< 2'd3);
++  assign _zz_early0_BranchPlugin_logic_jumpLogic_history_next_1 = ({3'd0,lb_hist} <<< 2'd3);
+   assign _zz_early0_BranchPlugin_logic_jumpLogic_history_next = _zz_early0_BranchPlugin_logic_jumpLogic_history_next_1[7:0];
+   assign _zz_early0_BranchPlugin_logic_jumpLogic_history_next_3 = _zz_early0_BranchPlugin_logic_jumpLogic_history_next_4[4 : 0];
+@@ -7329,5 +7367,5 @@
+   assign _zz_early0_BranchPlugin_logic_jumpLogic_history_next_4 = _zz_early0_BranchPlugin_logic_jumpLogic_history_next_5[31 : 2];
+   assign _zz_early0_BranchPlugin_logic_jumpLogic_history_next_5 = execute_ctrl3_down_early0_BranchPlugin_pcCalc_PC_LAST_SLICE_lane0;
+-  assign _zz_early0_BranchPlugin_logic_rasPort_payload_ptr = (execute_ctrl3_down_BtbPlugin_RAS_PTR_lane0 + _zz_early0_BranchPlugin_logic_rasPort_payload_ptr_1);
++  assign _zz_early0_BranchPlugin_logic_rasPort_payload_ptr = (lb_ras + _zz_early0_BranchPlugin_logic_rasPort_payload_ptr_1);
+   assign _zz_early0_BranchPlugin_logic_rasPort_payload_ptr_2 = early0_BranchPlugin_logic_jumpLogic_isPush;
+   assign _zz_early0_BranchPlugin_logic_rasPort_payload_ptr_1 = {2'd0, _zz_early0_BranchPlugin_logic_rasPort_payload_ptr_2};
+@@ -10471,6 +10509,6 @@
+   always @(*) begin
+     execute_ctrl4_COMMIT_lane0_bypass = execute_ctrl4_up_COMMIT_lane0;
+-    if(when_LsuPlugin_l938) begin
+-      if(LsuPlugin_logic_onCtrl_lsuTrap) begin
++    if(tr_T) begin
++      begin
+         execute_ctrl4_COMMIT_lane0_bypass = 1'b0;
+       end
+@@ -10481,6 +10519,6 @@
+   always @(*) begin
+     execute_ctrl4_TRAP_lane0_bypass = execute_ctrl4_up_TRAP_lane0;
+-    if(when_LsuPlugin_l938) begin
+-      if(LsuPlugin_logic_onCtrl_lsuTrap) begin
++    if(tr_T) begin
++      begin
+         execute_ctrl4_TRAP_lane0_bypass = 1'b1;
+       end
+@@ -12163,5 +12201,35 @@
+   assign GSharePlugin_logic_mem_writes_0_payload_data_1 = GSharePlugin_logic_mem_write_payload_data_1;
+   assign _zz_fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH = fetch_logic_ctrls_0_down_Fetch_WORD_PC[12 : 2];
+-  assign fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH = ({_zz_fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH[0],{_zz_fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH[1],{_zz_fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH[2],{_zz_fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH[3],{_zz_fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH[4],{_zz_fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH[5],{_zz_fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH_1,{_zz_fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH_2,_zz_fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH_3}}}}}}}} ^ _zz_fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH_4);
++  // OS25 hashes reversed PC[12:2] with history[10:0]. A branch redirect
++  // updates both. Trap PC and history are independent higher-priority ports.
++  // A BTB history event redirects the PC only on a taken prediction.
++  wire [12:2] os25_gshare_pc_branch = TrapPlugin_logic_harts_0_trap_pcPort_valid ?
++      TrapPlugin_logic_harts_0_trap_pcPort_payload_pc[12:2] : early0_BranchPlugin_logic_pcPort_payload_pc[12:2];
++  wire [12:2] os25_gshare_pc_miss = TrapPlugin_logic_harts_0_trap_pcPort_valid ?
++      TrapPlugin_logic_harts_0_trap_pcPort_payload_pc[12:2] : PcPlugin_logic_harts_0_self_flow_payload_pc[12:2];
++  wire [12:2] os25_gshare_pc_hit = TrapPlugin_logic_harts_0_trap_pcPort_valid ?
++      TrapPlugin_logic_harts_0_trap_pcPort_payload_pc[12:2] :
++      (fetch_logic_ctrls_1_down_BtbPlugin_logic_chunksLogic_0_predict_TAKEN ?
++       BtbPlugin_logic_pcPort_payload_pc[12:2] : PcPlugin_logic_harts_0_self_flow_payload_pc[12:2]);
++  wire [10:0] os25_gshare_hist_branch = HistoryPlugin_logic_onFetch_ports_2_valid ?
++      HistoryPlugin_logic_onFetch_ports_2_payload_history : HistoryPlugin_logic_onFetch_ports_1_payload_history;
++  wire [10:0] os25_gshare_hist_miss = HistoryPlugin_logic_onFetch_ports_2_valid ?
++      HistoryPlugin_logic_onFetch_ports_2_payload_history : HistoryPlugin_logic_onFetch_value;
++  wire [10:0] os25_gshare_hist_hit = HistoryPlugin_logic_onFetch_ports_2_valid ?
++      HistoryPlugin_logic_onFetch_ports_2_payload_history :
++      (fetch_logic_ctrls_1_down_BtbPlugin_logic_chunksLogic_0_predict_TAKEN ?
++       HistoryPlugin_logic_onFetch_ports_0_payload_history : HistoryPlugin_logic_onFetch_value);
++  (* keep *) wire [10:0] os25_gshare_hash_branch =
++      {os25_gshare_pc_branch[2], os25_gshare_pc_branch[3], os25_gshare_pc_branch[4], os25_gshare_pc_branch[5], os25_gshare_pc_branch[6], os25_gshare_pc_branch[7], os25_gshare_pc_branch[8], os25_gshare_pc_branch[9], os25_gshare_pc_branch[10], os25_gshare_pc_branch[11], os25_gshare_pc_branch[12]} ^ os25_gshare_hist_branch;
++  (* keep *) wire [10:0] os25_gshare_hash_miss =
++      {os25_gshare_pc_miss[2], os25_gshare_pc_miss[3], os25_gshare_pc_miss[4], os25_gshare_pc_miss[5], os25_gshare_pc_miss[6], os25_gshare_pc_miss[7], os25_gshare_pc_miss[8], os25_gshare_pc_miss[9], os25_gshare_pc_miss[10], os25_gshare_pc_miss[11], os25_gshare_pc_miss[12]} ^ os25_gshare_hist_miss;
++  (* keep *) wire [10:0] os25_gshare_hash_hit =
++      {os25_gshare_pc_hit[2], os25_gshare_pc_hit[3], os25_gshare_pc_hit[4], os25_gshare_pc_hit[5], os25_gshare_pc_hit[6], os25_gshare_pc_hit[7], os25_gshare_pc_hit[8], os25_gshare_pc_hit[9], os25_gshare_pc_hit[10], os25_gshare_pc_hit[11], os25_gshare_pc_hit[12]} ^ os25_gshare_hist_hit;
++  // Path history: a hit which is not taken changes neither PC nor history
++  (* keep *) wire os25_btb_hit = fetch_logic_ctrls_1_up_isValid && !BtbPlugin_logic_applyIt_correctionSent &&
++      fetch_logic_ctrls_1_down_BtbPlugin_logic_chunksLogic_0_hitCalc_HIT;
++  assign fetch_logic_ctrls_0_down_GSharePlugin_logic_HASH =
++      HistoryPlugin_logic_onFetch_ports_1_valid ? os25_gshare_hash_branch :
++      (os25_btb_hit ? os25_gshare_hash_hit : os25_gshare_hash_miss);
+   assign fetch_logic_ctrls_0_down_GSharePlugin_logic_BYPASS_valid = GSharePlugin_logic_mem_write_valid;
+   assign fetch_logic_ctrls_0_down_GSharePlugin_logic_BYPASS_payload_address = GSharePlugin_logic_mem_write_payload_address;
+@@ -12385,5 +12453,5 @@
+   end
+ 
+-  assign execute_ctrl1_down_early0_SrcPlugin_SRC1_lane0 = _zz_execute_ctrl1_down_early0_SrcPlugin_SRC1_lane0;
++  assign execute_ctrl1_down_early0_SrcPlugin_SRC1_lane0 = tp_o01_snew;
+   always @(*) begin
+     _zz_execute_ctrl1_down_early0_SrcPlugin_SRC2_lane0 = 32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx;
+@@ -12404,5 +12472,5 @@
+   end
+ 
+-  assign execute_ctrl1_down_early0_SrcPlugin_SRC2_lane0 = _zz_execute_ctrl1_down_early0_SrcPlugin_SRC2_lane0;
++  assign execute_ctrl1_down_early0_SrcPlugin_SRC2_lane0 = tp_o02_snew;
+   always @(*) begin
+     early0_SrcPlugin_logic_addsub_combined_rs2Patched = execute_ctrl2_down_early0_SrcPlugin_SRC2_lane0;
+@@ -12490,8 +12558,23 @@
+   assign FpuAddSharedPlugin_logic_inserter_portsRs2_1_exponent = _zz_FpuAddSharedPlugin_logic_inserter_portsRs2_1_exponent;
+   assign FpuAddSharedPlugin_logic_inserter_portsRs2_1_mantissa = FpuMulPlugin_logic_addPort_cmd_rs2_mantissa;
+-  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_valid = (|FpuAddPlugin_logic_addPort_cmd_at);
+-  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_valid_1 = (|FpuMulPlugin_logic_addPort_cmd_at);
+-  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_quiet = {_zz_FpuAddSharedPlugin_logic_pip_node_0_valid_1,_zz_FpuAddSharedPlugin_logic_pip_node_0_valid};
+-  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_quiet_1 = ((_zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_quiet[0] ? {FpuAddSharedPlugin_logic_inserter_portsRs1_0_mantissa,{FpuAddSharedPlugin_logic_inserter_portsRs1_0_exponent,{FpuAddSharedPlugin_logic_inserter_portsRs1_0_sign,{FpuAddSharedPlugin_logic_inserter_portsRs1_0_quiet,FpuAddSharedPlugin_logic_inserter_portsRs1_0_mode}}}} : 61'h0) | (_zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_quiet[1] ? {FpuAddSharedPlugin_logic_inserter_portsRs1_1_mantissa,{FpuAddSharedPlugin_logic_inserter_portsRs1_1_exponent,{FpuAddSharedPlugin_logic_inserter_portsRs1_1_sign,{FpuAddSharedPlugin_logic_inserter_portsRs1_1_quiet,FpuAddSharedPlugin_logic_inserter_portsRs1_1_mode}}}} : 61'h0));
++  // port selects of the shared FP adder: slot valid && unit selected, stored finished
++  (* preserve *) reg [1:0] as0;
++  (* preserve *) reg [1:0] as1;
++  (* preserve *) reg [1:0] as2;
++  (* preserve *) reg [1:0] as3;
++  (* preserve *) reg [1:0] as4;
++  always @(posedge clk or posedge reset) if(reset) begin
++    as0 <= 2'b00; as1 <= 2'b00; as2 <= 2'b00; as3 <= 2'b00; as4 <= 2'b00;
++  end else begin
++    if(execute_ctrl1_down_isReady) begin as0[0] <= execute_ctrl1_down_LANE_SEL_lane0 && execute_ctrl1_down_FpuAddPlugin_SEL_lane0; as1[0] <= execute_ctrl1_down_LANE_SEL_lane0 && execute_ctrl1_down_FpuAddPlugin_SEL_lane0; as2[0] <= execute_ctrl1_down_LANE_SEL_lane0 && execute_ctrl1_down_FpuAddPlugin_SEL_lane0; as3[0] <= execute_ctrl1_down_LANE_SEL_lane0 && execute_ctrl1_down_FpuAddPlugin_SEL_lane0; as4[0] <= execute_ctrl1_down_LANE_SEL_lane0 && execute_ctrl1_down_FpuAddPlugin_SEL_lane0; end
++    if(execute_ctrl4_down_isReady) begin as0[1] <= execute_ctrl4_down_LANE_SEL_lane0 && execute_ctrl4_down_FpuMulPlugin_SEL_lane0 && execute_ctrl4_down_FpuMulPlugin_FMA_lane0; as1[1] <= execute_ctrl4_down_LANE_SEL_lane0 && execute_ctrl4_down_FpuMulPlugin_SEL_lane0 && execute_ctrl4_down_FpuMulPlugin_FMA_lane0; as2[1] <= execute_ctrl4_down_LANE_SEL_lane0 && execute_ctrl4_down_FpuMulPlugin_SEL_lane0 && execute_ctrl4_down_FpuMulPlugin_FMA_lane0; as3[1] <= execute_ctrl4_down_LANE_SEL_lane0 && execute_ctrl4_down_FpuMulPlugin_SEL_lane0 && execute_ctrl4_down_FpuMulPlugin_FMA_lane0; as4[1] <= execute_ctrl4_down_LANE_SEL_lane0 && execute_ctrl4_down_FpuMulPlugin_SEL_lane0 && execute_ctrl4_down_FpuMulPlugin_FMA_lane0; end
++  end
++  wire _zz_FpuAddSharedPlugin_logic_pip_node_0_valid_o, _zz_FpuAddSharedPlugin_logic_pip_node_0_valid_1_o;
++  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_valid = as4[0];
++  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_valid_1 = as4[1];
++  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_valid_o = (|FpuAddPlugin_logic_addPort_cmd_at);
++  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_valid_1_o = (|FpuMulPlugin_logic_addPort_cmd_at);
++  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_quiet = {as1[1], as1[0]};
++  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_quiet_1 = ({{47{as0[0]}}, {14{as1[0]}}} & {FpuAddSharedPlugin_logic_inserter_portsRs1_0_mantissa,{FpuAddSharedPlugin_logic_inserter_portsRs1_0_exponent,{FpuAddSharedPlugin_logic_inserter_portsRs1_0_sign,{FpuAddSharedPlugin_logic_inserter_portsRs1_0_quiet,FpuAddSharedPlugin_logic_inserter_portsRs1_0_mode}}}}) | ({{47{as0[1]}}, {14{as1[1]}}} & {FpuAddSharedPlugin_logic_inserter_portsRs1_1_mantissa,{FpuAddSharedPlugin_logic_inserter_portsRs1_1_exponent,{FpuAddSharedPlugin_logic_inserter_portsRs1_1_sign,{FpuAddSharedPlugin_logic_inserter_portsRs1_1_quiet,FpuAddSharedPlugin_logic_inserter_portsRs1_1_mode}}}});
+   assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_mode_1 = _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_quiet_1[1 : 0];
+   assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_mode = _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_mode_1;
+@@ -12501,6 +12584,6 @@
+   assign FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_exponent = _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_exponent;
+   assign FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_mantissa = _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs1_mantissa[46 : 0];
+-  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs2_quiet = {_zz_FpuAddSharedPlugin_logic_pip_node_0_valid_1,_zz_FpuAddSharedPlugin_logic_pip_node_0_valid};
+-  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs2_quiet_1 = ((_zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs2_quiet[0] ? {FpuAddSharedPlugin_logic_inserter_portsRs2_0_mantissa,{FpuAddSharedPlugin_logic_inserter_portsRs2_0_exponent,{FpuAddSharedPlugin_logic_inserter_portsRs2_0_sign,{FpuAddSharedPlugin_logic_inserter_portsRs2_0_quiet,FpuAddSharedPlugin_logic_inserter_portsRs2_0_mode}}}} : 36'h0) | (_zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs2_quiet[1] ? {FpuAddSharedPlugin_logic_inserter_portsRs2_1_mantissa,{FpuAddSharedPlugin_logic_inserter_portsRs2_1_exponent,{FpuAddSharedPlugin_logic_inserter_portsRs2_1_sign,{FpuAddSharedPlugin_logic_inserter_portsRs2_1_quiet,FpuAddSharedPlugin_logic_inserter_portsRs2_1_mode}}}} : 36'h0));
++  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs2_quiet = {as3[1], as3[0]};
++  assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs2_quiet_1 = ({{23{as2[0]}}, {13{as3[0]}}} & {FpuAddSharedPlugin_logic_inserter_portsRs2_0_mantissa,{FpuAddSharedPlugin_logic_inserter_portsRs2_0_exponent,{FpuAddSharedPlugin_logic_inserter_portsRs2_0_sign,{FpuAddSharedPlugin_logic_inserter_portsRs2_0_quiet,FpuAddSharedPlugin_logic_inserter_portsRs2_0_mode}}}}) | ({{23{as2[1]}}, {13{as3[1]}}} & {FpuAddSharedPlugin_logic_inserter_portsRs2_1_mantissa,{FpuAddSharedPlugin_logic_inserter_portsRs2_1_exponent,{FpuAddSharedPlugin_logic_inserter_portsRs2_1_sign,{FpuAddSharedPlugin_logic_inserter_portsRs2_1_quiet,FpuAddSharedPlugin_logic_inserter_portsRs2_1_mode}}}});
+   assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs2_mode_1 = _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs2_quiet_1[1 : 0];
+   assign _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs2_mode = _zz_FpuAddSharedPlugin_logic_pip_node_0_inserter_rs2_mode_1;
+@@ -13276,5 +13359,5 @@
+   assign execute_ctrl3_down_LsuL1_PHYSICAL_ADDRESS_lane0 = execute_ctrl3_down_MMU_TRANSLATED_lane0;
+   assign when_LsuPlugin_l587 = (execute_ctrl3_down_LsuPlugin_logic_FROM_LSU_lane0 && (! execute_ctrl3_up_LANE_SEL_lane0));
+-  assign when_LsuPlugin_l587_1 = (execute_ctrl4_down_LsuPlugin_logic_FROM_LSU_lane0 && (! execute_ctrl4_up_LANE_SEL_lane0));
++  assign when_LsuPlugin_l587_1 = (execute_ctrl4_down_LsuPlugin_logic_FROM_LSU_lane0 && (! lb_lane4));
+   always @(*) begin
+     execute_ctrl3_down_LsuPlugin_logic_preCtrl_MISS_ALIGNED_lane0 = (|{((execute_ctrl3_down_LsuL1_SIZE_lane0 == 2'b10) && (execute_ctrl3_down_LsuL1_MIXED_ADDRESS_lane0[1 : 0] != 2'b00)),((execute_ctrl3_down_LsuL1_SIZE_lane0 == 2'b01) && (execute_ctrl3_down_LsuL1_MIXED_ADDRESS_lane0[0 : 0] != 1'b0))});
+@@ -13361,9 +13444,12 @@
+   end
+ 
+-  assign when_LsuPlugin_l638 = (((((! LsuPlugin_logic_onCtrl_lsuTrap) && (! execute_lane0_ctrls_4_upIsCancel)) && execute_ctrl4_down_LsuPlugin_logic_FROM_LSU_lane0) && (! execute_ctrl4_down_LsuL1_CLEAN_lane0)) && (! execute_ctrl4_down_LsuL1_INVALID_lane0));
+-  assign LsuPlugin_logic_onCtrl_io_doIt = ((execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_down_LsuL1_SEL_lane0) && execute_ctrl4_down_LsuPlugin_logic_onPma_IO_lane0);
++  assign when_LsuPlugin_l638 = (((((! tr_T) && (! execute_lane0_ctrls_4_upIsCancel)) && execute_ctrl4_down_LsuPlugin_logic_FROM_LSU_lane0) && (! execute_ctrl4_down_LsuL1_CLEAN_lane0)) && (! execute_ctrl4_down_LsuL1_INVALID_lane0));
++  assign LsuPlugin_logic_onCtrl_io_doIt = ((lb_lane4 && execute_ctrl4_down_LsuL1_SEL_lane0) && execute_ctrl4_down_LsuPlugin_logic_onPma_IO_lane0);
+   assign LsuPlugin_logic_bus_cmd_fire = (LsuPlugin_logic_bus_cmd_valid && LsuPlugin_logic_bus_cmd_ready);
+   assign when_LsuPlugin_l642 = (! execute_freeze_valid);
+-  assign LsuPlugin_logic_bus_cmd_valid = (((LsuPlugin_logic_onCtrl_io_doItReg && (! LsuPlugin_logic_onCtrl_io_cmdSent)) && LsuPlugin_logic_onCtrl_io_allowIt) && (! LsuPlugin_logic_onCtrl_io_tooEarly));
++  wire iop_st = LsuPlugin_logic_onCtrl_io_doIt && execute_ctrl4_down_LsuL1_STORE_lane0 && (! execute_ctrl4_down_LsuL1_ATOMIC_lane0);
++  reg  iop_done;   // this store is already in its entry and still in the stage (another unit froze the pipeline)
++  assign io_post_write = iop_st && (! iop_done) && (! io_post_full);
++  assign LsuPlugin_logic_bus_cmd_valid = (((LsuPlugin_logic_onCtrl_io_doItReg && (! LsuPlugin_logic_onCtrl_io_cmdSent)) && LsuPlugin_logic_onCtrl_io_allowIt) && (! LsuPlugin_logic_onCtrl_io_tooEarly) && (! iop_st));
+   assign LsuPlugin_logic_bus_cmd_payload_write = execute_ctrl4_down_LsuL1_STORE_lane0;
+   assign LsuPlugin_logic_bus_cmd_payload_address = execute_ctrl4_down_LsuL1_PHYSICAL_ADDRESS_lane0;
+@@ -13383,5 +13469,5 @@
+   assign LsuPlugin_logic_onCtrl_io_rsp_payload_data = LsuPlugin_logic_bus_rsp_toStream_rData_data;
+   assign LsuPlugin_logic_onCtrl_io_rsp_ready = (! execute_freeze_valid);
+-  assign LsuPlugin_logic_onCtrl_io_freezeIt = (LsuPlugin_logic_onCtrl_io_doIt && (LsuPlugin_logic_onCtrl_io_tooEarly || ((! LsuPlugin_logic_onCtrl_io_rsp_valid) && LsuPlugin_logic_onCtrl_io_allowIt)));
++  assign LsuPlugin_logic_onCtrl_io_freezeIt = iop_st ? (io_post_full && (! iop_done)) : (LsuPlugin_logic_onCtrl_io_doIt && (LsuPlugin_logic_onCtrl_io_tooEarly || ((! LsuPlugin_logic_onCtrl_io_rsp_valid) && LsuPlugin_logic_onCtrl_io_allowIt)));
+   assign LsuPlugin_logic_onCtrl_loadData_input = (LsuPlugin_logic_onCtrl_io_cmdSent ? LsuPlugin_logic_onCtrl_io_rsp_payload_data : execute_ctrl4_down_LsuL1_READ_DATA_lane0);
+   assign LsuPlugin_logic_onCtrl_loadData_splitted_0 = LsuPlugin_logic_onCtrl_loadData_input[7 : 0];
+@@ -13396,5 +13482,5 @@
+   end
+ 
+-  assign execute_ctrl4_down_LsuPlugin_logic_onCtrl_loadData_RESULT_lane0 = LsuPlugin_logic_onCtrl_loadData_shifted;
++  assign execute_ctrl4_down_LsuPlugin_logic_onCtrl_loadData_RESULT_lane0 = LsuPlugin_logic_onCtrl_loadData_input;
+   assign LsuPlugin_logic_onCtrl_storeData_mapping_0_1 = {4{LsuPlugin_logic_onCtrl_writeData[7 : 0]}};
+   assign LsuPlugin_logic_onCtrl_storeData_mapping_1_1 = {2{LsuPlugin_logic_onCtrl_writeData[15 : 0]}};
+@@ -13456,5 +13542,5 @@
+   assign LsuPlugin_logic_onCtrl_rva_delay_0 = _zz_LsuPlugin_logic_onCtrl_rva_delay_0;
+   assign LsuPlugin_logic_onCtrl_rva_delay_1 = _zz_LsuPlugin_logic_onCtrl_rva_delay_1;
+-  assign LsuPlugin_logic_onCtrl_rva_freezeIt = ((execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_down_LsuPlugin_logic_preCtrl_IS_AMO_lane0) && (|{LsuPlugin_logic_onCtrl_rva_delay_1,LsuPlugin_logic_onCtrl_rva_delay_0}));
++  assign LsuPlugin_logic_onCtrl_rva_freezeIt = ((lb_lane4 && execute_ctrl4_down_LsuPlugin_logic_preCtrl_IS_AMO_lane0) && (|{LsuPlugin_logic_onCtrl_rva_delay_1,LsuPlugin_logic_onCtrl_rva_delay_0}));
+   always @(*) begin
+     LsuPlugin_logic_onCtrl_rva_lrsc_capture = 1'b0;
+@@ -13468,5 +13554,5 @@
+   end
+ 
+-  assign when_LsuPlugin_l727 = ((((((! execute_freeze_valid) && execute_ctrl4_up_LANE_SEL_lane0) && execute_ctrl4_down_LsuPlugin_logic_FROM_LSU_lane0) && execute_ctrl4_down_LsuL1_SEL_lane0) && (! LsuPlugin_logic_onCtrl_lsuTrap)) && (! execute_ctrl4_down_LsuPlugin_logic_onPma_IO_lane0));
++  assign when_LsuPlugin_l727 = ((((((! execute_freeze_valid) && lb_lane4) && execute_ctrl4_down_LsuPlugin_logic_FROM_LSU_lane0) && execute_ctrl4_down_LsuL1_SEL_lane0) && (! tr_T)) && (! execute_ctrl4_down_LsuPlugin_logic_onPma_IO_lane0));
+   assign LsuPlugin_logic_onCtrl_scMiss = (! LsuPlugin_logic_onCtrl_rva_lrsc_reserved);
+   assign LsuL1_lockPort_valid = LsuPlugin_logic_onCtrl_rva_lrsc_reserved;
+@@ -13476,16 +13562,50 @@
+   assign when_LsuPlugin_l750 = (LsuPlugin_logic_onCtrl_rva_lrsc_capture && (LsuPlugin_logic_onCtrl_rva_lrsc_reserved || (6'h08 <= LsuPlugin_logic_onCtrl_rva_lrsc_age)));
+   assign LsuPlugin_logic_onCtrl_wb_tag = execute_ctrl4_down_LsuL1_PHYSICAL_ADDRESS_lane0[11 : 6];
+-  assign LsuPlugin_logic_onCtrl_wb_hits = {(LsuPlugin_logic_storeBuffer_slots_1_valid && (LsuPlugin_logic_storeBuffer_slots_1_tag == LsuPlugin_logic_onCtrl_wb_tag)),(LsuPlugin_logic_storeBuffer_slots_0_valid && (LsuPlugin_logic_storeBuffer_slots_0_tag == LsuPlugin_logic_onCtrl_wb_tag))};
+-  assign LsuPlugin_logic_onCtrl_wb_hit = (|LsuPlugin_logic_onCtrl_wb_hits);
++  assign LsuPlugin_logic_onCtrl_wb_hits = tr_hits;
++  assign LsuPlugin_logic_onCtrl_wb_hit = tr_hit;
+   assign LsuPlugin_logic_onCtrl_wb_compatibleOp = (((execute_ctrl4_down_LsuPlugin_logic_FROM_LSU_lane0 && execute_ctrl4_down_LsuL1_STORE_lane0) && (! execute_ctrl4_down_LsuL1_ATOMIC_lane0)) && (! execute_ctrl4_down_LsuPlugin_logic_onPma_IO_lane0));
+   assign LsuPlugin_logic_onCtrl_wb_notFull = ((! LsuPlugin_logic_storeBuffer_ops_full) && (LsuPlugin_logic_storeBuffer_slotsFree || LsuPlugin_logic_onCtrl_wb_hit));
+-  assign LsuPlugin_logic_onCtrl_wb_allowed = (LsuPlugin_logic_onCtrl_wb_notFull && LsuPlugin_logic_onCtrl_wb_compatibleOp);
++  assign LsuPlugin_logic_onCtrl_wb_allowed = tr_alw;
+   assign LsuPlugin_logic_onCtrl_wb_slotOh = (LsuPlugin_logic_onCtrl_wb_hits | ((! LsuPlugin_logic_onCtrl_wb_hit) ? LsuPlugin_logic_storeBuffer_slotsFreeFirst : 2'b00));
+   assign LsuPlugin_logic_onCtrl_wb_loadHazard = (execute_ctrl4_down_LsuL1_LOAD_lane0 && LsuPlugin_logic_onCtrl_wb_hit);
+   assign LsuPlugin_logic_onCtrl_wb_selfHazard = (execute_ctrl4_down_LsuPlugin_logic_FROM_WB_lane0 && (execute_ctrl4_down_LsuPlugin_SB_PTR_lane0 != LsuPlugin_logic_storeBuffer_ops_freePtr));
++  wire tr_aa = execute_ctrl4_down_LsuL1_PHYSICAL_ADDRESS_lane0[11:6] == execute_ctrl3_down_LsuL1_PHYSICAL_ADDRESS_lane0[11:6];   // the two accesses in ctrl3 and ctrl4 are to the same line index
++  wire tr_g1 = ((!execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[0] && !execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[1]) && ts_m) || (execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[0] && ts_b0) || (execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[1] && ts_b1);
++  wire tr_g2 = ts_n && (LsuL1Plugin_logic_lsu_ctrl_refillHazards[0] || LsuL1Plugin_logic_lsu_ctrl_refillHazards[1] || LsuL1Plugin_logic_lsu_ctrl_hazardReg || execute_ctrl4_down_LsuL1Plugin_logic_FREEZE_HAZARD_lane0);
++  wire tr_g3 = (ts_l && (execute_ctrl4_down_LsuL1Plugin_logic_WRITE_TO_READ_HAZARDS_lane0[0] || execute_ctrl4_down_LsuL1Plugin_logic_WRITE_TO_READ_HAZARDS_lane0[1])) || (ts_t && LsuL1Plugin_logic_bus_read_rsp_valid);
++  wire tr_g4 = (execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[0] && ts_k0) || (execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[1] && ts_k1) || ts_s || (ts_io && LsuPlugin_logic_onCtrl_io_rsp_valid && LsuPlugin_logic_onCtrl_io_rsp_payload_error);
++  wire tr_g5 = (ts_f && (ts_e || !LsuPlugin_logic_storeBuffer_empty)) || (ts_g && LsuPlugin_logic_onCtrl_cmbTrap_pending) || (execute_ctrl4_down_AguPlugin_SEL_lane0 && LsuPlugin_logic_onCtrl_fenceTrap_doItReg);
++  wire tr_T = lb_lane4 && (tr_g4 || tr_g5 || (!tr_alw && (tr_g1 || tr_g2 || tr_g3 || (ts_a && tr_hit))));
++  always @(posedge clk) if(execute_ctrl3_down_isReady) begin
++    ts_n <= ((execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FROM_PREFETCH_lane0) && execute_ctrl3_down_LsuL1_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_onPma_CACHED_RSP_lane0_fault);
++    ts_m <= ((execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FROM_PREFETCH_lane0) && execute_ctrl3_down_LsuL1_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_onPma_CACHED_RSP_lane0_fault) && (execute_ctrl3_down_LsuL1_LOAD_lane0 || execute_ctrl3_down_LsuL1_STORE_lane0);
++    ts_l <= ((execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FROM_PREFETCH_lane0) && execute_ctrl3_down_LsuL1_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_onPma_CACHED_RSP_lane0_fault) && execute_ctrl3_down_LsuL1_LOAD_lane0 && !execute_ctrl3_down_LsuL1_PREFETCH_lane0;
++    ts_t <= ((execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FROM_PREFETCH_lane0) && execute_ctrl3_down_LsuL1_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_onPma_CACHED_RSP_lane0_fault) && execute_ctrl3_down_LsuL1_STORE_lane0 && !execute_ctrl3_down_LsuL1_PREFETCH_lane0;
++    ts_a <= (execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FROM_PREFETCH_lane0);
++    ts_io <= (execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FROM_PREFETCH_lane0) && execute_ctrl3_down_LsuPlugin_logic_onPma_CACHED_RSP_lane0_fault;
++    ts_s <= (execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FROM_PREFETCH_lane0) && (execute_ctrl3_down_LsuPlugin_logic_MMU_PAGE_FAULT_lane0 || execute_ctrl3_down_MMU_ACCESS_FAULT_lane0 || execute_ctrl3_down_MMU_REFILL_lane0 || execute_ctrl3_down_MMU_HAZARD_lane0 || execute_ctrl3_down_LsuPlugin_logic_onPma_FROM_LSU_MSB_FAILED_lane0 || execute_ctrl3_down_LsuPlugin_logic_preCtrl_MISS_ALIGNED_lane0 || execute_ctrl3_down_LsuPlugin_logic_onTrigger_HIT_lane0 || (execute_ctrl3_down_LsuPlugin_logic_onPma_CACHED_RSP_lane0_fault && execute_ctrl3_down_LsuPlugin_logic_onPma_IO_RSP_lane0_fault));
++    ts_f <= execute_ctrl3_down_AguPlugin_SEL_lane0 && (execute_ctrl3_down_LsuL1_ATOMIC_lane0 || execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0);
++    ts_g <= execute_ctrl3_down_AguPlugin_SEL_lane0 && (execute_ctrl3_down_LsuL1_ATOMIC_lane0 || execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 || execute_ctrl3_down_LsuL1_LOAD_lane0);
++    ts_e <= !execute_ctrl3_down_LsuPlugin_logic_onAddress0_STORE_BUFFER_EMPTY_lane0;
++    ts_b0 <= ((execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FROM_PREFETCH_lane0) && execute_ctrl3_down_LsuL1_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_onPma_CACHED_RSP_lane0_fault) && execute_ctrl3_down_LsuL1_LOAD_lane0 && !execute_ctrl3_down_LsuL1_PREFETCH_lane0 && execute_ctrl3_down_LsuL1Plugin_logic_BANK_BUSY_REMAPPED_lane0[0];
++    ts_k0 <= (execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FROM_PREFETCH_lane0) && (execute_ctrl3_down_LsuL1_INVALID_lane0 || (execute_ctrl3_down_LsuL1_CLEAN_lane0 && execute_ctrl3_down_LsuL1Plugin_logic_SHARED_lane0_dirty[0]) || (!execute_ctrl3_down_LsuPlugin_logic_onPma_CACHED_RSP_lane0_fault && execute_ctrl3_down_LsuL1Plugin_logic_WAYS_TAGS_lane0_0_fault && !execute_ctrl3_down_LsuL1_FLUSH_lane0));
++    ts_b1 <= ((execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FROM_PREFETCH_lane0) && execute_ctrl3_down_LsuL1_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_onPma_CACHED_RSP_lane0_fault) && execute_ctrl3_down_LsuL1_LOAD_lane0 && !execute_ctrl3_down_LsuL1_PREFETCH_lane0 && execute_ctrl3_down_LsuL1Plugin_logic_BANK_BUSY_REMAPPED_lane0[1];
++    ts_k1 <= (execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FENCE_lane0 && !execute_ctrl3_down_LsuPlugin_logic_FROM_PREFETCH_lane0) && (execute_ctrl3_down_LsuL1_INVALID_lane0 || (execute_ctrl3_down_LsuL1_CLEAN_lane0 && execute_ctrl3_down_LsuL1Plugin_logic_SHARED_lane0_dirty[1]) || (!execute_ctrl3_down_LsuPlugin_logic_onPma_CACHED_RSP_lane0_fault && execute_ctrl3_down_LsuL1Plugin_logic_WAYS_TAGS_lane0_1_fault && !execute_ctrl3_down_LsuL1_FLUSH_lane0));
++  end
++  wire tr_pu = execute_ctrl4_down_AguPlugin_SEL_lane0 && lb_lane4 && !tr_T && (LsuPlugin_logic_onCtrl_traps_l1Failed || tr_hit) && tr_alw;   // the store in ctrl4 enters the buffer (if execute advances)
++  wire tr_fr = execute_ctrl4_down_LsuL1_SEL_lane0 && execute_ctrl4_down_LsuPlugin_logic_FROM_WB_lane0 && !LsuPlugin_logic_onCtrl_wb_selfHazard && !LsuPlugin_logic_onCtrl_traps_l1Failed;   // the buffered store in ctrl4 is finished
++  wire [1:0] tr_go = {(tr_fr && when_LsuPlugin_l993_1), (tr_fr && when_LsuPlugin_l993)};
++  wire [1:0] tr_hs = {(LsuPlugin_logic_storeBuffer_slots_1_valid && !tr_go[1] && (LsuPlugin_logic_storeBuffer_slots_1_tag == execute_ctrl3_down_LsuL1_PHYSICAL_ADDRESS_lane0[11:6])), (LsuPlugin_logic_storeBuffer_slots_0_valid && !tr_go[0] && (LsuPlugin_logic_storeBuffer_slots_0_tag == execute_ctrl3_down_LsuL1_PHYSICAL_ADDRESS_lane0[11:6]))};
++  wire tr_hn = (|tr_hs) || (tr_pu && tr_aa);
++  wire tr_sf = (|tr_go) || ((tr_pu && !tr_hit) ? ((!LsuPlugin_logic_storeBuffer_slots_1_valid && !LsuPlugin_logic_storeBuffer_slots_0_valid)) : (!LsuPlugin_logic_storeBuffer_slots_0_valid || !LsuPlugin_logic_storeBuffer_slots_1_valid));
++  wire tr_fu = tr_pu ? (((LsuPlugin_logic_storeBuffer_ops_pushPtr + 5'd1) ^ LsuPlugin_logic_storeBuffer_ops_freePtr) == 5'h10) : (!tr_fr && LsuPlugin_logic_storeBuffer_ops_full);
++  always @(posedge clk or posedge reset) if(reset) begin tr_hits <= 2'd0; tr_hit <= 1'b0; tr_alw <= 1'b0; end else if(execute_ctrl3_down_isReady) begin
++    tr_hits <= tr_hs | ({2{tr_pu && tr_aa}} & LsuPlugin_logic_onCtrl_wb_slotOh); tr_hit <= tr_hn;
++    tr_alw <= execute_ctrl3_down_LsuPlugin_logic_FROM_LSU_lane0 && execute_ctrl3_down_LsuL1_STORE_lane0 && !execute_ctrl3_down_LsuL1_ATOMIC_lane0 && !execute_ctrl3_down_LsuPlugin_logic_onPma_IO_lane0 && !tr_fu && (tr_sf || tr_hn);
++  end
+   always @(*) begin
+     LsuPlugin_logic_flushPort_valid = 1'b0;
+-    if(when_LsuPlugin_l938) begin
+-      if(LsuPlugin_logic_onCtrl_lsuTrap) begin
++    if(tr_T) begin
++      begin
+         LsuPlugin_logic_flushPort_valid = 1'b1;
+       end
+@@ -13497,6 +13617,6 @@
+   always @(*) begin
+     LsuPlugin_logic_trapPort_valid = 1'b0;
+-    if(when_LsuPlugin_l938) begin
+-      if(LsuPlugin_logic_onCtrl_lsuTrap) begin
++    if(tr_T) begin
++      begin
+         LsuPlugin_logic_trapPort_valid = 1'b1;
+       end
+@@ -13615,6 +13735,6 @@
+   always @(*) begin
+     LsuPlugin_logic_storeBuffer_push_valid = 1'b0;
+-    if(when_LsuPlugin_l938) begin
+-      if(!LsuPlugin_logic_onCtrl_lsuTrap) begin
++    if(when_LsuPlugin_l938 && !tr_T) begin
++      begin
+         if(when_LsuPlugin_l946) begin
+           LsuPlugin_logic_storeBuffer_push_valid = 1'b1;
+@@ -13651,7 +13771,7 @@
+   assign LsuPlugin_logic_onCtrl_cmbTrap_pending = (LsuPlugin_logic_onCtrl_cmbTrap_cmbTrigger || (|LsuPlugin_logic_onCtrl_cmbTrap_pendingWritebacks));
+   assign LsuPlugin_logic_onCtrl_cmbTrap_valid = (((execute_ctrl4_down_LsuL1_ATOMIC_lane0 || execute_ctrl4_down_LsuPlugin_logic_FENCE_lane0) || execute_ctrl4_down_LsuL1_LOAD_lane0) && LsuPlugin_logic_onCtrl_cmbTrap_pending);
+-  assign when_LsuPlugin_l938 = (execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_down_AguPlugin_SEL_lane0);
++  assign when_LsuPlugin_l938 = (lb_lane4 && execute_ctrl4_down_AguPlugin_SEL_lane0);
+   assign when_LsuPlugin_l946 = (((LsuPlugin_logic_onCtrl_traps_l1Failed || LsuPlugin_logic_onCtrl_wb_hit) && LsuPlugin_logic_onCtrl_wb_allowed) && ((execute_ctrl4_down_LANE_SEL_lane0 && execute_ctrl4_down_isReady) && (! execute_lane0_ctrls_4_downIsCancel)));
+-  assign when_LsuPlugin_l949 = (LsuPlugin_logic_onCtrl_wb_compatibleOp && (! LsuPlugin_logic_onCtrl_wb_notFull));
++  assign when_LsuPlugin_l949 = (LsuPlugin_logic_onCtrl_wb_compatibleOp && (! tr_alw));
+   assign LsuPlugin_logic_onCtrl_mmuNeeded = (execute_ctrl4_down_LsuPlugin_logic_FROM_LSU_lane0 || execute_ctrl4_down_LsuPlugin_logic_FROM_PREFETCH_lane0);
+   assign execute_ctrl4_down_LsuL1_ABORD_lane0 = (|{(LsuPlugin_logic_onCtrl_wb_loadHazard || LsuPlugin_logic_onCtrl_wb_selfHazard),{((execute_ctrl4_down_LsuL1_CLEAN_lane0 || execute_ctrl4_down_LsuL1_INVALID_lane0) && LsuPlugin_logic_onCtrl_wb_hit),{(execute_ctrl4_down_LsuPlugin_logic_FROM_LSU_lane0 && (LsuPlugin_logic_onCtrl_fenceTrap_doIt || LsuPlugin_logic_onCtrl_fenceTrap_doItReg)),{(LsuPlugin_logic_onCtrl_mmuNeeded && execute_ctrl4_down_LsuPlugin_logic_MMU_FAILURE_lane0),{(execute_ctrl4_down_LsuPlugin_logic_FROM_LSU_lane0 && _zz_execute_ctrl4_down_LsuL1_ABORD_lane0),{_zz_execute_ctrl4_down_LsuL1_ABORD_lane0_1,{_zz_execute_ctrl4_down_LsuL1_ABORD_lane0_2,_zz_execute_ctrl4_down_LsuL1_ABORD_lane0_3}}}}}}});
+@@ -13667,5 +13787,5 @@
+   assign LsuPlugin_logic_onCtrl_hartRegulation_early_reached = {((_zz_LsuPlugin_logic_onCtrl_hartRegulation_early_reached < LsuL1Plugin_logic_refill_slots_1_early_count) || ((LsuL1Plugin_logic_refill_slots_1_early_count == _zz_LsuPlugin_logic_onCtrl_hartRegulation_early_reached_1) && LsuL1Plugin_logic_refill_earlyWrite_beat[1])),((_zz_LsuPlugin_logic_onCtrl_hartRegulation_early_reached_2 < LsuL1Plugin_logic_refill_slots_0_early_count) || ((LsuL1Plugin_logic_refill_slots_0_early_count == _zz_LsuPlugin_logic_onCtrl_hartRegulation_early_reached_3) && LsuL1Plugin_logic_refill_earlyWrite_beat[0]))};
+   assign when_LsuPlugin_l270_1 = (LsuPlugin_logic_onCtrl_hartRegulation_early_enable && (|(LsuPlugin_logic_onCtrl_hartRegulation_refill & LsuPlugin_logic_onCtrl_hartRegulation_early_reached)));
+-  assign when_LsuPlugin_l1024 = ((((((execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_down_AguPlugin_SEL_lane0) && (! execute_ctrl4_down_LsuPlugin_logic_FROM_PREFETCH_lane0)) && (! execute_ctrl4_down_LsuPlugin_logic_onPma_IO_lane0)) && (! execute_ctrl4_down_LsuPlugin_logic_FENCE_lane0)) && execute_ctrl4_down_LsuL1_LOAD_lane0) && ((execute_ctrl4_down_LsuL1_HAZARD_lane0 || execute_ctrl4_down_LsuL1_MISS_lane0) || execute_ctrl4_down_LsuL1_MISS_UNIQUE_lane0));
++  assign when_LsuPlugin_l1024 = ((((((lb_lane4 && execute_ctrl4_down_AguPlugin_SEL_lane0) && (! execute_ctrl4_down_LsuPlugin_logic_FROM_PREFETCH_lane0)) && (! execute_ctrl4_down_LsuPlugin_logic_onPma_IO_lane0)) && (! execute_ctrl4_down_LsuPlugin_logic_FENCE_lane0)) && execute_ctrl4_down_LsuL1_LOAD_lane0) && ((execute_ctrl4_down_LsuL1_HAZARD_lane0 || execute_ctrl4_down_LsuL1_MISS_lane0) || execute_ctrl4_down_LsuL1_MISS_UNIQUE_lane0));
+   assign when_LsuPlugin_l287_1 = (|execute_ctrl4_down_LsuL1_WAIT_REFILL_lane0);
+   assign LsuPlugin_logic_onCtrl_commitProbeReq = ((((((((((execute_ctrl4_down_LANE_SEL_lane0 && execute_ctrl4_down_isReady) && (! execute_lane0_ctrls_4_downIsCancel)) && execute_ctrl4_down_AguPlugin_SEL_lane0) && execute_ctrl4_down_LsuPlugin_logic_FROM_LSU_lane0) && (execute_ctrl4_down_LsuL1_LOAD_lane0 || execute_ctrl4_down_LsuL1_STORE_lane0)) && (! execute_ctrl4_down_LsuL1_PREFETCH_lane0)) && (! execute_ctrl4_down_LsuL1_ATOMIC_lane0)) && (! execute_ctrl4_down_LsuL1_FLUSH_lane0)) && (! execute_ctrl4_down_LsuL1_CLEAN_lane0)) && (! execute_ctrl4_down_LsuL1_INVALID_lane0));
+@@ -13674,5 +13794,5 @@
+   assign LsuPlugin_logic_commitProbe_payload_load = execute_ctrl4_down_LsuL1_LOAD_lane0;
+   assign LsuPlugin_logic_commitProbe_payload_store = execute_ctrl4_down_LsuL1_STORE_lane0;
+-  assign LsuPlugin_logic_commitProbe_payload_trap = LsuPlugin_logic_onCtrl_lsuTrap;
++  assign LsuPlugin_logic_commitProbe_payload_trap = tr_T;
+   assign LsuPlugin_logic_commitProbe_payload_miss = ((((execute_ctrl4_down_LsuL1_MISS_lane0 || execute_ctrl4_down_LsuL1_MISS_UNIQUE_lane0) || execute_ctrl4_down_LsuL1_HAZARD_lane0) && (! execute_ctrl4_down_LsuPlugin_logic_MMU_FAILURE_lane0)) && (! (execute_ctrl4_down_LsuL1_STORE_lane0 && LsuPlugin_logic_onCtrl_wb_hit)));
+   assign LsuPlugin_logic_commitProbe_payload_io = execute_ctrl4_down_LsuPlugin_logic_onPma_IO_lane0;
+@@ -13891,11 +14011,16 @@
+   end
+ 
+-  always @(*) begin
+-    decode_ctrls_0_up_Decode_INSTRUCTION_RAW_0 = AlignerPlugin_logic_extractors_0_ctx_instruction;
+-    if(AlignerPlugin_logic_feeder_lanes_0_isRvc) begin
+-      decode_ctrls_0_up_Decode_INSTRUCTION_RAW_0[31 : 16] = 16'h0;
+-    end
+-  end
++  always @(*) decode_ctrls_0_up_Decode_INSTRUCTION_RAW_0 = AlignerPlugin_logic_extractors_0_ctx_instruction;
+ 
++  // Compressed-register zero tests commute with the aligner's masked OR.
++  // Reduce each candidate before the late instruction selection.
++  (* keep *) wire [3:0] os25_rvc_rs2_nz = {
++      |AlignerPlugin_logic_slices_data_3[6:2], |AlignerPlugin_logic_slices_data_2[6:2],
++      |AlignerPlugin_logic_slices_data_1[6:2], |AlignerPlugin_logic_slices_data_0[6:2]};
++  (* keep *) wire [3:0] os25_rvc_rd_nz = {
++      |AlignerPlugin_logic_slices_data_3[11:7], |AlignerPlugin_logic_slices_data_2[11:7],
++      |AlignerPlugin_logic_slices_data_1[11:7], |AlignerPlugin_logic_slices_data_0[11:7]};
++  (* keep *) wire os25_rvc_rs2_zero = ~|(os25_rvc_rs2_nz & _zz_AlignerPlugin_logic_extractors_0_ctx_instruction);
++  (* keep *) wire os25_rvc_rd_zero = ~|(os25_rvc_rd_nz & _zz_AlignerPlugin_logic_extractors_0_ctx_instruction);
+   assign AlignerPlugin_logic_feeder_lanes_0_isRvc = (AlignerPlugin_logic_extractors_0_ctx_instruction[1 : 0] != 2'b11);
+   always @(*) begin
+@@ -13954,5 +14079,5 @@
+       end
+       5'h14 : begin
+-        AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst = ((AlignerPlugin_logic_extractors_0_ctx_instruction[12 : 2] == 11'h400) ? 32'h00100073 : ((AlignerPlugin_logic_extractors_0_ctx_instruction[6 : 2] == 5'h0) ? {{{{12'h0,AlignerPlugin_logic_extractors_0_ctx_instruction[11 : 7]},3'b000},(AlignerPlugin_logic_extractors_0_ctx_instruction[12] ? _zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_20 : _zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_19)},7'h67} : {{{{{_zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_31,_zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_32},(_zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_33 ? _zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_34 : _zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_19)},3'b000},AlignerPlugin_logic_extractors_0_ctx_instruction[11 : 7]},7'h33}));
++        AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst = ((AlignerPlugin_logic_extractors_0_ctx_instruction[12] && os25_rvc_rd_zero && os25_rvc_rs2_zero) ? 32'h00100073 : (os25_rvc_rs2_zero ? {{{{12'h0,AlignerPlugin_logic_extractors_0_ctx_instruction[11 : 7]},3'b000},(AlignerPlugin_logic_extractors_0_ctx_instruction[12] ? _zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_20 : _zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_19)},7'h67} : {{{{{_zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_31,_zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_32},(_zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_33 ? _zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_34 : _zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_19)},3'b000},AlignerPlugin_logic_extractors_0_ctx_instruction[11 : 7]},7'h33}));
+       end
+       5'h16 : begin
+@@ -14115,8 +14240,8 @@
+   assign switch_Rvc_l55 = {AlignerPlugin_logic_extractors_0_ctx_instruction[1 : 0],AlignerPlugin_logic_extractors_0_ctx_instruction[15 : 13]};
+   assign when_Rvc_l59 = (AlignerPlugin_logic_extractors_0_ctx_instruction[12 : 5] == 8'h0);
+-  assign when_Rvc_l80 = ((AlignerPlugin_logic_extractors_0_ctx_instruction[6 : 2] == 5'h0) && (AlignerPlugin_logic_extractors_0_ctx_instruction[12] == 1'b0));
++  assign when_Rvc_l80 = (os25_rvc_rs2_zero && (AlignerPlugin_logic_extractors_0_ctx_instruction[12] == 1'b0));
+   assign _zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_22 = {{{{_zz__zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst_22,_zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst},3'b101},_zz_AlignerPlugin_logic_feeder_lanes_0_withRvc_dec_inst},7'h13};
+-  assign when_Rvc_l101 = (AlignerPlugin_logic_extractors_0_ctx_instruction[11 : 7] == 5'h0);
+-  assign when_Rvc_l114 = (((AlignerPlugin_logic_extractors_0_ctx_instruction[11 : 7] == 5'h0) && (AlignerPlugin_logic_extractors_0_ctx_instruction[6 : 2] == 5'h0)) && (AlignerPlugin_logic_extractors_0_ctx_instruction[12] == 1'b0));
++  assign when_Rvc_l101 = os25_rvc_rd_zero;
++  assign when_Rvc_l114 = ((os25_rvc_rd_zero && os25_rvc_rs2_zero) && (AlignerPlugin_logic_extractors_0_ctx_instruction[12] == 1'b0));
+   assign _zz_decode_ctrls_0_up_Decode_INSTRUCTION_SLICE_COUNT_0 = AlignerPlugin_logic_extractors_0_localMask;
+   assign _zz_decode_ctrls_0_up_Decode_INSTRUCTION_SLICE_COUNT_0_1 = {_zz_decode_ctrls_0_up_Decode_INSTRUCTION_SLICE_COUNT_0[0],_zz_decode_ctrls_0_up_Decode_INSTRUCTION_SLICE_COUNT_0[1]};
+@@ -14344,6 +14469,6 @@
+   assign FpuPackerPlugin_logic_pip_node_1_s2_EXP_MAX = _zz_FpuPackerPlugin_logic_pip_node_1_s2_EXP_MAX;
+   assign FpuPackerPlugin_logic_pip_node_1_s2_EXP_MIN = _zz_FpuPackerPlugin_logic_pip_node_1_s2_EXP_MIN;
+-  assign FpuPackerPlugin_logic_pip_node_1_s2_EXP_OVERFLOW = ($signed(_zz_FpuPackerPlugin_logic_pip_node_1_s2_EXP_OVERFLOW) < $signed(_zz_FpuPackerPlugin_logic_pip_node_1_s2_EXP_OVERFLOW_2));
+-  assign FpuPackerPlugin_logic_pip_node_1_s2_EXP_UNDERFLOW = ($signed(_zz_FpuPackerPlugin_logic_pip_node_1_s2_EXP_UNDERFLOW) < $signed(_zz_FpuPackerPlugin_logic_pip_node_1_s2_EXP_UNDERFLOW_1));
++  assign FpuPackerPlugin_logic_pip_node_1_s2_EXP_OVERFLOW = fp_ov;
++  assign FpuPackerPlugin_logic_pip_node_1_s2_EXP_UNDERFLOW = fp_un;
+   assign FpuPackerPlugin_logic_s2_tinyRound = {FpuPackerPlugin_logic_s2_mr[1],(|FpuPackerPlugin_logic_s2_mr[0 : 0])};
+   always @(*) begin
+@@ -14368,5 +14493,5 @@
+ 
+   assign FpuPackerPlugin_logic_s2_tinyRoundingIncr = ((FpuPackerPlugin_logic_pip_node_1_s0_VALUE_mode == FloatMode_NORMAL) && _zz_FpuPackerPlugin_logic_s2_tinyRoundingIncr);
+-  assign FpuPackerPlugin_logic_s2_tinyOverflow = ((&FpuPackerPlugin_logic_s2_mr[24 : 2]) && FpuPackerPlugin_logic_s2_tinyRoundingIncr);
++  assign FpuPackerPlugin_logic_s2_tinyOverflow = (fp_mones && FpuPackerPlugin_logic_s2_tinyRoundingIncr);
+   always @(*) begin
+     FpuPackerPlugin_logic_s2_expSet = 1'b0;
+@@ -14708,5 +14833,5 @@
+   assign early0_BranchPlugin_logic_alu_expectedMsb = 1'b0;
+   assign execute_ctrl2_down_early0_BranchPlugin_logic_alu_MSB_FAILED_lane0 = ((execute_ctrl2_down_BranchPlugin_BRANCH_CTRL_lane0 == BranchPlugin_BranchCtrlEnum_JALR) && 1'b0);
+-  assign switch_Misc_l245_1 = execute_ctrl3_down_Decode_UOP_lane0[14 : 12];
++  assign switch_Misc_l245_1 = lb_f3;
+   always @(*) begin
+     casez(switch_Misc_l245_1)
+@@ -14727,5 +14852,5 @@
+ 
+   always @(*) begin
+-    case(execute_ctrl3_down_BranchPlugin_BRANCH_CTRL_lane0)
++    case(lb_isB3 ? BranchPlugin_BranchCtrlEnum_B : execute_ctrl3_down_BranchPlugin_BRANCH_CTRL_lane0)
+       BranchPlugin_BranchCtrlEnum_JALR : begin
+         _zz_execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_COND_lane0_1 = 1'b1;
+@@ -14742,11 +14867,11 @@
+   assign execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_COND_lane0 = _zz_execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_COND_lane0_1;
+   assign execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_btb_REAL_TARGET_lane0 = (execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_COND_lane0 ? execute_ctrl3_down_early0_BranchPlugin_pcCalc_PC_TRUE_lane0 : execute_ctrl3_down_early0_BranchPlugin_pcCalc_PC_FALSE_lane0);
+-  assign early0_BranchPlugin_logic_jumpLogic_wrongCond = (execute_ctrl3_down_Prediction_ALIGNED_JUMPED_lane0 != execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_COND_lane0);
++  assign early0_BranchPlugin_logic_jumpLogic_wrongCond = (lb_jmp != execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_COND_lane0);
+   assign early0_BranchPlugin_logic_jumpLogic_needFix = ((early0_BranchPlugin_logic_jumpLogic_wrongCond || (execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_COND_lane0 && execute_ctrl3_down_early0_BranchPlugin_logic_alu_btb_BAD_TARGET_lane0)) || execute_ctrl3_down_early0_BranchPlugin_logic_alu_MSB_FAILED_lane0);
+-  assign early0_BranchPlugin_logic_jumpLogic_doIt = ((execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_down_early0_BranchPlugin_SEL_lane0) && early0_BranchPlugin_logic_jumpLogic_needFix);
++  assign early0_BranchPlugin_logic_jumpLogic_doIt = (((execute_ctrl3_up_LANE_SEL_lane0 && lb_sel) || lb5) && early0_BranchPlugin_logic_jumpLogic_needFix);
+   assign early0_BranchPlugin_logic_jumpLogic_history_slice = execute_ctrl3_down_PC_lane0[1 : 1];
+-  assign early0_BranchPlugin_logic_jumpLogic_history_shifter = execute_ctrl3_down_Prediction_BRANCH_HISTORY_lane0;
+-  assign early0_BranchPlugin_logic_jumpLogic_history_next = (execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_COND_lane0 ? (_zz_early0_BranchPlugin_logic_jumpLogic_history_next ^ _zz_early0_BranchPlugin_logic_jumpLogic_history_next_2) : execute_ctrl3_down_Prediction_BRANCH_HISTORY_lane0);
+-  assign early0_BranchPlugin_logic_jumpLogic_history_fetched = execute_ctrl3_down_Prediction_BRANCH_HISTORY_lane0;
++  assign early0_BranchPlugin_logic_jumpLogic_history_shifter = lb_hist;
++  assign early0_BranchPlugin_logic_jumpLogic_history_next = (execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_COND_lane0 ? (_zz_early0_BranchPlugin_logic_jumpLogic_history_next ^ _zz_early0_BranchPlugin_logic_jumpLogic_history_next_2) : lb_hist);
++  assign early0_BranchPlugin_logic_jumpLogic_history_fetched = lb_hist;
+   assign early0_BranchPlugin_logic_pcPort_valid = early0_BranchPlugin_logic_jumpLogic_doIt;
+   assign early0_BranchPlugin_logic_pcPort_payload_fault = execute_ctrl3_down_early0_BranchPlugin_logic_alu_MSB_FAILED_lane0;
+@@ -14758,20 +14883,20 @@
+   assign early0_BranchPlugin_logic_flushPort_payload_self = 1'b0;
+   assign execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_MISSALIGNED_lane0 = ((execute_ctrl3_down_early0_BranchPlugin_pcCalc_PC_TRUE_lane0[0 : 0] != 1'b0) && execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_COND_lane0);
+-  assign execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_IS_JAL_lane0 = (execute_ctrl3_down_BranchPlugin_BRANCH_CTRL_lane0 == BranchPlugin_BranchCtrlEnum_JAL);
+-  assign execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_IS_JALR_lane0 = (execute_ctrl3_down_BranchPlugin_BRANCH_CTRL_lane0 == BranchPlugin_BranchCtrlEnum_JALR);
++  assign execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_IS_JAL_lane0 = fp_j0_jal;
++  assign execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_IS_JALR_lane0 = fp_j0_jalr;
+   assign early0_BranchPlugin_logic_jumpLogic_rdLink = (|{(execute_ctrl3_down_Decode_UOP_lane0[11 : 7] == 5'h05),(execute_ctrl3_down_Decode_UOP_lane0[11 : 7] == 5'h01)});
+   assign early0_BranchPlugin_logic_jumpLogic_rs1Link = (|{(execute_ctrl3_down_Decode_UOP_lane0[19 : 15] == 5'h05),(execute_ctrl3_down_Decode_UOP_lane0[19 : 15] == 5'h01)});
+   assign early0_BranchPlugin_logic_jumpLogic_rdEquRs1 = (execute_ctrl3_down_Decode_UOP_lane0[11 : 7] == execute_ctrl3_down_Decode_UOP_lane0[19 : 15]);
+-  assign early0_BranchPlugin_logic_jumpLogic_isPush = ((execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_IS_JAL_lane0 || execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_IS_JALR_lane0) && early0_BranchPlugin_logic_jumpLogic_rdLink);
+-  assign early0_BranchPlugin_logic_jumpLogic_isPop = (execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_IS_JALR_lane0 && (((! early0_BranchPlugin_logic_jumpLogic_rdLink) && early0_BranchPlugin_logic_jumpLogic_rs1Link) || ((early0_BranchPlugin_logic_jumpLogic_rdLink && early0_BranchPlugin_logic_jumpLogic_rs1Link) && (! early0_BranchPlugin_logic_jumpLogic_rdEquRs1))));
++  assign early0_BranchPlugin_logic_jumpLogic_isPush = fp_j0_push;
++  assign early0_BranchPlugin_logic_jumpLogic_isPop = fp_j0_pop;
+   assign early0_BranchPlugin_logic_rasPort_valid = early0_BranchPlugin_logic_jumpLogic_doIt;
+   assign early0_BranchPlugin_logic_rasPort_payload_ptr = (_zz_early0_BranchPlugin_logic_rasPort_payload_ptr - _zz_early0_BranchPlugin_logic_rasPort_payload_ptr_3);
+   assign early0_BranchPlugin_logic_rasPort_payload_doPush = early0_BranchPlugin_logic_jumpLogic_isPush;
+   assign early0_BranchPlugin_logic_rasPort_payload_pushPc = execute_ctrl3_down_early0_BranchPlugin_pcCalc_PC_FALSE_lane0;
+-  assign early0_BranchPlugin_logic_jumpLogic_learn_valid = (((execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_down_isReady) && (! execute_lane0_ctrls_3_upIsCancel)) && (|execute_ctrl3_down_early0_BranchPlugin_SEL_lane0));
++  assign early0_BranchPlugin_logic_jumpLogic_learn_valid = (execute_ctrl3_down_isReady && ((execute_ctrl3_up_LANE_SEL_lane0 && (! execute_lane0_ctrls_3_upIsCancel) && lb_sel) || lb5));
+   assign early0_BranchPlugin_logic_jumpLogic_learn_payload_taken = execute_ctrl3_down_early0_BranchPlugin_logic_jumpLogic_COND_lane0;
+   assign early0_BranchPlugin_logic_jumpLogic_learn_payload_pcTarget = execute_ctrl3_down_early0_BranchPlugin_pcCalc_PC_TRUE_lane0;
+   assign early0_BranchPlugin_logic_jumpLogic_learn_payload_pcOnLastSlice = execute_ctrl3_down_early0_BranchPlugin_pcCalc_PC_LAST_SLICE_lane0;
+-  assign early0_BranchPlugin_logic_jumpLogic_learn_payload_isBranch = (execute_ctrl3_down_BranchPlugin_BRANCH_CTRL_lane0 == BranchPlugin_BranchCtrlEnum_B);
++  assign early0_BranchPlugin_logic_jumpLogic_learn_payload_isBranch = lb_isB3;
+   assign early0_BranchPlugin_logic_jumpLogic_learn_payload_isPush = early0_BranchPlugin_logic_jumpLogic_isPush;
+   assign early0_BranchPlugin_logic_jumpLogic_learn_payload_isPop = early0_BranchPlugin_logic_jumpLogic_isPop;
+@@ -14802,5 +14927,5 @@
+   assign execute_ctrl4_FpuFlagsWritebackPlugin_logic_FLAGS_lane0_bypass_DZ = (execute_ctrl4_up_FpuFlagsWritebackPlugin_logic_FLAGS_lane0_DZ || (FpuF2iPlugin_logic_ffwb_flags_DZ && _zz_execute_ctrl4_FpuFlagsWritebackPlugin_logic_FLAGS_lane0_bypass_NX));
+   assign execute_ctrl4_FpuFlagsWritebackPlugin_logic_FLAGS_lane0_bypass_NV = (execute_ctrl4_up_FpuFlagsWritebackPlugin_logic_FLAGS_lane0_NV || (FpuF2iPlugin_logic_ffwb_flags_NV && _zz_execute_ctrl4_FpuFlagsWritebackPlugin_logic_FLAGS_lane0_bypass_NX));
+-  assign _zz_FpuFlagsWritebackPlugin_logic_afterCommit_0_0_NX = (execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_COMMIT_lane0);
++  assign _zz_FpuFlagsWritebackPlugin_logic_afterCommit_0_0_NX = (lb_lane4 && execute_ctrl4_up_COMMIT_lane0);
+   assign FpuFlagsWritebackPlugin_logic_afterCommit_0_0_NX = (execute_ctrl4_down_FpuFlagsWritebackPlugin_logic_FLAGS_lane0_NX && _zz_FpuFlagsWritebackPlugin_logic_afterCommit_0_0_NX);
+   assign FpuFlagsWritebackPlugin_logic_afterCommit_0_0_UF = (execute_ctrl4_down_FpuFlagsWritebackPlugin_logic_FLAGS_lane0_UF && _zz_FpuFlagsWritebackPlugin_logic_afterCommit_0_0_NX);
+@@ -14922,8 +15047,8 @@
+   assign GSharePlugin_logic_onLearn_updated_1 = (LearnPlugin_logic_learn_payload_ctx_GSharePlugin_GSHARE_COUNTER_1 + ((LearnPlugin_logic_learn_payload_pcOnLastSlice[1 : 1] == 1'b1) ? GSharePlugin_logic_onLearn_incrValue : 2'b00));
+   assign when_GSharePlugin_l121_1 = (((LearnPlugin_logic_learn_payload_taken && LearnPlugin_logic_learn_payload_ctx_GSharePlugin_GSHARE_COUNTER_1[1]) && (! GSharePlugin_logic_onLearn_updated_1[1])) || (((! LearnPlugin_logic_learn_payload_taken) && (! LearnPlugin_logic_learn_payload_ctx_GSharePlugin_GSHARE_COUNTER_1[1])) && GSharePlugin_logic_onLearn_updated_1[1]));
+-  assign GSharePlugin_logic_mem_write_valid = ((LearnPlugin_logic_learn_valid && LearnPlugin_logic_learn_payload_isBranch) && (! GSharePlugin_logic_onLearn_overflow));
+-  assign GSharePlugin_logic_mem_write_payload_address = GSharePlugin_logic_onLearn_hash;
+-  assign GSharePlugin_logic_mem_write_payload_data_0 = GSharePlugin_logic_onLearn_updated_0;
+-  assign GSharePlugin_logic_mem_write_payload_data_1 = GSharePlugin_logic_onLearn_updated_1;
++  always @(posedge clk) GSharePlugin_logic_mem_write_valid <= ((LearnPlugin_logic_learn_valid && LearnPlugin_logic_learn_payload_isBranch) && (! GSharePlugin_logic_onLearn_overflow));
++  always @(posedge clk) GSharePlugin_logic_mem_write_payload_address <= GSharePlugin_logic_onLearn_hash;
++  always @(posedge clk) GSharePlugin_logic_mem_write_payload_data_0 <= GSharePlugin_logic_onLearn_updated_0;
++  always @(posedge clk) GSharePlugin_logic_mem_write_payload_data_1 <= GSharePlugin_logic_onLearn_updated_1;
+   assign BtbPlugin_logic_onLearn_hash = LearnPlugin_logic_learn_payload_pcOnLastSlice[18 : 11];
+   always @(*) begin
+@@ -15045,5 +15170,5 @@
+   end
+ 
+-  assign DecoderPlugin_logic_laneLogic_0_trapPort_payload_tval = decode_ctrls_1_down_Decode_INSTRUCTION_RAW_0;
++  assign DecoderPlugin_logic_laneLogic_0_trapPort_payload_tval = tp_tval0;
+   always @(*) begin
+     DecoderPlugin_logic_laneLogic_0_trapPort_payload_code = 5'h02;
+@@ -15074,8 +15199,103 @@
+   assign decode_ctrls_1_down_Decode_UOP_ID_0 = (DecoderPlugin_logic_laneLogic_0_uopIdBase + 16'h0);
+   assign DispatchPlugin_logic_trapPendings[0] = 1'b0;
++  wire hz_d0_b2 = (((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000014) == 32'h00000014) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000070) == 32'h00000060) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000070) == 32'h00000010) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h02000068) == 32'h00000020));
++  wire hz_d0_b3 = (((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00004020) == 32'h00004020) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000014) == 32'h00000014) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000060) == 32'h00000060) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000070) == 32'h00000010) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h02000028) == 32'h00000020) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'hb0000010) == 32'ha0000010));
++  wire hz_d0_b4 = (((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000020) == 32'h00000020) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000040) == 32'h00000000) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h80000010) == 32'h80000010) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h20000010) == 32'h20000010) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h18000010) == 32'h18000010));
++  wire hz_d0_b6 = (((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000020) == 32'h00000020) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000040) == 32'h00000000) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h80000010) == 32'h80000010) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h20000010) == 32'h20000010) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h10000010) == 32'h10000010));
++  wire hz_d0_b8 = (((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000010) == 32'h00000010) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000020) == 32'h00000020) || ((DispatchPlugin_logic_candidates_0_ctx_uop & 32'h00000040) == 32'h00000000));
++  wire hz_d0_wr = DispatchPlugin_logic_candidates_0_ctx_valid && DispatchPlugin_logic_candidates_0_ctx_hm_RD_ENABLE && !DispatchPlugin_logic_candidates_0_ctx_hm_TRAP;
++  wire hz0_rs1_e1 = execute_ctrl1_up_RD_ENABLE_lane0 && (execute_ctrl1_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS1_PHYS_0);
++  wire hz0_rs1_e2 = execute_ctrl2_up_RD_ENABLE_lane0 && (execute_ctrl2_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS1_PHYS_0);
++  wire hz0_rs1_e3 = execute_ctrl3_up_RD_ENABLE_lane0 && (execute_ctrl3_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS1_PHYS_0);
++  wire hz0_rs1_e4 = execute_ctrl4_up_RD_ENABLE_lane0 && (execute_ctrl4_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS1_PHYS_0);
++  wire hz0_rs1_e5 = execute_ctrl5_up_RD_ENABLE_lane0 && (execute_ctrl5_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS1_PHYS_0);
++  wire hz0_rs1_e6 = execute_ctrl6_up_RD_ENABLE_lane0 && (execute_ctrl6_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS1_PHYS_0);
++  wire hz0_rs1_e7 = execute_ctrl7_up_RD_ENABLE_lane0 && (execute_ctrl7_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS1_PHYS_0);
++  wire hz0_rs1_e8 = execute_ctrl8_up_RD_ENABLE_lane0 && (execute_ctrl8_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS1_PHYS_0);
++  wire hz0_rs1_e9 = execute_ctrl9_up_RD_ENABLE_lane0 && (execute_ctrl9_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS1_PHYS_0);
++  wire hz0_rs1_x0 = hz_d0_wr && (DispatchPlugin_logic_candidates_0_ctx_hm_RD_PHYS == decode_ctrls_1_down_RS1_PHYS_0);
++  wire hz0_rs2_e1 = execute_ctrl1_up_RD_ENABLE_lane0 && (execute_ctrl1_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS2_PHYS_0);
++  wire hz0_rs2_e2 = execute_ctrl2_up_RD_ENABLE_lane0 && (execute_ctrl2_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS2_PHYS_0);
++  wire hz0_rs2_e3 = execute_ctrl3_up_RD_ENABLE_lane0 && (execute_ctrl3_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS2_PHYS_0);
++  wire hz0_rs2_e4 = execute_ctrl4_up_RD_ENABLE_lane0 && (execute_ctrl4_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS2_PHYS_0);
++  wire hz0_rs2_e5 = execute_ctrl5_up_RD_ENABLE_lane0 && (execute_ctrl5_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS2_PHYS_0);
++  wire hz0_rs2_e6 = execute_ctrl6_up_RD_ENABLE_lane0 && (execute_ctrl6_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS2_PHYS_0);
++  wire hz0_rs2_e7 = execute_ctrl7_up_RD_ENABLE_lane0 && (execute_ctrl7_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS2_PHYS_0);
++  wire hz0_rs2_e8 = execute_ctrl8_up_RD_ENABLE_lane0 && (execute_ctrl8_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS2_PHYS_0);
++  wire hz0_rs2_e9 = execute_ctrl9_up_RD_ENABLE_lane0 && (execute_ctrl9_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS2_PHYS_0);
++  wire hz0_rs2_x0 = hz_d0_wr && (DispatchPlugin_logic_candidates_0_ctx_hm_RD_PHYS == decode_ctrls_1_down_RS2_PHYS_0);
++  wire hz0_rs3_e1 = execute_ctrl1_up_RD_ENABLE_lane0 && (execute_ctrl1_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS3_PHYS_0);
++  wire hz0_rs3_e2 = execute_ctrl2_up_RD_ENABLE_lane0 && (execute_ctrl2_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS3_PHYS_0);
++  wire hz0_rs3_e3 = execute_ctrl3_up_RD_ENABLE_lane0 && (execute_ctrl3_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS3_PHYS_0);
++  wire hz0_rs3_e4 = execute_ctrl4_up_RD_ENABLE_lane0 && (execute_ctrl4_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS3_PHYS_0);
++  wire hz0_rs3_e5 = execute_ctrl5_up_RD_ENABLE_lane0 && (execute_ctrl5_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS3_PHYS_0);
++  wire hz0_rs3_e6 = execute_ctrl6_up_RD_ENABLE_lane0 && (execute_ctrl6_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS3_PHYS_0);
++  wire hz0_rs3_e7 = execute_ctrl7_up_RD_ENABLE_lane0 && (execute_ctrl7_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS3_PHYS_0);
++  wire hz0_rs3_e8 = execute_ctrl8_up_RD_ENABLE_lane0 && (execute_ctrl8_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS3_PHYS_0);
++  wire hz0_rs3_e9 = execute_ctrl9_up_RD_ENABLE_lane0 && (execute_ctrl9_up_RD_PHYS_lane0 == decode_ctrls_1_down_RS3_PHYS_0);
++  wire hz0_rs3_x0 = hz_d0_wr && (DispatchPlugin_logic_candidates_0_ctx_hm_RD_PHYS == decode_ctrls_1_down_RS3_PHYS_0);
++  wire [9:0] hz00_rs1a_f = {(1'b0), ((hz0_rs1_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_8_lane0)), ((hz0_rs1_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_8_lane0) || (hz0_rs1_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_8_lane0)), ((hz0_rs1_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_8_lane0) || (hz0_rs1_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_8_lane0)), ((hz0_rs1_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_6_lane0) || (hz0_rs1_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_8_lane0)), ((hz0_rs1_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_6_lane0) || (hz0_rs1_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_6_lane0) || (hz0_rs1_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_8_lane0)), ((hz0_rs1_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_4_lane0) || (hz0_rs1_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_6_lane0) || (hz0_rs1_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_6_lane0) || (hz0_rs1_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_8_lane0)), ((hz0_rs1_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_4_lane0) || (hz0_rs1_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_4_lane0) || (hz0_rs1_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_6_lane0) || (hz0_rs1_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_6_lane0) || (hz0_rs1_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e7 && execute_ctrl7_up_RD_RFID_lane0 && !execute_ctrl7_up_BYPASSED_AT_8_lane0)), ((hz0_rs1_e1 && execute_ctrl1_up_RD_RFID_lane0) || (hz0_rs1_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_4_lane0) || (hz0_rs1_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_4_lane0) || (hz0_rs1_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_6_lane0) || (hz0_rs1_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_6_lane0) || (hz0_rs1_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e7 && execute_ctrl7_up_RD_RFID_lane0 && !execute_ctrl7_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e8 && execute_ctrl8_up_RD_RFID_lane0 && !execute_ctrl8_up_BYPASSED_AT_9_lane0)), ((hz0_rs1_e1 && execute_ctrl1_up_RD_RFID_lane0) || (hz0_rs1_e2 && execute_ctrl2_up_RD_RFID_lane0) || (hz0_rs1_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_4_lane0) || (hz0_rs1_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_5_lane0) || (hz0_rs1_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_6_lane0) || (hz0_rs1_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_7_lane0) || (hz0_rs1_e7 && execute_ctrl7_up_RD_RFID_lane0 && !execute_ctrl7_up_BYPASSED_AT_8_lane0) || (hz0_rs1_e8 && execute_ctrl8_up_RD_RFID_lane0 && !execute_ctrl8_up_BYPASSED_AT_9_lane0) || (hz0_rs1_e9 && execute_ctrl9_up_RD_RFID_lane0 && !execute_ctrl9_up_BYPASSED_AT_10_lane0))}; wire [8:0] hz00_rs1a_xf = {((hz0_rs1_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b8)), ((hz0_rs1_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b8)), ((hz0_rs1_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b8)), ((hz0_rs1_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b6)), ((hz0_rs1_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b6)), ((hz0_rs1_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b4)), ((hz0_rs1_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b4)), ((hz0_rs1_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID)), ((hz0_rs1_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID))};
++  wire [9:0] hz00_rs1a_i = {(1'b0), (1'b0), (1'b0), (1'b0), (1'b0), (1'b0), (1'b0), (1'b0), ((hz0_rs1_e1 && !execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_3_lane0)), ((hz0_rs1_e1 && !execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_2_lane0) || (hz0_rs1_e2 && !execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_3_lane0))}; wire [8:0] hz00_rs1a_xi = {(1'b0), (1'b0), (1'b0), (1'b0), (1'b0), (1'b0), (1'b0), ((hz0_rs1_x0 && !DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b3)), ((hz0_rs1_x0 && !DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b2))};
++  wire [8:0] hz00_rs1a_wa = ({9{(decode_ctrls_1_down_RS1_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_0_ENABLES_0_0) && decode_ctrls_1_down_RS1_RFID_0}} & (hz00_rs1a_f[9:1] | hz00_rs1a_xf)) | ({9{(decode_ctrls_1_down_RS1_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_0_ENABLES_0_0) && !decode_ctrls_1_down_RS1_RFID_0}} & (hz00_rs1a_i[9:1] | hz00_rs1a_xi));
++  wire [8:0] hz00_rs1a_wf = ({9{(decode_ctrls_1_down_RS1_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_0_ENABLES_0_0) && decode_ctrls_1_down_RS1_RFID_0}} & hz00_rs1a_f[8:0]) | ({9{(decode_ctrls_1_down_RS1_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_0_ENABLES_0_0) && !decode_ctrls_1_down_RS1_RFID_0}} & hz00_rs1a_i[8:0]);
++  reg [8:0] hz00_rs1a;
++  always @(posedge clk) hz00_rs1a <= decode_ctrls_1_down_isReady ? (execute_ctrl0_down_isReady ? (hz00_rs1a_wa & {9{!lb_isb}}) : (hz00_rs1a_wf & {9{!lb_isb}})) : (execute_ctrl0_down_isReady ? ((hz00_rs1a >> 1) | 9'b0) : hz00_rs1a);
++  wire [2:0] hz00_rs2a_f = {(1'b0), ((hz0_rs2_e1 && execute_ctrl1_up_RD_RFID_lane0)), ((hz0_rs2_e1 && execute_ctrl1_up_RD_RFID_lane0) || (hz0_rs2_e2 && execute_ctrl2_up_RD_RFID_lane0))}; wire [1:0] hz00_rs2a_xf = {((hz0_rs2_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID)), ((hz0_rs2_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID))};
++  wire [2:0] hz00_rs2a_i = {(1'b0), ((hz0_rs2_e1 && !execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_3_lane0)), ((hz0_rs2_e1 && !execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_2_lane0) || (hz0_rs2_e2 && !execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_3_lane0))}; wire [1:0] hz00_rs2a_xi = {((hz0_rs2_x0 && !DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b3)), ((hz0_rs2_x0 && !DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b2))};
++  wire [1:0] hz00_rs2a_wa = ({2{(decode_ctrls_1_down_RS2_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_1_ENABLES_0_0) && decode_ctrls_1_down_RS2_RFID_0}} & (hz00_rs2a_f[2:1] | hz00_rs2a_xf)) | ({2{(decode_ctrls_1_down_RS2_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_1_ENABLES_0_0) && !decode_ctrls_1_down_RS2_RFID_0}} & (hz00_rs2a_i[2:1] | hz00_rs2a_xi));
++  wire [1:0] hz00_rs2a_wf = ({2{(decode_ctrls_1_down_RS2_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_1_ENABLES_0_0) && decode_ctrls_1_down_RS2_RFID_0}} & hz00_rs2a_f[1:0]) | ({2{(decode_ctrls_1_down_RS2_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_1_ENABLES_0_0) && !decode_ctrls_1_down_RS2_RFID_0}} & hz00_rs2a_i[1:0]);
++  reg [1:0] hz00_rs2a;
++  always @(posedge clk) hz00_rs2a <= decode_ctrls_1_down_isReady ? (execute_ctrl0_down_isReady ? (hz00_rs2a_wa & {2{!lb_isb}}) : (hz00_rs2a_wf & {2{!lb_isb}})) : (execute_ctrl0_down_isReady ? ((hz00_rs2a >> 1) | 2'b0) : hz00_rs2a);
++  wire [9:0] hz00_rs2b_f = {(1'b0), ((hz0_rs2_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_8_lane0)), ((hz0_rs2_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_8_lane0) || (hz0_rs2_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_8_lane0)), ((hz0_rs2_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_8_lane0) || (hz0_rs2_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_8_lane0)), ((hz0_rs2_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_6_lane0) || (hz0_rs2_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_8_lane0)), ((hz0_rs2_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_6_lane0) || (hz0_rs2_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_6_lane0) || (hz0_rs2_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_8_lane0)), ((hz0_rs2_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_4_lane0) || (hz0_rs2_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_6_lane0) || (hz0_rs2_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_6_lane0) || (hz0_rs2_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_8_lane0)), ((hz0_rs2_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_4_lane0) || (hz0_rs2_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_4_lane0) || (hz0_rs2_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_6_lane0) || (hz0_rs2_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_6_lane0) || (hz0_rs2_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e7 && execute_ctrl7_up_RD_RFID_lane0 && !execute_ctrl7_up_BYPASSED_AT_8_lane0)), ((hz0_rs2_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_4_lane0) || (hz0_rs2_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_4_lane0) || (hz0_rs2_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_6_lane0) || (hz0_rs2_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_6_lane0) || (hz0_rs2_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e7 && execute_ctrl7_up_RD_RFID_lane0 && !execute_ctrl7_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e8 && execute_ctrl8_up_RD_RFID_lane0 && !execute_ctrl8_up_BYPASSED_AT_9_lane0)), ((hz0_rs2_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_4_lane0) || (hz0_rs2_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_5_lane0) || (hz0_rs2_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_6_lane0) || (hz0_rs2_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_7_lane0) || (hz0_rs2_e7 && execute_ctrl7_up_RD_RFID_lane0 && !execute_ctrl7_up_BYPASSED_AT_8_lane0) || (hz0_rs2_e8 && execute_ctrl8_up_RD_RFID_lane0 && !execute_ctrl8_up_BYPASSED_AT_9_lane0) || (hz0_rs2_e9 && execute_ctrl9_up_RD_RFID_lane0 && !execute_ctrl9_up_BYPASSED_AT_10_lane0))}; wire [8:0] hz00_rs2b_xf = {((hz0_rs2_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b8)), ((hz0_rs2_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b8)), ((hz0_rs2_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b8)), ((hz0_rs2_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b6)), ((hz0_rs2_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b6)), ((hz0_rs2_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b4)), ((hz0_rs2_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b4)), (1'b0), (1'b0)};
++  wire [8:0] hz00_rs2b_wa = ({9{(decode_ctrls_1_down_RS2_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_1_ENABLES_1_0) && decode_ctrls_1_down_RS2_RFID_0}} & (hz00_rs2b_f[9:1] | hz00_rs2b_xf));
++  wire [8:0] hz00_rs2b_wf = ({9{(decode_ctrls_1_down_RS2_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_1_ENABLES_1_0) && decode_ctrls_1_down_RS2_RFID_0}} & hz00_rs2b_f[8:0]);
++  reg [8:0] hz00_rs2b;
++  always @(posedge clk) hz00_rs2b <= decode_ctrls_1_down_isReady ? (execute_ctrl0_down_isReady ? hz00_rs2b_wa : hz00_rs2b_wf) : (execute_ctrl0_down_isReady ? ((hz00_rs2b >> 1) | 9'b0) : hz00_rs2b);
++  wire [9:0] hz00_rs3a_f = {(1'b0), ((hz0_rs3_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_8_lane0)), ((hz0_rs3_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_8_lane0) || (hz0_rs3_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_8_lane0)), ((hz0_rs3_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_8_lane0) || (hz0_rs3_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_8_lane0)), ((hz0_rs3_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_6_lane0) || (hz0_rs3_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_8_lane0)), ((hz0_rs3_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_6_lane0) || (hz0_rs3_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_6_lane0) || (hz0_rs3_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_8_lane0)), ((hz0_rs3_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_4_lane0) || (hz0_rs3_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_6_lane0) || (hz0_rs3_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_6_lane0) || (hz0_rs3_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_8_lane0)), ((hz0_rs3_e1 && execute_ctrl1_up_RD_RFID_lane0 && !execute_ctrl1_down_BYPASSED_AT_4_lane0) || (hz0_rs3_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_4_lane0) || (hz0_rs3_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_6_lane0) || (hz0_rs3_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_6_lane0) || (hz0_rs3_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e7 && execute_ctrl7_up_RD_RFID_lane0 && !execute_ctrl7_up_BYPASSED_AT_8_lane0)), ((hz0_rs3_e1 && execute_ctrl1_up_RD_RFID_lane0) || (hz0_rs3_e2 && execute_ctrl2_up_RD_RFID_lane0 && !execute_ctrl2_up_BYPASSED_AT_4_lane0) || (hz0_rs3_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_4_lane0) || (hz0_rs3_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_6_lane0) || (hz0_rs3_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_6_lane0) || (hz0_rs3_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e7 && execute_ctrl7_up_RD_RFID_lane0 && !execute_ctrl7_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e8 && execute_ctrl8_up_RD_RFID_lane0 && !execute_ctrl8_up_BYPASSED_AT_9_lane0)), ((hz0_rs3_e1 && execute_ctrl1_up_RD_RFID_lane0) || (hz0_rs3_e2 && execute_ctrl2_up_RD_RFID_lane0) || (hz0_rs3_e3 && execute_ctrl3_up_RD_RFID_lane0 && !execute_ctrl3_up_BYPASSED_AT_4_lane0) || (hz0_rs3_e4 && execute_ctrl4_up_RD_RFID_lane0 && !execute_ctrl4_up_BYPASSED_AT_5_lane0) || (hz0_rs3_e5 && execute_ctrl5_up_RD_RFID_lane0 && !execute_ctrl5_up_BYPASSED_AT_6_lane0) || (hz0_rs3_e6 && execute_ctrl6_up_RD_RFID_lane0 && !execute_ctrl6_up_BYPASSED_AT_7_lane0) || (hz0_rs3_e7 && execute_ctrl7_up_RD_RFID_lane0 && !execute_ctrl7_up_BYPASSED_AT_8_lane0) || (hz0_rs3_e8 && execute_ctrl8_up_RD_RFID_lane0 && !execute_ctrl8_up_BYPASSED_AT_9_lane0) || (hz0_rs3_e9 && execute_ctrl9_up_RD_RFID_lane0 && !execute_ctrl9_up_BYPASSED_AT_10_lane0))}; wire [8:0] hz00_rs3a_xf = {((hz0_rs3_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b8)), ((hz0_rs3_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b8)), ((hz0_rs3_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b8)), ((hz0_rs3_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b6)), ((hz0_rs3_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b6)), ((hz0_rs3_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b4)), ((hz0_rs3_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID && !hz_d0_b4)), ((hz0_rs3_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID)), ((hz0_rs3_x0 && DispatchPlugin_logic_candidates_0_ctx_hm_RD_RFID))};
++  wire [8:0] hz00_rs3a_wa = ({9{(decode_ctrls_1_down_RS3_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_2_ENABLES_0_0)}} & (hz00_rs3a_f[9:1] | hz00_rs3a_xf));
++  wire [8:0] hz00_rs3a_wf = ({9{(decode_ctrls_1_down_RS3_ENABLE_0 && decode_ctrls_1_down_DispatchPlugin_logic_hcs_0_onRs_2_ENABLES_0_0)}} & hz00_rs3a_f[8:0]);
++  reg [8:0] hz00_rs3a;
++  always @(posedge clk) hz00_rs3a <= decode_ctrls_1_down_isReady ? (execute_ctrl0_down_isReady ? hz00_rs3a_wa : hz00_rs3a_wf) : (execute_ctrl0_down_isReady ? ((hz00_rs3a >> 1) | 9'b0) : hz00_rs3a);
++  // late branch: lb_hz = operand not ready yet, lb1..lb5 = the late branch in ctrl1..ctrl5, lb_fl = wrong prediction found (ctrl5)
++  assign lb_isb = decode_ctrls_1_down_Decode_INSTRUCTION_0[6:2] == 5'b11000;   // conditional branch
++  wire [3:0] lb_wa = {4{lb_isb}} & {hz00_rs1a_wa[1], hz00_rs2a_wa[1], hz00_rs1a_wa[0], hz00_rs2a_wa[0]}, lb_wf = {4{lb_isb}} & {hz00_rs1a_wf[1], hz00_rs2a_wf[1], hz00_rs1a_wf[0], hz00_rs2a_wf[0]};   // one bit per operand: no extra logic behind the comparisons
++  always @(posedge clk) lb_hz <= decode_ctrls_1_down_isReady ? (execute_ctrl0_down_isReady ? lb_wa : lb_wf) : (execute_ctrl0_down_isReady ? {2'b00, lb_hz[3:2]} : lb_hz);
++  // any jump waits until the branch unit is free again; side effects wait until the late branch is decided
++  wire lb_wait = (DispatchPlugin_logic_candidates_0_ctx_uop[6:4] == 3'b110 && (lb1 || lb2)) ||
++      ((DispatchPlugin_logic_candidates_0_ctx_hm_DONT_FLUSH_PRECISE_3 || DispatchPlugin_logic_candidates_0_ctx_hm_DONT_FLUSH_PRECISE_4) && (lb1 || lb2 || lb3 || lb4));
++  always @(posedge clk or posedge reset) if(reset) begin lb1 <= 1'b0; lb2 <= 1'b0; lb3 <= 1'b0; lb4 <= 1'b0; lb5 <= 1'b0; lb_fl <= 1'b0; end else begin
++    if(execute_ctrl0_down_isReady) lb1 <= execute_ctrl0_down_LANE_SEL_lane0 && (|lb_hz[1:0]);
++    if(execute_ctrl1_down_isReady) lb2 <= execute_ctrl1_down_LANE_SEL_lane0 && lb1;
++    if(execute_ctrl2_down_isReady) lb3 <= execute_ctrl2_down_LANE_SEL_lane0 && lb2;
++    if(execute_ctrl3_down_isReady) lb4 <= execute_ctrl3_down_LANE_SEL_lane0 && lb3;
++    if(execute_ctrl4_down_isReady) begin lb5 <= lb4; lb_fl <= lb4 && lb_fix; end
++  end
++  // operand 1: lm1 = written by the instruction just ahead, lm2 = by the one before it (operand 2 has the bypasses of the store data)
++  wire lm1_n = execute_ctrl2_up_RD_ENABLE_lane0 && !execute_ctrl2_up_RD_RFID_lane0 && (execute_ctrl2_up_RD_PHYS_lane0 == execute_ctrl1_up_RS1_PHYS_lane0);
++  wire lm2_n = execute_ctrl3_up_RD_ENABLE_lane0 && !execute_ctrl3_up_RD_RFID_lane0 && (execute_ctrl3_up_RD_PHYS_lane0 == execute_ctrl1_up_RS1_PHYS_lane0);
++  always @(posedge clk) begin
++    if(execute_ctrl1_down_isReady) begin lm1_2 <= lm1_n; lm2_2 <= lm2_n && !lm1_n; end
++    if(execute_ctrl2_down_isReady) begin lm1_3 <= lm1_2; lm2_3 <= lm2_2; end
++    if(execute_ctrl3_down_isReady) lm1_4 <= lm1_3;
++  end
++  // the branch unit of ctrl3 keeps the late branch while it is in ctrl3 and ctrl4 and works for it in ctrl5
++  assign lb_keep = lb3 || lb4;
++  always @(posedge clk) if(execute_ctrl2_down_isReady) begin
++    lb_sel <= execute_ctrl2_down_early0_BranchPlugin_SEL_lane0 && !lb2;
++    if(!lb_keep) begin
++      lb_jmp <= execute_ctrl2_down_Prediction_ALIGNED_JUMPED_lane0; lb_isB3 <= execute_ctrl2_down_BranchPlugin_BRANCH_CTRL_lane0 == BranchPlugin_BranchCtrlEnum_B;
++      lb_f3 <= execute_ctrl2_down_Decode_UOP_lane0[14:12]; lb_ras <= execute_ctrl2_down_BtbPlugin_RAS_PTR_lane0; lb_hist <= execute_ctrl2_down_Prediction_BRANCH_HISTORY_lane0;
++    end
++  end
++  wire [31:0] lb_a = lm1_4 ? execute_ctrl5_up_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : execute_ctrl4_up_integer_RS1_lane0, lb_b = execute_ctrl4_up_integer_RS2_lane0;
++  assign lb_eq = lb_a == lb_b;
++  assign lb_lt = $signed({lb_a[31] ^ lb_f3[1], lb_a[30:0]}) < $signed({lb_b[31] ^ lb_f3[1], lb_b[30:0]});
++  wire lb_cond = (lb_f3[2] ? lb_lt : lb_eq) ^ lb_f3[0];
++  assign lb_fix = (lb_cond != lb_jmp) || (lb_cond && execute_ctrl3_up_early0_BranchPlugin_logic_alu_btb_BAD_TARGET_lane0);
++  assign lb_lane4 = execute_ctrl4_up_LANE_SEL_lane0 && !lb_fl;   // the instruction behind a late branch that was predicted wrongly must not take effect
+   assign DispatchPlugin_logic_candidates_0_moving = (((! DispatchPlugin_logic_candidates_0_ctx_valid) || DispatchPlugin_logic_candidates_0_fire) || DispatchPlugin_logic_candidates_0_cancel);
+-  assign DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard = (DispatchPlugin_logic_candidates_0_ctx_hm_RS1_ENABLE && (|{(((_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard && _zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard_1) && (execute_ctrl9_up_RD_RFID_lane0 == DispatchPlugin_logic_candidates_0_ctx_hm_RS1_RFID)) && (! execute_ctrl9_down_BYPASSED_AT_10_lane0)),{((_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard_2 && _zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard_3) && (! execute_ctrl8_down_BYPASSED_AT_9_lane0)),{(_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard_4 && _zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard_5),{_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard_6,{_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard_9,_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard_12}}}}}));
+-  assign DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard = (DispatchPlugin_logic_candidates_0_ctx_hm_RS2_ENABLE && (|{(((_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard && _zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard_1) && (execute_ctrl9_up_RD_RFID_lane0 == DispatchPlugin_logic_candidates_0_ctx_hm_RS2_RFID)) && (! execute_ctrl9_down_BYPASSED_AT_10_lane0)),{((_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard_2 && _zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard_3) && (! execute_ctrl8_down_BYPASSED_AT_9_lane0)),{(_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard_4 && _zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard_5),{_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard_6,{_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard_9,_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard_12}}}}}));
+-  assign DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard = (DispatchPlugin_logic_candidates_0_ctx_hm_RS3_ENABLE && (|{(((_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard && _zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard_1) && (execute_ctrl9_up_RD_RFID_lane0 == DispatchPlugin_logic_candidates_0_ctx_hm_RS3_RFID)) && (! execute_ctrl9_down_BYPASSED_AT_10_lane0)),{((_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard_2 && _zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard_3) && (! execute_ctrl8_down_BYPASSED_AT_9_lane0)),{(_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard_4 && _zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard_5),{_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard_6,{_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard_9,_zz_DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard_12}}}}}));
++  assign DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard = hz00_rs1a[0];
++  assign DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard = hz00_rs2a[0] || hz00_rs2b[0];
++  assign DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard = hz00_rs3a[0];
+   assign DispatchPlugin_logic_candidates_0_rsHazards[0] = (|{DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_2_hazard,{DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_1_hazard,DispatchPlugin_logic_rsHazardChecker_0_onLl_0_onRs_0_hazard}});
+   assign DispatchPlugin_logic_reservationChecker_0_onLl_0_res_0_checks_0_hit = ((DispatchPlugin_logic_candidates_0_ctx_hm_FpuAddSharedPlugin_RESERVED_ON_early0_AT_2 && execute_ctrl3_up_LANE_SEL_lane0) && execute_ctrl3_down_FpuAddSharedPlugin_RESERVED_ON_early0_AT_5_lane0);
+@@ -15091,5 +15311,5 @@
+   assign DispatchPlugin_logic_flushChecker_0_executeCheck_0_hits_1 = (|(((DispatchPlugin_logic_candidates_0_ctx_hm_DONT_FLUSH_PRECISE_3 && execute_ctrl2_up_LANE_SEL_lane0) && 1'b1) && execute_ctrl2_down_MAY_FLUSH_PRECISE_3_lane0));
+   assign DispatchPlugin_logic_flushChecker_0_oldersHazard = 1'b0;
+-  assign DispatchPlugin_logic_candidates_0_flushHazards = ((|{DispatchPlugin_logic_flushChecker_0_executeCheck_0_hits_1,DispatchPlugin_logic_flushChecker_0_executeCheck_0_hits_0}) || (DispatchPlugin_logic_candidates_0_ctx_hm_DispatchPlugin_DONT_FLUSH_FROM_LANES && DispatchPlugin_logic_flushChecker_0_oldersHazard));
++  assign DispatchPlugin_logic_candidates_0_flushHazards = (lb_wait || (|{DispatchPlugin_logic_flushChecker_0_executeCheck_0_hits_1,DispatchPlugin_logic_flushChecker_0_executeCheck_0_hits_0}) || (DispatchPlugin_logic_candidates_0_ctx_hm_DispatchPlugin_DONT_FLUSH_FROM_LANES && DispatchPlugin_logic_flushChecker_0_oldersHazard));
+   assign DispatchPlugin_logic_fenceChecker_olderInflights = (|execute_lane0_api_hartsInflight[0]);
+   assign DispatchPlugin_logic_candidates_0_fenceOlderHazards = (DispatchPlugin_logic_candidates_0_ctx_hm_DispatchPlugin_FENCE_OLDER && (DispatchPlugin_logic_fenceChecker_olderInflights[0] || 1'b0));
+@@ -15356,5 +15576,10 @@
+   assign FpuUnpackerPlugin_logic_unpacker_node_2_isValid = FpuUnpackerPlugin_logic_unpacker_node_2_valid;
+   assign lane0_integer_WriteBackPlugin_logic_stages_0_hits = {lane0_IntFormatPlugin_logic_stages_0_wb_valid,early0_BranchPlugin_logic_wb_valid};
+-  assign lane0_integer_WriteBackPlugin_logic_stages_0_muxed = ((lane0_integer_WriteBackPlugin_logic_stages_0_hits[0] ? early0_BranchPlugin_logic_wb_payload : 32'h0) | (lane0_integer_WriteBackPlugin_logic_stages_0_hits[1] ? lane0_IntFormatPlugin_logic_stages_0_wb_payload : 32'h0));
++  // Format stage 0 is an unmodified OR. Gate all three payloads in parallel.
++  wire os25_wb0_alu = lane0_integer_WriteBackPlugin_logic_stages_0_hits[1] &&
++      lane0_IntFormatPlugin_logic_stages_0_hits[0];
++  wire os25_wb0_shift = lane0_integer_WriteBackPlugin_logic_stages_0_hits[1] &&
++      lane0_IntFormatPlugin_logic_stages_0_hits[1];
++  assign lane0_integer_WriteBackPlugin_logic_stages_0_muxed = tp_r0_new;
+   assign execute_ctrl2_lane0_integer_WriteBackPlugin_logic_DATA_lane0_bypass = lane0_integer_WriteBackPlugin_logic_stages_0_muxed;
+   assign lane0_integer_WriteBackPlugin_logic_stages_0_write_valid = (((((execute_ctrl2_down_LANE_SEL_lane0 && execute_ctrl2_down_isReady) && (! execute_lane0_ctrls_2_downIsCancel)) && (|lane0_integer_WriteBackPlugin_logic_stages_0_hits)) && execute_ctrl2_up_RD_ENABLE_lane0) && execute_ctrl2_down_COMMIT_lane0);
+@@ -15369,5 +15594,5 @@
+   assign lane0_integer_WriteBackPlugin_logic_stages_1_write_payload_data = lane0_integer_WriteBackPlugin_logic_stages_1_muxed;
+   assign lane0_integer_WriteBackPlugin_logic_stages_2_hits = lane0_IntFormatPlugin_logic_stages_1_wb_valid;
+-  assign lane0_integer_WriteBackPlugin_logic_stages_2_muxed = (lane0_integer_WriteBackPlugin_logic_stages_2_hits[0] ? lane0_IntFormatPlugin_logic_stages_1_wb_payload : 32'h0);
++  assign lane0_integer_WriteBackPlugin_logic_stages_2_muxed = tp_m_new;
+   assign lane0_integer_WriteBackPlugin_logic_stages_2_merged = (execute_ctrl4_up_lane0_integer_WriteBackPlugin_logic_DATA_lane0 | lane0_integer_WriteBackPlugin_logic_stages_2_muxed);
+   assign execute_ctrl4_lane0_integer_WriteBackPlugin_logic_DATA_lane0_bypass = lane0_integer_WriteBackPlugin_logic_stages_2_merged;
+@@ -15546,4 +15771,87 @@
+   assign FpuCmpPlugin_logic_onFloatWb_doNan = (((execute_ctrl3_down_FpuUnpack_RS1_RS_lane0_mode == FloatMode_NAN) && (execute_ctrl3_down_FpuUnpack_RS2_RS_lane0_mode == FloatMode_NAN)) && (execute_ctrl3_down_FpuCmpPlugin_FLOAT_OP_lane0 == FpuCmpFloatOp_MIN_MAX));
+   assign when_FpuCmpPlugin_l153 = (execute_ctrl3_down_FpuCmpPlugin_FLOAT_OP_lane0 == FpuCmpFloatOp_SGNJ);
++  // float to int: shift = 158 - exponent for 95..158, else 63.  Bits 5:0 of 158 - e are 30 - e[5:0].
++  wire fp_a31 = &FpuUnpack_RS1_f32_exponent[4:0];
++  wire fp_shok = FpuUnpack_RS1_f32_exponent[7] ? (!FpuUnpack_RS1_f32_exponent[6] && !FpuUnpack_RS1_f32_exponent[5] && !fp_a31) : (FpuUnpack_RS1_f32_exponent[6] && (FpuUnpack_RS1_f32_exponent[5] || fp_a31));
++  (* romstyle = "logic" *) reg [5:0] fp_shlo;
++  always @(*) case(FpuUnpack_RS1_f32_exponent[5:0])
++    6'd0: fp_shlo = 6'd30;
++    6'd1: fp_shlo = 6'd29;
++    6'd2: fp_shlo = 6'd28;
++    6'd3: fp_shlo = 6'd27;
++    6'd4: fp_shlo = 6'd26;
++    6'd5: fp_shlo = 6'd25;
++    6'd6: fp_shlo = 6'd24;
++    6'd7: fp_shlo = 6'd23;
++    6'd8: fp_shlo = 6'd22;
++    6'd9: fp_shlo = 6'd21;
++    6'd10: fp_shlo = 6'd20;
++    6'd11: fp_shlo = 6'd19;
++    6'd12: fp_shlo = 6'd18;
++    6'd13: fp_shlo = 6'd17;
++    6'd14: fp_shlo = 6'd16;
++    6'd15: fp_shlo = 6'd15;
++    6'd16: fp_shlo = 6'd14;
++    6'd17: fp_shlo = 6'd13;
++    6'd18: fp_shlo = 6'd12;
++    6'd19: fp_shlo = 6'd11;
++    6'd20: fp_shlo = 6'd10;
++    6'd21: fp_shlo = 6'd9;
++    6'd22: fp_shlo = 6'd8;
++    6'd23: fp_shlo = 6'd7;
++    6'd24: fp_shlo = 6'd6;
++    6'd25: fp_shlo = 6'd5;
++    6'd26: fp_shlo = 6'd4;
++    6'd27: fp_shlo = 6'd3;
++    6'd28: fp_shlo = 6'd2;
++    6'd29: fp_shlo = 6'd1;
++    6'd30: fp_shlo = 6'd0;
++    6'd31: fp_shlo = 6'd63;
++    6'd32: fp_shlo = 6'd62;
++    6'd33: fp_shlo = 6'd61;
++    6'd34: fp_shlo = 6'd60;
++    6'd35: fp_shlo = 6'd59;
++    6'd36: fp_shlo = 6'd58;
++    6'd37: fp_shlo = 6'd57;
++    6'd38: fp_shlo = 6'd56;
++    6'd39: fp_shlo = 6'd55;
++    6'd40: fp_shlo = 6'd54;
++    6'd41: fp_shlo = 6'd53;
++    6'd42: fp_shlo = 6'd52;
++    6'd43: fp_shlo = 6'd51;
++    6'd44: fp_shlo = 6'd50;
++    6'd45: fp_shlo = 6'd49;
++    6'd46: fp_shlo = 6'd48;
++    6'd47: fp_shlo = 6'd47;
++    6'd48: fp_shlo = 6'd46;
++    6'd49: fp_shlo = 6'd45;
++    6'd50: fp_shlo = 6'd44;
++    6'd51: fp_shlo = 6'd43;
++    6'd52: fp_shlo = 6'd42;
++    6'd53: fp_shlo = 6'd41;
++    6'd54: fp_shlo = 6'd40;
++    6'd55: fp_shlo = 6'd39;
++    6'd56: fp_shlo = 6'd38;
++    6'd57: fp_shlo = 6'd37;
++    6'd58: fp_shlo = 6'd36;
++    6'd59: fp_shlo = 6'd35;
++    6'd60: fp_shlo = 6'd34;
++    6'd61: fp_shlo = 6'd33;
++    6'd62: fp_shlo = 6'd32;
++    6'd63: fp_shlo = 6'd31;
++    default: fp_shlo = 6'd0;
++  endcase
++  assign fp_sh = fp_shlo | {6{!fp_shok}};
++  // float result: overflow and underflow after rounding, without waiting for the rounding carry chain
++  wire fp_rc = FpuPackerPlugin_logic_pip_node_1_s1_ROUNDING_INCR && fp_mones;
++  assign fp_ov = (!FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent[9] && (FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent[8] || FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent[7])) || ((FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent == 10'h07f) && fp_rc);
++  assign fp_un = FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent[9] && !(FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent[8] && FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent[7] && (|FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent[6:0])) && !((FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent == 10'h380) && fp_rc);
++  // lane 0: kind of jump, decoded in ctrl2 and stored with the instruction
++  wire fp_j0_n1 = (execute_ctrl2_down_BranchPlugin_BRANCH_CTRL_lane0 == BranchPlugin_BranchCtrlEnum_JAL), fp_j0_n2 = (execute_ctrl2_down_BranchPlugin_BRANCH_CTRL_lane0 == BranchPlugin_BranchCtrlEnum_JALR);
++  wire fp_j0_rd = (|{(execute_ctrl2_down_Decode_UOP_lane0[11 : 7] == 5'h05),(execute_ctrl2_down_Decode_UOP_lane0[11 : 7] == 5'h01)}), fp_j0_rs = (|{(execute_ctrl2_down_Decode_UOP_lane0[19 : 15] == 5'h05),(execute_ctrl2_down_Decode_UOP_lane0[19 : 15] == 5'h01)});
++  always @(posedge clk) if(execute_ctrl2_down_isReady) begin
++    if(!lb_keep) begin fp_j0_jal <= fp_j0_n1; fp_j0_jalr <= fp_j0_n2; fp_j0_push <= (fp_j0_n1 || fp_j0_n2) && fp_j0_rd;
++    fp_j0_pop <= fp_j0_n2 && fp_j0_rs && (!fp_j0_rd || (execute_ctrl2_down_Decode_UOP_lane0[11 : 7] != execute_ctrl2_down_Decode_UOP_lane0[19 : 15])); end
++  end
+   assign execute_ctrl2_down_FpuF2iPlugin_logic_onSetup_f2iShiftFull_lane0 = _zz_execute_ctrl2_down_FpuF2iPlugin_logic_onSetup_f2iShiftFull_lane0;
+   assign _zz_when_UInt_l119 = execute_ctrl2_down_FpuF2iPlugin_logic_onSetup_f2iShiftFull_lane0;
+@@ -15557,5 +15865,5 @@
+   end
+ 
+-  assign execute_ctrl2_down_FpuF2iPlugin_logic_onSetup_f2iShift_lane0 = _zz_execute_ctrl2_down_FpuF2iPlugin_logic_onSetup_f2iShift_lane0;
++  assign execute_ctrl2_down_FpuF2iPlugin_logic_onSetup_f2iShift_lane0 = fp_sh;
+   assign _zz_when_Utils_l1736_9 = {{1'b1,execute_ctrl2_down_FpuUnpack_RS1_RS_lane0_mantissa},10'h0};
+   assign _zz_when_Utils_l1736_10 = execute_ctrl2_down_FpuF2iPlugin_logic_onSetup_f2iShift_lane0[3 : 0];
+@@ -17172,11 +17480,173 @@
+   always @(posedge clk) if(execute_ctrl0_down_isReady)
+     int_match_RS2_5 <= (execute_ctrl4_down_RD_PHYS_lane0 == execute_ctrl0_down_RS2_PHYS_lane0) && (execute_ctrl4_down_RD_RFID_lane0 == execute_ctrl0_down_RS2_RFID_lane0);
++  // operand float RS1, lane 0: bypass hits and one-hot select, registered with the reader
++  reg [8:0] bhit_float_RS1_lane0;
++  reg [9:0] bsel_float_RS1_lane0;
++  wire [8:0] bnow0_float_RS1_lane0 = {(execute_ctrl11_up_LANE_SEL_lane0 && execute_ctrl11_up_RD_ENABLE_lane0 && ({execute_ctrl11_up_RD_RFID_lane0, execute_ctrl11_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0})),
++      (execute_ctrl10_up_LANE_SEL_lane0 && execute_ctrl10_up_RD_ENABLE_lane0 && ({execute_ctrl10_up_RD_RFID_lane0, execute_ctrl10_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0})),
++      (execute_ctrl9_up_LANE_SEL_lane0 && execute_ctrl9_up_RD_ENABLE_lane0 && ({execute_ctrl9_up_RD_RFID_lane0, execute_ctrl9_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0})),
++      (execute_ctrl8_up_LANE_SEL_lane0 && execute_ctrl8_up_RD_ENABLE_lane0 && ({execute_ctrl8_up_RD_RFID_lane0, execute_ctrl8_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0})),
++      (execute_ctrl7_up_LANE_SEL_lane0 && execute_ctrl7_up_RD_ENABLE_lane0 && ({execute_ctrl7_up_RD_RFID_lane0, execute_ctrl7_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0})),
++      (execute_ctrl6_up_LANE_SEL_lane0 && execute_ctrl6_up_RD_ENABLE_lane0 && ({execute_ctrl6_up_RD_RFID_lane0, execute_ctrl6_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0})),
++      (execute_ctrl5_up_LANE_SEL_lane0 && execute_ctrl5_up_RD_ENABLE_lane0 && ({execute_ctrl5_up_RD_RFID_lane0, execute_ctrl5_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0})),
++      (execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_RD_ENABLE_lane0 && ({execute_ctrl4_up_RD_RFID_lane0, execute_ctrl4_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0})),
++      (execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_up_RD_ENABLE_lane0 && ({execute_ctrl3_up_RD_RFID_lane0, execute_ctrl3_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0}))};
++  wire [9:0] bpri0_float_RS1_lane0 = {!(|bnow0_float_RS1_lane0), bnow0_float_RS1_lane0[8] && !(|bnow0_float_RS1_lane0[7:0]), bnow0_float_RS1_lane0[7] && !(|bnow0_float_RS1_lane0[6:0]), bnow0_float_RS1_lane0[6] && !(|bnow0_float_RS1_lane0[5:0]), bnow0_float_RS1_lane0[5] && !(|bnow0_float_RS1_lane0[4:0]), bnow0_float_RS1_lane0[4] && !(|bnow0_float_RS1_lane0[3:0]), bnow0_float_RS1_lane0[3] && !(|bnow0_float_RS1_lane0[2:0]), bnow0_float_RS1_lane0[2] && !(|bnow0_float_RS1_lane0[1:0]), bnow0_float_RS1_lane0[1] && !(|bnow0_float_RS1_lane0[0:0]), bnow0_float_RS1_lane0[0]};
++  always @(posedge clk) if(execute_ctrl0_down_isReady) begin
++    bhit_float_RS1_lane0 <= bnow0_float_RS1_lane0;
++    bsel_float_RS1_lane0 <= bpri0_float_RS1_lane0;
++  end
++  // operand float RS2, lane 0: bypass hits and one-hot select, registered with the reader
++  reg [8:0] bhit_float_RS2_lane0;
++  reg [9:0] bsel_float_RS2_lane0;
++  wire [8:0] bnow0_float_RS2_lane0 = {(execute_ctrl11_up_LANE_SEL_lane0 && execute_ctrl11_up_RD_ENABLE_lane0 && ({execute_ctrl11_up_RD_RFID_lane0, execute_ctrl11_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0})),
++      (execute_ctrl10_up_LANE_SEL_lane0 && execute_ctrl10_up_RD_ENABLE_lane0 && ({execute_ctrl10_up_RD_RFID_lane0, execute_ctrl10_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0})),
++      (execute_ctrl9_up_LANE_SEL_lane0 && execute_ctrl9_up_RD_ENABLE_lane0 && ({execute_ctrl9_up_RD_RFID_lane0, execute_ctrl9_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0})),
++      (execute_ctrl8_up_LANE_SEL_lane0 && execute_ctrl8_up_RD_ENABLE_lane0 && ({execute_ctrl8_up_RD_RFID_lane0, execute_ctrl8_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0})),
++      (execute_ctrl7_up_LANE_SEL_lane0 && execute_ctrl7_up_RD_ENABLE_lane0 && ({execute_ctrl7_up_RD_RFID_lane0, execute_ctrl7_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0})),
++      (execute_ctrl6_up_LANE_SEL_lane0 && execute_ctrl6_up_RD_ENABLE_lane0 && ({execute_ctrl6_up_RD_RFID_lane0, execute_ctrl6_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0})),
++      (execute_ctrl5_up_LANE_SEL_lane0 && execute_ctrl5_up_RD_ENABLE_lane0 && ({execute_ctrl5_up_RD_RFID_lane0, execute_ctrl5_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0})),
++      (execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_RD_ENABLE_lane0 && ({execute_ctrl4_up_RD_RFID_lane0, execute_ctrl4_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0})),
++      (execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_up_RD_ENABLE_lane0 && ({execute_ctrl3_up_RD_RFID_lane0, execute_ctrl3_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0}))};
++  wire [9:0] bpri0_float_RS2_lane0 = {!(|bnow0_float_RS2_lane0), bnow0_float_RS2_lane0[8] && !(|bnow0_float_RS2_lane0[7:0]), bnow0_float_RS2_lane0[7] && !(|bnow0_float_RS2_lane0[6:0]), bnow0_float_RS2_lane0[6] && !(|bnow0_float_RS2_lane0[5:0]), bnow0_float_RS2_lane0[5] && !(|bnow0_float_RS2_lane0[4:0]), bnow0_float_RS2_lane0[4] && !(|bnow0_float_RS2_lane0[3:0]), bnow0_float_RS2_lane0[3] && !(|bnow0_float_RS2_lane0[2:0]), bnow0_float_RS2_lane0[2] && !(|bnow0_float_RS2_lane0[1:0]), bnow0_float_RS2_lane0[1] && !(|bnow0_float_RS2_lane0[0:0]), bnow0_float_RS2_lane0[0]};
++  always @(posedge clk) if(execute_ctrl0_down_isReady) begin
++    bhit_float_RS2_lane0 <= bnow0_float_RS2_lane0;
++    bsel_float_RS2_lane0 <= bpri0_float_RS2_lane0;
++  end
++  // operand float RS3, lane 0: bypass hits and one-hot select, registered with the reader
++  reg [8:0] bhit_float_RS3_lane0;
++  reg [9:0] bsel_float_RS3_lane0;
++  wire [8:0] bnow0_float_RS3_lane0 = {(execute_ctrl11_up_LANE_SEL_lane0 && execute_ctrl11_up_RD_ENABLE_lane0 && ({execute_ctrl11_up_RD_RFID_lane0, execute_ctrl11_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS3_RFID_lane0, execute_ctrl0_down_RS3_PHYS_lane0})),
++      (execute_ctrl10_up_LANE_SEL_lane0 && execute_ctrl10_up_RD_ENABLE_lane0 && ({execute_ctrl10_up_RD_RFID_lane0, execute_ctrl10_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS3_RFID_lane0, execute_ctrl0_down_RS3_PHYS_lane0})),
++      (execute_ctrl9_up_LANE_SEL_lane0 && execute_ctrl9_up_RD_ENABLE_lane0 && ({execute_ctrl9_up_RD_RFID_lane0, execute_ctrl9_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS3_RFID_lane0, execute_ctrl0_down_RS3_PHYS_lane0})),
++      (execute_ctrl8_up_LANE_SEL_lane0 && execute_ctrl8_up_RD_ENABLE_lane0 && ({execute_ctrl8_up_RD_RFID_lane0, execute_ctrl8_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS3_RFID_lane0, execute_ctrl0_down_RS3_PHYS_lane0})),
++      (execute_ctrl7_up_LANE_SEL_lane0 && execute_ctrl7_up_RD_ENABLE_lane0 && ({execute_ctrl7_up_RD_RFID_lane0, execute_ctrl7_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS3_RFID_lane0, execute_ctrl0_down_RS3_PHYS_lane0})),
++      (execute_ctrl6_up_LANE_SEL_lane0 && execute_ctrl6_up_RD_ENABLE_lane0 && ({execute_ctrl6_up_RD_RFID_lane0, execute_ctrl6_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS3_RFID_lane0, execute_ctrl0_down_RS3_PHYS_lane0})),
++      (execute_ctrl5_up_LANE_SEL_lane0 && execute_ctrl5_up_RD_ENABLE_lane0 && ({execute_ctrl5_up_RD_RFID_lane0, execute_ctrl5_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS3_RFID_lane0, execute_ctrl0_down_RS3_PHYS_lane0})),
++      (execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_RD_ENABLE_lane0 && ({execute_ctrl4_up_RD_RFID_lane0, execute_ctrl4_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS3_RFID_lane0, execute_ctrl0_down_RS3_PHYS_lane0})),
++      (execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_up_RD_ENABLE_lane0 && ({execute_ctrl3_up_RD_RFID_lane0, execute_ctrl3_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS3_RFID_lane0, execute_ctrl0_down_RS3_PHYS_lane0}))};
++  wire [9:0] bpri0_float_RS3_lane0 = {!(|bnow0_float_RS3_lane0), bnow0_float_RS3_lane0[8] && !(|bnow0_float_RS3_lane0[7:0]), bnow0_float_RS3_lane0[7] && !(|bnow0_float_RS3_lane0[6:0]), bnow0_float_RS3_lane0[6] && !(|bnow0_float_RS3_lane0[5:0]), bnow0_float_RS3_lane0[5] && !(|bnow0_float_RS3_lane0[4:0]), bnow0_float_RS3_lane0[4] && !(|bnow0_float_RS3_lane0[3:0]), bnow0_float_RS3_lane0[3] && !(|bnow0_float_RS3_lane0[2:0]), bnow0_float_RS3_lane0[2] && !(|bnow0_float_RS3_lane0[1:0]), bnow0_float_RS3_lane0[1] && !(|bnow0_float_RS3_lane0[0:0]), bnow0_float_RS3_lane0[0]};
++  always @(posedge clk) if(execute_ctrl0_down_isReady) begin
++    bhit_float_RS3_lane0 <= bnow0_float_RS3_lane0;
++    bsel_float_RS3_lane0 <= bpri0_float_RS3_lane0;
++  end
++  // operand integer RS1, lane 0: bypass hits and one-hot select, registered with the reader
++  reg [3:0] bhit_integer_RS1_lane0;
++  reg [4:0] bsel_integer_RS1_lane0;
++  wire [3:0] bnow0_integer_RS1_lane0 = {(execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_RD_ENABLE_lane0 && ({execute_ctrl4_up_RD_RFID_lane0, execute_ctrl4_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0})),
++      (execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_up_RD_ENABLE_lane0 && ({execute_ctrl3_up_RD_RFID_lane0, execute_ctrl3_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0})),
++      (execute_ctrl2_up_LANE_SEL_lane0 && execute_ctrl2_up_RD_ENABLE_lane0 && ({execute_ctrl2_up_RD_RFID_lane0, execute_ctrl2_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0})),
++      (execute_ctrl1_up_LANE_SEL_lane0 && execute_ctrl1_up_RD_ENABLE_lane0 && ({execute_ctrl1_up_RD_RFID_lane0, execute_ctrl1_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS1_RFID_lane0, execute_ctrl0_down_RS1_PHYS_lane0}))};
++  wire [4:0] bpri0_integer_RS1_lane0 = {!(|bnow0_integer_RS1_lane0), bnow0_integer_RS1_lane0[3] && !(|bnow0_integer_RS1_lane0[2:0]), bnow0_integer_RS1_lane0[2] && !(|bnow0_integer_RS1_lane0[1:0]), bnow0_integer_RS1_lane0[1] && !(|bnow0_integer_RS1_lane0[0:0]), bnow0_integer_RS1_lane0[0]};
++  always @(posedge clk) if(execute_ctrl0_down_isReady) begin
++    bhit_integer_RS1_lane0 <= bnow0_integer_RS1_lane0;
++    bsel_integer_RS1_lane0 <= bpri0_integer_RS1_lane0;
++  end
++  // operand integer RS2, lane 0: bypass hits and one-hot select, registered with the reader
++  reg [3:0] bhit_integer_RS2_lane0;
++  reg [4:0] bsel_integer_RS2_lane0;
++  wire [3:0] bnow0_integer_RS2_lane0 = {(execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_RD_ENABLE_lane0 && ({execute_ctrl4_up_RD_RFID_lane0, execute_ctrl4_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0})),
++      (execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_up_RD_ENABLE_lane0 && ({execute_ctrl3_up_RD_RFID_lane0, execute_ctrl3_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0})),
++      (execute_ctrl2_up_LANE_SEL_lane0 && execute_ctrl2_up_RD_ENABLE_lane0 && ({execute_ctrl2_up_RD_RFID_lane0, execute_ctrl2_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0})),
++      (execute_ctrl1_up_LANE_SEL_lane0 && execute_ctrl1_up_RD_ENABLE_lane0 && ({execute_ctrl1_up_RD_RFID_lane0, execute_ctrl1_up_RD_PHYS_lane0} == {execute_ctrl0_down_RS2_RFID_lane0, execute_ctrl0_down_RS2_PHYS_lane0}))};
++  wire [4:0] bpri0_integer_RS2_lane0 = {!(|bnow0_integer_RS2_lane0), bnow0_integer_RS2_lane0[3] && !(|bnow0_integer_RS2_lane0[2:0]), bnow0_integer_RS2_lane0[2] && !(|bnow0_integer_RS2_lane0[1:0]), bnow0_integer_RS2_lane0[1] && !(|bnow0_integer_RS2_lane0[0:0]), bnow0_integer_RS2_lane0[0]};
++  always @(posedge clk) if(execute_ctrl0_down_isReady) begin
++    bhit_integer_RS2_lane0 <= bnow0_integer_RS2_lane0;
++    bsel_integer_RS2_lane0 <= bpri0_integer_RS2_lane0;
++  end
++  // ctrl2 result, lane 0: source gates stored with the instruction, left and right shift side by side
++  reg tp_r0_lnk, tp_r0_add, tp_r0_slt, tp_r0_sr, tp_r0_sl, tp_r0_sx; reg [1:0] tp_r0_bw;
++  always @(posedge clk) if(execute_ctrl1_down_isReady) begin
++    tp_r0_lnk <= execute_ctrl1_up_LANE_SEL_lane0 && execute_ctrl1_down_early0_BranchPlugin_SEL_lane0;
++    tp_r0_add <= execute_ctrl1_up_LANE_SEL_lane0 && execute_ctrl1_down_early0_IntAluPlugin_SEL_lane0 && execute_ctrl1_down_early0_IntAluPlugin_ALU_ADD_SUB_lane0;
++    tp_r0_slt <= execute_ctrl1_up_LANE_SEL_lane0 && execute_ctrl1_down_early0_IntAluPlugin_SEL_lane0 && execute_ctrl1_down_early0_IntAluPlugin_ALU_SLTX_lane0;
++    tp_r0_bw  <= (execute_ctrl1_up_LANE_SEL_lane0 && execute_ctrl1_down_early0_IntAluPlugin_SEL_lane0) ? execute_ctrl1_down_early0_IntAluPlugin_ALU_BITWISE_CTRL_lane0 : IntAluPlugin_AluBitwiseCtrlEnum_ZERO;
++    tp_r0_sr  <= execute_ctrl1_up_LANE_SEL_lane0 && execute_ctrl1_down_early0_BarrelShifterPlugin_SEL_lane0 && !execute_ctrl1_down_BarrelShifterPlugin_LEFT_lane0;
++    tp_r0_sl  <= execute_ctrl1_up_LANE_SEL_lane0 && execute_ctrl1_down_early0_BarrelShifterPlugin_SEL_lane0 && execute_ctrl1_down_BarrelShifterPlugin_LEFT_lane0;
++    tp_r0_sx  <= execute_ctrl1_down_BarrelShifterPlugin_SIGNED_lane0;
++  end
++  wire [31:0] tp_r0_a = execute_ctrl2_down_early0_SrcPlugin_SRC1_lane0; wire [31:0] tp_r0_b = execute_ctrl2_down_early0_SrcPlugin_SRC2_lane0; wire [4:0] tp_r0_n = execute_ctrl2_down_early0_SrcPlugin_SRC2_lane0[4:0];
++  wire [31:0] tp_r0_x1 = tp_r0_n[1] ? (tp_r0_n[0] ? {3'b0, tp_r0_a[31:3]} : {2'b0, tp_r0_a[31:2]}) : (tp_r0_n[0] ? {1'b0, tp_r0_a[31:1]} : tp_r0_a);
++  wire [31:0] tp_r0_x2 = tp_r0_n[3] ? (tp_r0_n[2] ? {12'b0, tp_r0_x1[31:12]} : {8'b0, tp_r0_x1[31:8]}) : (tp_r0_n[2] ? {4'b0, tp_r0_x1[31:4]} : tp_r0_x1);
++  wire [31:0] tp_r0_y1 = tp_r0_n[1] ? (tp_r0_n[0] ? {tp_r0_a[28:0], 3'b0} : {tp_r0_a[29:0], 2'b0}) : (tp_r0_n[0] ? {tp_r0_a[30:0], 1'b0} : tp_r0_a);
++  wire [31:0] tp_r0_y2 = tp_r0_n[3] ? (tp_r0_n[2] ? {tp_r0_y1[19:0], 12'b0} : {tp_r0_y1[23:0], 8'b0}) : (tp_r0_n[2] ? {tp_r0_y1[27:0], 4'b0} : tp_r0_y1);
++  wire tp_r0_neg = tp_r0_sx && tp_r0_a[31];
++  wire [31:0] tp_r0_f; wire [31:0] tp_r0_lg;
++  (* keep *) wire [31:0] tp_r0_r3 = {32{tp_r0_sr}} & ((tp_r0_n[4] ? {16'b0, tp_r0_x2[31:16]} : tp_r0_x2) | tp_r0_f);
++  (* keep *) wire [31:0] tp_r0_l3 = {32{tp_r0_sl}} & (tp_r0_n[4] ? {tp_r0_y2[15:0], 16'b0} : tp_r0_y2);
++  assign tp_r0_lg = (tp_r0_bw == IntAluPlugin_AluBitwiseCtrlEnum_AND_1) ? (tp_r0_a & tp_r0_b) : (tp_r0_bw == IntAluPlugin_AluBitwiseCtrlEnum_OR_1) ? (tp_r0_a | tp_r0_b) : (tp_r0_bw == IntAluPlugin_AluBitwiseCtrlEnum_XOR_1) ? (tp_r0_a ^ tp_r0_b) : 32'h0;
++  (* keep *) wire [31:0] tp_r0_ll = tp_r0_lg | ({32{tp_r0_lnk}} & early0_BranchPlugin_logic_wb_payload);
++  genvar tp_r0_i;
++  generate for(tp_r0_i = 0; tp_r0_i < 32; tp_r0_i = tp_r0_i + 1) begin : tp_r0_fill assign tp_r0_f[tp_r0_i] = tp_r0_neg && (tp_r0_n > 5'd31 - tp_r0_i); end endgenerate
++  wire [31:0] tp_r0_new = tp_r0_r3 | tp_r0_l3 | tp_r0_ll | ({32{tp_r0_add}} & execute_ctrl2_down_early0_SrcPlugin_ADD_SUB_lane0) | {31'b0, tp_r0_slt && execute_ctrl2_down_early0_SrcPlugin_LESS_lane0};
++  // ctrl4 integer result: byte select and sign extension per cache way, every select stored at ctrl3
++  reg tp_m_mul, tp_m_f2i, tp_m_sc, tp_m_b0, tp_m_b1, tp_m_w; reg [1:0] tp_m_a; reg [3:0] tp_m_qb; reg [1:0] tp_m_qh;
++  wire tp_n_ld = execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_down_AguPlugin_SEL_lane0 && !execute_ctrl3_down_AguPlugin_FLOAT_lane0;
++  wire tp_n_sc = execute_ctrl3_down_LsuL1_ATOMIC_lane0 && !execute_ctrl3_down_LsuL1_LOAD_lane0;
++  wire tp_n_sb = tp_n_ld && !tp_n_sc && execute_ctrl3_down_lane0_IntFormatPlugin_logic_SIGNED_lane0 && (execute_ctrl3_down_lane0_IntFormatPlugin_logic_WIDTH_ID_lane0 == 2'd0);
++  wire tp_n_sh = tp_n_ld && execute_ctrl3_down_lane0_IntFormatPlugin_logic_SIGNED_lane0 && (execute_ctrl3_down_lane0_IntFormatPlugin_logic_WIDTH_ID_lane0 == 2'd1);
++  always @(posedge clk) if(execute_ctrl3_down_isReady) begin
++    tp_m_mul <= execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_down_early0_MulPlugin_SEL_lane0;
++    tp_m_f2i <= execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_down_FpuF2iPlugin_SEL_lane0;
++    tp_m_sc  <= tp_n_ld && tp_n_sc;
++    tp_m_b0  <= tp_n_ld && !tp_n_sc;
++    tp_m_b1  <= tp_n_ld && (execute_ctrl3_down_lane0_IntFormatPlugin_logic_WIDTH_ID_lane0 != 2'd0);
++    tp_m_w   <= tp_n_ld && execute_ctrl3_down_lane0_IntFormatPlugin_logic_WIDTH_ID_lane0[1];
++    tp_m_a   <= execute_ctrl3_down_LsuL1_MIXED_ADDRESS_lane0[1:0];
++    tp_m_qb  <= {tp_n_sb && (execute_ctrl3_down_LsuL1_MIXED_ADDRESS_lane0[1:0] == 2'd3), tp_n_sb && (execute_ctrl3_down_LsuL1_MIXED_ADDRESS_lane0[1:0] == 2'd2), tp_n_sb && (execute_ctrl3_down_LsuL1_MIXED_ADDRESS_lane0[1:0] == 2'd1), tp_n_sb && (execute_ctrl3_down_LsuL1_MIXED_ADDRESS_lane0[1:0] == 2'd0)};
++    tp_m_qh  <= {tp_n_sh && execute_ctrl3_down_LsuL1_MIXED_ADDRESS_lane0[1], tp_n_sh && !execute_ctrl3_down_LsuL1_MIXED_ADDRESS_lane0[1]};
++  end
++  function [7:0] tp_byte; input [31:0] d; input [1:0] x; tp_byte = x[1] ? (x[0] ? d[31:24] : d[23:16]) : (x[0] ? d[15:8] : d[7:0]); endfunction
++  function tp_sgnb; input [31:0] d; input [3:0] q; tp_sgnb = (q[0] && d[7]) || (q[1] && d[15]) || (q[2] && d[23]) || (q[3] && d[31]); endfunction
++  function tp_sgnh; input [31:0] d; input [1:0] q; tp_sgnh = (q[0] && d[15]) || (q[1] && d[31]); endfunction
++  wire [7:0] tp_c0 = tp_byte(execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_0, tp_m_a);
++  wire [7:0] tp_d0 = {8{tp_m_b1}} & (tp_m_a[1] ? execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_0[31:24] : execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_0[15:8]);
++  wire tp_sb0 = tp_sgnb(execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_0, tp_m_qb); wire tp_su0 = tp_sgnb(execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_0, tp_m_qb) || tp_sgnh(execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_0, tp_m_qh);
++  wire tp_hw0 = execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[0] && tp_m_w;
++  wire [7:0] tp_c1 = tp_byte(execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_1, tp_m_a);
++  wire [7:0] tp_d1 = {8{tp_m_b1}} & (tp_m_a[1] ? execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_1[31:24] : execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_1[15:8]);
++  wire tp_sb1 = tp_sgnb(execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_1, tp_m_qb); wire tp_su1 = tp_sgnb(execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_1, tp_m_qb) || tp_sgnh(execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_1, tp_m_qh);
++  wire tp_hw1 = execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[1] && tp_m_w;
++  wire [31:0] tp_io = {32{LsuPlugin_logic_onCtrl_io_cmdSent}} & LsuPlugin_logic_onCtrl_io_rsp_payload_data; wire tp_iosb = tp_sgnb(tp_io, tp_m_qb); wire tp_iosu = tp_iosb || tp_sgnh(tp_io, tp_m_qh);
++  (* keep *) wire [31:0] tp_oth = ({32{tp_m_mul}} & early0_MulPlugin_logic_formatBus_payload) | ({32{tp_m_f2i}} & FpuF2iPlugin_logic_iwb_payload) |
++      {(({16{tp_m_w}} & tp_io[31:16]) | {16{tp_iosu}}), (({8{tp_m_b1}} & (tp_m_a[1] ? tp_io[31:24] : tp_io[15:8])) | {8{tp_iosb}}), ({8{tp_m_b0}} & tp_byte(tp_io, tp_m_a)) | {7'b0, tp_m_sc && execute_ctrl4_down_LsuPlugin_logic_onCtrl_SC_MISS_lane0}};
++  (* keep *) wire tp_extb = (execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[0] && tp_sb0) || (execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[1] && tp_sb1);
++  (* keep *) wire tp_extu = (execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[0] && tp_su0) || (execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[1] && tp_su1);
++  wire [31:0] tp_m_new = tp_oth | {
++      ({16{tp_hw0}} & execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_0[31:16]) | ({16{tp_hw1}} & execute_ctrl4_down_LsuL1Plugin_logic_BANKS_MUXES_lane0_1[31:16]) | {16{tp_extu}},
++      ({8{execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[0]}} & tp_d0) | ({8{execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[1]}} & tp_d1) | {8{tp_extb}},
++      {8{tp_m_b0}} & (({8{execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[0]}} & tp_c0) | ({8{execute_ctrl4_down_LsuL1Plugin_logic_WAYS_HITS_lane0[1]}} & tp_c1))};
++  // operand 1, lane 0: late results at the last level, SRC1 separate from RS1
++  (* keep *) wire [31:0] tp_o01_rest = ({32{bsel_integer_RS1_lane0[1]}} & execute_ctrl3_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0) |
++      ({32{bsel_integer_RS1_lane0[2]}} & execute_ctrl4_up_lane0_integer_WriteBackPlugin_logic_DATA_lane0) |
++      ({32{bsel_integer_RS1_lane0[3]}} & execute_ctrl5_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0) |
++      ({32{bsel_integer_RS1_lane0[4]}} & execute_lane0_bypasser_integer_RS1_port_data);
++  wire tp_o01_rs = (execute_ctrl1_down_early0_SrcPlugin_logic_SRC1_CTRL_lane0 == 1'b0);
++  wire [31:0] tp_o01_im = {execute_ctrl1_down_Decode_UOP_lane0[31 : 12],12'h0};
++  (* keep *) wire [31:0] tp_o01_srest = tp_o01_rs ? tp_o01_rest : tp_o01_im;
++  wire tp_o01_sm = bsel_integer_RS1_lane0[2] && tp_o01_rs;
++  wire [31:0] tp_o01_new = tp_o01_rest | ({32{bsel_integer_RS1_lane0[2]}} & lane0_integer_WriteBackPlugin_logic_stages_2_muxed) | ({32{bsel_integer_RS1_lane0[0]}} & lane0_integer_WriteBackPlugin_logic_stages_0_muxed);
++  wire tp_o01_s0 = bsel_integer_RS1_lane0[0] && tp_o01_rs;
++  wire [31:0] tp_o01_snew = tp_o01_srest | ({32{tp_o01_sm}} & lane0_integer_WriteBackPlugin_logic_stages_2_muxed) | ({32{tp_o01_s0}} & lane0_integer_WriteBackPlugin_logic_stages_0_muxed);
++  // operand 2, lane 0: late results at the last level, SRC2 separate from RS2
++  (* keep *) wire [31:0] tp_o02_rest = ({32{bsel_integer_RS2_lane0[1]}} & execute_ctrl3_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0) |
++      ({32{bsel_integer_RS2_lane0[2]}} & execute_ctrl4_up_lane0_integer_WriteBackPlugin_logic_DATA_lane0) |
++      ({32{bsel_integer_RS2_lane0[3]}} & execute_ctrl5_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0) |
++      ({32{bsel_integer_RS2_lane0[4]}} & execute_lane0_bypasser_integer_RS2_port_data);
++  wire tp_o02_rs = (execute_ctrl1_down_early0_SrcPlugin_logic_SRC2_CTRL_lane0 == 2'b00);
++  wire [31:0] tp_o02_im = (execute_ctrl1_down_early0_SrcPlugin_logic_SRC2_CTRL_lane0 == 2'b01) ? {{20{_zz__zz_execute_ctrl1_down_early0_SrcPlugin_SRC2_lane0[11]}}, _zz__zz_execute_ctrl1_down_early0_SrcPlugin_SRC2_lane0} : (execute_ctrl1_down_early0_SrcPlugin_logic_SRC2_CTRL_lane0 == 2'b10) ? execute_ctrl1_down_PC_lane0 : {{20{_zz__zz_execute_ctrl1_down_early0_SrcPlugin_SRC2_lane0_1[11]}}, _zz__zz_execute_ctrl1_down_early0_SrcPlugin_SRC2_lane0_1};
++  (* keep *) wire [31:0] tp_o02_srest = tp_o02_rs ? tp_o02_rest : tp_o02_im;
++  wire tp_o02_sm = bsel_integer_RS2_lane0[2] && tp_o02_rs;
++  wire [31:0] tp_o02_new = tp_o02_rest | ({32{bsel_integer_RS2_lane0[2]}} & lane0_integer_WriteBackPlugin_logic_stages_2_muxed) | ({32{bsel_integer_RS2_lane0[0]}} & lane0_integer_WriteBackPlugin_logic_stages_0_muxed);
++  wire tp_o02_s0 = bsel_integer_RS2_lane0[0] && tp_o02_rs;
++  wire [31:0] tp_o02_snew = tp_o02_srest | ({32{tp_o02_sm}} & lane0_integer_WriteBackPlugin_logic_stages_2_muxed) | ({32{tp_o02_s0}} & lane0_integer_WriteBackPlugin_logic_stages_0_muxed);
++  wire [31:0] tp_tval0 = {(decode_ctrls_1_down_Decode_INSTRUCTION_RAW_0[1:0] == 2'b11) ? decode_ctrls_1_down_Decode_INSTRUCTION_RAW_0[31:16] : 16'h0, decode_ctrls_1_down_Decode_INSTRUCTION_RAW_0[15:0]};
+   assign execute_lane0_bypasser_integer_RS1_port_valid = (! execute_freeze_valid);
+   assign execute_lane0_bypasser_integer_RS1_port_address = execute_ctrl0_down_RS1_PHYS_lane0[4 : 0];
+   always @(*) begin
+-    execute_lane0_bypasser_integer_RS1_bypassEnables[0] = (execute_ctrl2_up_LANE_SEL_lane0 && execute_ctrl2_up_RD_ENABLE_lane0) && int_match_RS1_2;
+-    execute_lane0_bypasser_integer_RS1_bypassEnables[1] = (execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_up_RD_ENABLE_lane0) && int_match_RS1_3;
+-    execute_lane0_bypasser_integer_RS1_bypassEnables[2] = (execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_RD_ENABLE_lane0) && int_match_RS1_4;
+-    execute_lane0_bypasser_integer_RS1_bypassEnables[3] = (execute_ctrl5_up_LANE_SEL_lane0 && execute_ctrl5_up_RD_ENABLE_lane0) && int_match_RS1_5;
++    execute_lane0_bypasser_integer_RS1_bypassEnables[0] = bhit_integer_RS1_lane0[0];
++    execute_lane0_bypasser_integer_RS1_bypassEnables[1] = bhit_integer_RS1_lane0[1];
++    execute_lane0_bypasser_integer_RS1_bypassEnables[2] = bhit_integer_RS1_lane0[2];
++    execute_lane0_bypasser_integer_RS1_bypassEnables[3] = bhit_integer_RS1_lane0[3];
+     execute_lane0_bypasser_integer_RS1_bypassEnables[4] = 1'b1;
+   end
+@@ -17199,22 +17669,30 @@
+   assign execute_lane0_bypasser_integer_RS1_bypassEnables_range_0_to_2 = (|{execute_lane0_bypasser_integer_RS1_bypassEnables_bools_2,{execute_lane0_bypasser_integer_RS1_bypassEnables_bools_1,execute_lane0_bypasser_integer_RS1_bypassEnables_bools_0}});
+   assign execute_lane0_bypasser_integer_RS1_bypassEnables_range_0_to_3 = (|{execute_lane0_bypasser_integer_RS1_bypassEnables_bools_3,{execute_lane0_bypasser_integer_RS1_bypassEnables_bools_2,{execute_lane0_bypasser_integer_RS1_bypassEnables_bools_1,execute_lane0_bypasser_integer_RS1_bypassEnables_bools_0}}});
+-  assign execute_lane0_bypasser_integer_RS1_sel = _zz_execute_lane0_bypasser_integer_RS1_sel;
++  assign execute_lane0_bypasser_integer_RS1_sel = bsel_integer_RS1_lane0;
+   assign _zz_execute_ctrl1_down_integer_RS1_lane0 = execute_lane0_bypasser_integer_RS1_sel[4 : 1];
+-  always @(*) begin
+-    _zz_execute_ctrl1_down_integer_RS1_lane0_1 = (((_zz_execute_ctrl1_down_integer_RS1_lane0[0] ? execute_ctrl3_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0) | (_zz_execute_ctrl1_down_integer_RS1_lane0[1] ? execute_ctrl4_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0)) | ((_zz_execute_ctrl1_down_integer_RS1_lane0[2] ? execute_ctrl5_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0) | (_zz_execute_ctrl1_down_integer_RS1_lane0[3] ? execute_lane0_bypasser_integer_RS1_port_data : 32'h0)));
+-    if(when_ExecuteLanePlugin_l196) begin
+-      _zz_execute_ctrl1_down_integer_RS1_lane0_1 = execute_ctrl2_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0;
+-    end
++  // The EX4 bypass is its incoming data OR the late formatted result.
++  // Merge the latter after older sources, preserving EX2 priority.
++  wire [31:0] os25_integer_rs1_older =
++      (_zz_execute_ctrl1_down_integer_RS1_lane0[0] ? execute_ctrl3_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0) |
++      (_zz_execute_ctrl1_down_integer_RS1_lane0[1] ? execute_ctrl4_up_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0) |
++      (_zz_execute_ctrl1_down_integer_RS1_lane0[2] ? execute_ctrl5_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0) |
++      (_zz_execute_ctrl1_down_integer_RS1_lane0[3] ? execute_lane0_bypasser_integer_RS1_port_data : 32'h0);
++  wire os25_integer_rs1_late_enable = !when_ExecuteLanePlugin_l196 && _zz_execute_ctrl1_down_integer_RS1_lane0[1];
++  always @(*) begin
++    _zz_execute_ctrl1_down_integer_RS1_lane0_1 =
++        (when_ExecuteLanePlugin_l196 ? execute_ctrl2_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0
++         : os25_integer_rs1_older) |
++        (os25_integer_rs1_late_enable ? lane0_integer_WriteBackPlugin_logic_stages_2_muxed : 32'h0);
+   end
+ 
+-  assign execute_ctrl1_down_integer_RS1_lane0 = _zz_execute_ctrl1_down_integer_RS1_lane0_1;
++  assign execute_ctrl1_down_integer_RS1_lane0 = tp_o01_new;
+   assign when_ExecuteLanePlugin_l196 = execute_lane0_bypasser_integer_RS1_sel[0];
+   assign execute_lane0_bypasser_integer_RS2_port_valid = (! execute_freeze_valid);
+   assign execute_lane0_bypasser_integer_RS2_port_address = execute_ctrl0_down_RS2_PHYS_lane0[4 : 0];
+   always @(*) begin
+-    execute_lane0_bypasser_integer_RS2_bypassEnables[0] = (execute_ctrl2_up_LANE_SEL_lane0 && execute_ctrl2_up_RD_ENABLE_lane0) && int_match_RS2_2;
+-    execute_lane0_bypasser_integer_RS2_bypassEnables[1] = (execute_ctrl3_up_LANE_SEL_lane0 && execute_ctrl3_up_RD_ENABLE_lane0) && int_match_RS2_3;
+-    execute_lane0_bypasser_integer_RS2_bypassEnables[2] = (execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_RD_ENABLE_lane0) && int_match_RS2_4;
+-    execute_lane0_bypasser_integer_RS2_bypassEnables[3] = (execute_ctrl5_up_LANE_SEL_lane0 && execute_ctrl5_up_RD_ENABLE_lane0) && int_match_RS2_5;
++    execute_lane0_bypasser_integer_RS2_bypassEnables[0] = bhit_integer_RS2_lane0[0];
++    execute_lane0_bypasser_integer_RS2_bypassEnables[1] = bhit_integer_RS2_lane0[1];
++    execute_lane0_bypasser_integer_RS2_bypassEnables[2] = bhit_integer_RS2_lane0[2];
++    execute_lane0_bypasser_integer_RS2_bypassEnables[3] = bhit_integer_RS2_lane0[3];
+     execute_lane0_bypasser_integer_RS2_bypassEnables[4] = 1'b1;
+   end
+@@ -17237,14 +17715,22 @@
+   assign execute_lane0_bypasser_integer_RS2_bypassEnables_range_0_to_2 = (|{execute_lane0_bypasser_integer_RS2_bypassEnables_bools_2,{execute_lane0_bypasser_integer_RS2_bypassEnables_bools_1,execute_lane0_bypasser_integer_RS2_bypassEnables_bools_0}});
+   assign execute_lane0_bypasser_integer_RS2_bypassEnables_range_0_to_3 = (|{execute_lane0_bypasser_integer_RS2_bypassEnables_bools_3,{execute_lane0_bypasser_integer_RS2_bypassEnables_bools_2,{execute_lane0_bypasser_integer_RS2_bypassEnables_bools_1,execute_lane0_bypasser_integer_RS2_bypassEnables_bools_0}}});
+-  assign execute_lane0_bypasser_integer_RS2_sel = _zz_execute_lane0_bypasser_integer_RS2_sel;
++  assign execute_lane0_bypasser_integer_RS2_sel = bsel_integer_RS2_lane0;
+   assign _zz_execute_ctrl1_down_integer_RS2_lane0 = execute_lane0_bypasser_integer_RS2_sel[4 : 1];
+-  always @(*) begin
+-    _zz_execute_ctrl1_down_integer_RS2_lane0_1 = (((_zz_execute_ctrl1_down_integer_RS2_lane0[0] ? execute_ctrl3_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0) | (_zz_execute_ctrl1_down_integer_RS2_lane0[1] ? execute_ctrl4_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0)) | ((_zz_execute_ctrl1_down_integer_RS2_lane0[2] ? execute_ctrl5_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0) | (_zz_execute_ctrl1_down_integer_RS2_lane0[3] ? execute_lane0_bypasser_integer_RS2_port_data : 32'h0)));
+-    if(when_ExecuteLanePlugin_l196_1) begin
+-      _zz_execute_ctrl1_down_integer_RS2_lane0_1 = execute_ctrl2_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0;
+-    end
++  // The EX4 bypass is its incoming data OR the late formatted result.
++  // Merge the latter after older sources, preserving EX2 priority.
++  wire [31:0] os25_integer_rs2_older =
++      (_zz_execute_ctrl1_down_integer_RS2_lane0[0] ? execute_ctrl3_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0) |
++      (_zz_execute_ctrl1_down_integer_RS2_lane0[1] ? execute_ctrl4_up_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0) |
++      (_zz_execute_ctrl1_down_integer_RS2_lane0[2] ? execute_ctrl5_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : 32'h0) |
++      (_zz_execute_ctrl1_down_integer_RS2_lane0[3] ? execute_lane0_bypasser_integer_RS2_port_data : 32'h0);
++  wire os25_integer_rs2_late_enable = !when_ExecuteLanePlugin_l196_1 && _zz_execute_ctrl1_down_integer_RS2_lane0[1];
++  always @(*) begin
++    _zz_execute_ctrl1_down_integer_RS2_lane0_1 =
++        (when_ExecuteLanePlugin_l196_1 ? execute_ctrl2_down_lane0_integer_WriteBackPlugin_logic_DATA_lane0
++         : os25_integer_rs2_older) |
++        (os25_integer_rs2_late_enable ? lane0_integer_WriteBackPlugin_logic_stages_2_muxed : 32'h0);
+   end
+ 
+-  assign execute_ctrl1_down_integer_RS2_lane0 = _zz_execute_ctrl1_down_integer_RS2_lane0_1;
++  assign execute_ctrl1_down_integer_RS2_lane0 = tp_o02_new;
+   assign when_ExecuteLanePlugin_l196_1 = execute_lane0_bypasser_integer_RS2_sel[0];
+   assign execute_lane0_bypasser_integer_RS2_along_bypasses_0_checks_0_selfHit = (((execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_RD_ENABLE_lane0) && (execute_ctrl4_down_RD_PHYS_lane0 == execute_ctrl2_down_RS2_PHYS_lane0)) && (execute_ctrl4_down_RD_RFID_lane0 == execute_ctrl2_down_RS2_RFID_lane0));
+@@ -17342,16 +17828,55 @@
+   always @(posedge clk) if(execute_ctrl0_down_isReady)
+     fp_match_RS3_12 <= (execute_ctrl11_down_RD_PHYS_lane0 == execute_ctrl0_down_RS3_PHYS_lane0) && (execute_ctrl11_down_RD_RFID_lane0 == execute_ctrl0_down_RS3_RFID_lane0);
++  // FP operand RS1: registered selects; the packer result enters at the last LUT
++  wire [9:0] fb1_n = bpri0_float_RS1_lane0;
++  reg [1:0] fb1_a, fb1_b, fb1_c; reg fb1_e, fb1_p;
++  always @(posedge clk) if(execute_ctrl0_down_isReady) begin
++    fb1_a <= {fb1_n[1] || fb1_n[2], fb1_n[0] || fb1_n[2]};
++    fb1_b <= {fb1_n[4] || fb1_n[5], fb1_n[3] || fb1_n[5]};
++    fb1_c <= {fb1_n[8] || fb1_n[9], fb1_n[7] || fb1_n[9]};
++    fb1_e <= |fb1_n[9:6];
++    fb1_p <= (fb1_n[2] && FpuPackerPlugin_logic_pip_node_0_s0_GROUP_OH[1]) || (fb1_n[4] && FpuPackerPlugin_logic_pip_node_0_s0_GROUP_OH[2]) || (fb1_n[7] && FpuPackerPlugin_logic_pip_node_0_s0_GROUP_OH[3]);
++  end
++  wire [31:0] fb1_da = fb1_a[1] ? (fb1_a[0] ? execute_ctrl6_up_lane0_float_WriteBackPlugin_logic_DATA_lane0 : execute_ctrl5_down_lane0_float_WriteBackPlugin_logic_DATA_lane0) : (fb1_a[0] ? execute_ctrl4_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : 32'h0);
++  wire [31:0] fb1_db = fb1_b[1] ? (fb1_b[0] ? execute_ctrl9_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : execute_ctrl8_up_lane0_float_WriteBackPlugin_logic_DATA_lane0) : (fb1_b[0] ? execute_ctrl7_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : 32'h0);
++  wire [31:0] fb1_dc = fb1_c[1] ? (fb1_c[0] ? execute_lane0_bypasser_float_RS1_port_data : execute_ctrl12_down_lane0_float_WriteBackPlugin_logic_DATA_lane0) : (fb1_c[0] ? execute_ctrl11_up_lane0_float_WriteBackPlugin_logic_DATA_lane0 : execute_ctrl10_down_lane0_float_WriteBackPlugin_logic_DATA_lane0);
++  // FP operand RS2: registered selects; the packer result enters at the last LUT
++  wire [9:0] fb2_n = bpri0_float_RS2_lane0;
++  reg [1:0] fb2_a, fb2_b, fb2_c; reg fb2_e, fb2_p;
++  always @(posedge clk) if(execute_ctrl0_down_isReady) begin
++    fb2_a <= {fb2_n[1] || fb2_n[2], fb2_n[0] || fb2_n[2]};
++    fb2_b <= {fb2_n[4] || fb2_n[5], fb2_n[3] || fb2_n[5]};
++    fb2_c <= {fb2_n[8] || fb2_n[9], fb2_n[7] || fb2_n[9]};
++    fb2_e <= |fb2_n[9:6];
++    fb2_p <= (fb2_n[2] && FpuPackerPlugin_logic_pip_node_0_s0_GROUP_OH[1]) || (fb2_n[4] && FpuPackerPlugin_logic_pip_node_0_s0_GROUP_OH[2]) || (fb2_n[7] && FpuPackerPlugin_logic_pip_node_0_s0_GROUP_OH[3]);
++  end
++  wire [31:0] fb2_da = fb2_a[1] ? (fb2_a[0] ? execute_ctrl6_up_lane0_float_WriteBackPlugin_logic_DATA_lane0 : execute_ctrl5_down_lane0_float_WriteBackPlugin_logic_DATA_lane0) : (fb2_a[0] ? execute_ctrl4_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : 32'h0);
++  wire [31:0] fb2_db = fb2_b[1] ? (fb2_b[0] ? execute_ctrl9_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : execute_ctrl8_up_lane0_float_WriteBackPlugin_logic_DATA_lane0) : (fb2_b[0] ? execute_ctrl7_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : 32'h0);
++  wire [31:0] fb2_dc = fb2_c[1] ? (fb2_c[0] ? execute_lane0_bypasser_float_RS2_port_data : execute_ctrl12_down_lane0_float_WriteBackPlugin_logic_DATA_lane0) : (fb2_c[0] ? execute_ctrl11_up_lane0_float_WriteBackPlugin_logic_DATA_lane0 : execute_ctrl10_down_lane0_float_WriteBackPlugin_logic_DATA_lane0);
++  // FP operand RS3: registered selects; the packer result enters at the last LUT
++  wire [9:0] fb3_n = bpri0_float_RS3_lane0;
++  reg [1:0] fb3_a, fb3_b, fb3_c; reg fb3_e, fb3_p;
++  always @(posedge clk) if(execute_ctrl0_down_isReady) begin
++    fb3_a <= {fb3_n[1] || fb3_n[2], fb3_n[0] || fb3_n[2]};
++    fb3_b <= {fb3_n[4] || fb3_n[5], fb3_n[3] || fb3_n[5]};
++    fb3_c <= {fb3_n[8] || fb3_n[9], fb3_n[7] || fb3_n[9]};
++    fb3_e <= |fb3_n[9:6];
++    fb3_p <= (fb3_n[2] && FpuPackerPlugin_logic_pip_node_0_s0_GROUP_OH[1]) || (fb3_n[4] && FpuPackerPlugin_logic_pip_node_0_s0_GROUP_OH[2]) || (fb3_n[7] && FpuPackerPlugin_logic_pip_node_0_s0_GROUP_OH[3]);
++  end
++  wire [31:0] fb3_da = fb3_a[1] ? (fb3_a[0] ? execute_ctrl6_up_lane0_float_WriteBackPlugin_logic_DATA_lane0 : execute_ctrl5_down_lane0_float_WriteBackPlugin_logic_DATA_lane0) : (fb3_a[0] ? execute_ctrl4_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : 32'h0);
++  wire [31:0] fb3_db = fb3_b[1] ? (fb3_b[0] ? execute_ctrl9_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : execute_ctrl8_up_lane0_float_WriteBackPlugin_logic_DATA_lane0) : (fb3_b[0] ? execute_ctrl7_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : 32'h0);
++  wire [31:0] fb3_dc = fb3_c[1] ? (fb3_c[0] ? execute_lane0_bypasser_float_RS3_port_data : execute_ctrl12_down_lane0_float_WriteBackPlugin_logic_DATA_lane0) : (fb3_c[0] ? execute_ctrl11_up_lane0_float_WriteBackPlugin_logic_DATA_lane0 : execute_ctrl10_down_lane0_float_WriteBackPlugin_logic_DATA_lane0);
+   assign execute_lane0_bypasser_float_RS1_port_valid = (! execute_freeze_valid);
+   assign execute_lane0_bypasser_float_RS1_port_address = execute_ctrl0_down_RS1_PHYS_lane0[4 : 0];
+   always @(*) begin
+-    execute_lane0_bypasser_float_RS1_bypassEnables[0] = (execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_RD_ENABLE_lane0) && fp_match_RS1_4;
+-    execute_lane0_bypasser_float_RS1_bypassEnables[1] = (execute_ctrl5_up_LANE_SEL_lane0 && execute_ctrl5_up_RD_ENABLE_lane0) && fp_match_RS1_5;
+-    execute_lane0_bypasser_float_RS1_bypassEnables[2] = (execute_ctrl6_up_LANE_SEL_lane0 && execute_ctrl6_up_RD_ENABLE_lane0) && fp_match_RS1_6;
+-    execute_lane0_bypasser_float_RS1_bypassEnables[3] = (execute_ctrl7_up_LANE_SEL_lane0 && execute_ctrl7_up_RD_ENABLE_lane0) && fp_match_RS1_7;
+-    execute_lane0_bypasser_float_RS1_bypassEnables[4] = (execute_ctrl8_up_LANE_SEL_lane0 && execute_ctrl8_up_RD_ENABLE_lane0) && fp_match_RS1_8;
+-    execute_lane0_bypasser_float_RS1_bypassEnables[5] = (execute_ctrl9_up_LANE_SEL_lane0 && execute_ctrl9_up_RD_ENABLE_lane0) && fp_match_RS1_9;
+-    execute_lane0_bypasser_float_RS1_bypassEnables[6] = (execute_ctrl10_up_LANE_SEL_lane0 && execute_ctrl10_up_RD_ENABLE_lane0) && fp_match_RS1_10;
+-    execute_lane0_bypasser_float_RS1_bypassEnables[7] = (execute_ctrl11_up_LANE_SEL_lane0 && execute_ctrl11_up_RD_ENABLE_lane0) && fp_match_RS1_11;
+-    execute_lane0_bypasser_float_RS1_bypassEnables[8] = (execute_ctrl12_up_LANE_SEL_lane0 && execute_ctrl12_up_RD_ENABLE_lane0) && fp_match_RS1_12;
++    execute_lane0_bypasser_float_RS1_bypassEnables[0] = bhit_float_RS1_lane0[0];
++    execute_lane0_bypasser_float_RS1_bypassEnables[1] = bhit_float_RS1_lane0[1];
++    execute_lane0_bypasser_float_RS1_bypassEnables[2] = bhit_float_RS1_lane0[2];
++    execute_lane0_bypasser_float_RS1_bypassEnables[3] = bhit_float_RS1_lane0[3];
++    execute_lane0_bypasser_float_RS1_bypassEnables[4] = bhit_float_RS1_lane0[4];
++    execute_lane0_bypasser_float_RS1_bypassEnables[5] = bhit_float_RS1_lane0[5];
++    execute_lane0_bypasser_float_RS1_bypassEnables[6] = bhit_float_RS1_lane0[6];
++    execute_lane0_bypasser_float_RS1_bypassEnables[7] = bhit_float_RS1_lane0[7];
++    execute_lane0_bypasser_float_RS1_bypassEnables[8] = bhit_float_RS1_lane0[8];
+     execute_lane0_bypasser_float_RS1_bypassEnables[9] = 1'b1;
+   end
+@@ -17388,18 +17913,18 @@
+   assign execute_lane0_bypasser_float_RS1_bypassEnables_range_4_to_7 = (|{execute_lane0_bypasser_float_RS1_bypassEnables_bools_7,{execute_lane0_bypasser_float_RS1_bypassEnables_bools_6,{execute_lane0_bypasser_float_RS1_bypassEnables_bools_5,execute_lane0_bypasser_float_RS1_bypassEnables_bools_4}}});
+   assign execute_lane0_bypasser_float_RS1_bypassEnables_range_0_to_7 = (|{execute_lane0_bypasser_float_RS1_bypassEnables_range_4_to_7,execute_lane0_bypasser_float_RS1_bypassEnables_range_0_to_3});
+-  assign execute_lane0_bypasser_float_RS1_sel = _zz_execute_lane0_bypasser_float_RS1_sel;
+-  assign execute_ctrl1_down_float_RS1_lane0 = (((((_zz_execute_ctrl1_down_float_RS1_lane0 ? execute_ctrl4_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS1_lane0_1) | (_zz_execute_ctrl1_down_float_RS1_lane0_2 ? execute_ctrl5_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS1_lane0_3)) | ((_zz_execute_ctrl1_down_float_RS1_lane0_4 ? execute_ctrl6_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS1_lane0_5) | (_zz_execute_ctrl1_down_float_RS1_lane0_6 ? execute_ctrl7_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS1_lane0_7))) | (((_zz_execute_ctrl1_down_float_RS1_lane0_8 ? execute_ctrl8_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS1_lane0_9) | (_zz_execute_ctrl1_down_float_RS1_lane0_10 ? execute_ctrl9_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS1_lane0_11)) | ((_zz_execute_ctrl1_down_float_RS1_lane0_12 ? execute_ctrl10_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS1_lane0_13) | (_zz_execute_ctrl1_down_float_RS1_lane0_14 ? execute_ctrl11_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS1_lane0_15)))) | ((execute_lane0_bypasser_float_RS1_sel[8] ? execute_ctrl12_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : 32'h0) | (execute_lane0_bypasser_float_RS1_sel[9] ? execute_lane0_bypasser_float_RS1_port_data : 32'h0)));
++  assign execute_lane0_bypasser_float_RS1_sel = bsel_float_RS1_lane0;
++  assign execute_ctrl1_down_float_RS1_lane0 = fb1_da | fb1_db | (fb1_e ? fb1_dc : 32'h0) | (fb1_p ? FpuPackerPlugin_logic_s2_fwb_value : 32'h0);
+   assign execute_lane0_bypasser_float_RS2_port_valid = (! execute_freeze_valid);
+   assign execute_lane0_bypasser_float_RS2_port_address = execute_ctrl0_down_RS2_PHYS_lane0[4 : 0];
+   always @(*) begin
+-    execute_lane0_bypasser_float_RS2_bypassEnables[0] = (execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_RD_ENABLE_lane0) && fp_match_RS2_4;
+-    execute_lane0_bypasser_float_RS2_bypassEnables[1] = (execute_ctrl5_up_LANE_SEL_lane0 && execute_ctrl5_up_RD_ENABLE_lane0) && fp_match_RS2_5;
+-    execute_lane0_bypasser_float_RS2_bypassEnables[2] = (execute_ctrl6_up_LANE_SEL_lane0 && execute_ctrl6_up_RD_ENABLE_lane0) && fp_match_RS2_6;
+-    execute_lane0_bypasser_float_RS2_bypassEnables[3] = (execute_ctrl7_up_LANE_SEL_lane0 && execute_ctrl7_up_RD_ENABLE_lane0) && fp_match_RS2_7;
+-    execute_lane0_bypasser_float_RS2_bypassEnables[4] = (execute_ctrl8_up_LANE_SEL_lane0 && execute_ctrl8_up_RD_ENABLE_lane0) && fp_match_RS2_8;
+-    execute_lane0_bypasser_float_RS2_bypassEnables[5] = (execute_ctrl9_up_LANE_SEL_lane0 && execute_ctrl9_up_RD_ENABLE_lane0) && fp_match_RS2_9;
+-    execute_lane0_bypasser_float_RS2_bypassEnables[6] = (execute_ctrl10_up_LANE_SEL_lane0 && execute_ctrl10_up_RD_ENABLE_lane0) && fp_match_RS2_10;
+-    execute_lane0_bypasser_float_RS2_bypassEnables[7] = (execute_ctrl11_up_LANE_SEL_lane0 && execute_ctrl11_up_RD_ENABLE_lane0) && fp_match_RS2_11;
+-    execute_lane0_bypasser_float_RS2_bypassEnables[8] = (execute_ctrl12_up_LANE_SEL_lane0 && execute_ctrl12_up_RD_ENABLE_lane0) && fp_match_RS2_12;
++    execute_lane0_bypasser_float_RS2_bypassEnables[0] = bhit_float_RS2_lane0[0];
++    execute_lane0_bypasser_float_RS2_bypassEnables[1] = bhit_float_RS2_lane0[1];
++    execute_lane0_bypasser_float_RS2_bypassEnables[2] = bhit_float_RS2_lane0[2];
++    execute_lane0_bypasser_float_RS2_bypassEnables[3] = bhit_float_RS2_lane0[3];
++    execute_lane0_bypasser_float_RS2_bypassEnables[4] = bhit_float_RS2_lane0[4];
++    execute_lane0_bypasser_float_RS2_bypassEnables[5] = bhit_float_RS2_lane0[5];
++    execute_lane0_bypasser_float_RS2_bypassEnables[6] = bhit_float_RS2_lane0[6];
++    execute_lane0_bypasser_float_RS2_bypassEnables[7] = bhit_float_RS2_lane0[7];
++    execute_lane0_bypasser_float_RS2_bypassEnables[8] = bhit_float_RS2_lane0[8];
+     execute_lane0_bypasser_float_RS2_bypassEnables[9] = 1'b1;
+   end
+@@ -17436,18 +17961,18 @@
+   assign execute_lane0_bypasser_float_RS2_bypassEnables_range_4_to_7 = (|{execute_lane0_bypasser_float_RS2_bypassEnables_bools_7,{execute_lane0_bypasser_float_RS2_bypassEnables_bools_6,{execute_lane0_bypasser_float_RS2_bypassEnables_bools_5,execute_lane0_bypasser_float_RS2_bypassEnables_bools_4}}});
+   assign execute_lane0_bypasser_float_RS2_bypassEnables_range_0_to_7 = (|{execute_lane0_bypasser_float_RS2_bypassEnables_range_4_to_7,execute_lane0_bypasser_float_RS2_bypassEnables_range_0_to_3});
+-  assign execute_lane0_bypasser_float_RS2_sel = _zz_execute_lane0_bypasser_float_RS2_sel;
+-  assign execute_ctrl1_down_float_RS2_lane0 = (((((_zz_execute_ctrl1_down_float_RS2_lane0 ? execute_ctrl4_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS2_lane0_1) | (_zz_execute_ctrl1_down_float_RS2_lane0_2 ? execute_ctrl5_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS2_lane0_3)) | ((_zz_execute_ctrl1_down_float_RS2_lane0_4 ? execute_ctrl6_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS2_lane0_5) | (_zz_execute_ctrl1_down_float_RS2_lane0_6 ? execute_ctrl7_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS2_lane0_7))) | (((_zz_execute_ctrl1_down_float_RS2_lane0_8 ? execute_ctrl8_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS2_lane0_9) | (_zz_execute_ctrl1_down_float_RS2_lane0_10 ? execute_ctrl9_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS2_lane0_11)) | ((_zz_execute_ctrl1_down_float_RS2_lane0_12 ? execute_ctrl10_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS2_lane0_13) | (_zz_execute_ctrl1_down_float_RS2_lane0_14 ? execute_ctrl11_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS2_lane0_15)))) | ((execute_lane0_bypasser_float_RS2_sel[8] ? execute_ctrl12_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : 32'h0) | (execute_lane0_bypasser_float_RS2_sel[9] ? execute_lane0_bypasser_float_RS2_port_data : 32'h0)));
++  assign execute_lane0_bypasser_float_RS2_sel = bsel_float_RS2_lane0;
++  assign execute_ctrl1_down_float_RS2_lane0 = fb2_da | fb2_db | (fb2_e ? fb2_dc : 32'h0) | (fb2_p ? FpuPackerPlugin_logic_s2_fwb_value : 32'h0);
+   assign execute_lane0_bypasser_float_RS3_port_valid = (! execute_freeze_valid);
+   assign execute_lane0_bypasser_float_RS3_port_address = execute_ctrl0_down_RS3_PHYS_lane0[4 : 0];
+   always @(*) begin
+-    execute_lane0_bypasser_float_RS3_bypassEnables[0] = (execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_up_RD_ENABLE_lane0) && fp_match_RS3_4;
+-    execute_lane0_bypasser_float_RS3_bypassEnables[1] = (execute_ctrl5_up_LANE_SEL_lane0 && execute_ctrl5_up_RD_ENABLE_lane0) && fp_match_RS3_5;
+-    execute_lane0_bypasser_float_RS3_bypassEnables[2] = (execute_ctrl6_up_LANE_SEL_lane0 && execute_ctrl6_up_RD_ENABLE_lane0) && fp_match_RS3_6;
+-    execute_lane0_bypasser_float_RS3_bypassEnables[3] = (execute_ctrl7_up_LANE_SEL_lane0 && execute_ctrl7_up_RD_ENABLE_lane0) && fp_match_RS3_7;
+-    execute_lane0_bypasser_float_RS3_bypassEnables[4] = (execute_ctrl8_up_LANE_SEL_lane0 && execute_ctrl8_up_RD_ENABLE_lane0) && fp_match_RS3_8;
+-    execute_lane0_bypasser_float_RS3_bypassEnables[5] = (execute_ctrl9_up_LANE_SEL_lane0 && execute_ctrl9_up_RD_ENABLE_lane0) && fp_match_RS3_9;
+-    execute_lane0_bypasser_float_RS3_bypassEnables[6] = (execute_ctrl10_up_LANE_SEL_lane0 && execute_ctrl10_up_RD_ENABLE_lane0) && fp_match_RS3_10;
+-    execute_lane0_bypasser_float_RS3_bypassEnables[7] = (execute_ctrl11_up_LANE_SEL_lane0 && execute_ctrl11_up_RD_ENABLE_lane0) && fp_match_RS3_11;
+-    execute_lane0_bypasser_float_RS3_bypassEnables[8] = (execute_ctrl12_up_LANE_SEL_lane0 && execute_ctrl12_up_RD_ENABLE_lane0) && fp_match_RS3_12;
++    execute_lane0_bypasser_float_RS3_bypassEnables[0] = bhit_float_RS3_lane0[0];
++    execute_lane0_bypasser_float_RS3_bypassEnables[1] = bhit_float_RS3_lane0[1];
++    execute_lane0_bypasser_float_RS3_bypassEnables[2] = bhit_float_RS3_lane0[2];
++    execute_lane0_bypasser_float_RS3_bypassEnables[3] = bhit_float_RS3_lane0[3];
++    execute_lane0_bypasser_float_RS3_bypassEnables[4] = bhit_float_RS3_lane0[4];
++    execute_lane0_bypasser_float_RS3_bypassEnables[5] = bhit_float_RS3_lane0[5];
++    execute_lane0_bypasser_float_RS3_bypassEnables[6] = bhit_float_RS3_lane0[6];
++    execute_lane0_bypasser_float_RS3_bypassEnables[7] = bhit_float_RS3_lane0[7];
++    execute_lane0_bypasser_float_RS3_bypassEnables[8] = bhit_float_RS3_lane0[8];
+     execute_lane0_bypasser_float_RS3_bypassEnables[9] = 1'b1;
+   end
+@@ -17484,6 +18009,6 @@
+   assign execute_lane0_bypasser_float_RS3_bypassEnables_range_4_to_7 = (|{execute_lane0_bypasser_float_RS3_bypassEnables_bools_7,{execute_lane0_bypasser_float_RS3_bypassEnables_bools_6,{execute_lane0_bypasser_float_RS3_bypassEnables_bools_5,execute_lane0_bypasser_float_RS3_bypassEnables_bools_4}}});
+   assign execute_lane0_bypasser_float_RS3_bypassEnables_range_0_to_7 = (|{execute_lane0_bypasser_float_RS3_bypassEnables_range_4_to_7,execute_lane0_bypasser_float_RS3_bypassEnables_range_0_to_3});
+-  assign execute_lane0_bypasser_float_RS3_sel = _zz_execute_lane0_bypasser_float_RS3_sel;
+-  assign execute_ctrl1_down_float_RS3_lane0 = (((((_zz_execute_ctrl1_down_float_RS3_lane0 ? execute_ctrl4_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS3_lane0_1) | (_zz_execute_ctrl1_down_float_RS3_lane0_2 ? execute_ctrl5_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS3_lane0_3)) | ((_zz_execute_ctrl1_down_float_RS3_lane0_4 ? execute_ctrl6_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS3_lane0_5) | (_zz_execute_ctrl1_down_float_RS3_lane0_6 ? execute_ctrl7_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS3_lane0_7))) | (((_zz_execute_ctrl1_down_float_RS3_lane0_8 ? execute_ctrl8_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS3_lane0_9) | (_zz_execute_ctrl1_down_float_RS3_lane0_10 ? execute_ctrl9_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS3_lane0_11)) | ((_zz_execute_ctrl1_down_float_RS3_lane0_12 ? execute_ctrl10_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS3_lane0_13) | (_zz_execute_ctrl1_down_float_RS3_lane0_14 ? execute_ctrl11_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : _zz_execute_ctrl1_down_float_RS3_lane0_15)))) | ((execute_lane0_bypasser_float_RS3_sel[8] ? execute_ctrl12_down_lane0_float_WriteBackPlugin_logic_DATA_lane0 : 32'h0) | (execute_lane0_bypasser_float_RS3_sel[9] ? execute_lane0_bypasser_float_RS3_port_data : 32'h0)));
++  assign execute_lane0_bypasser_float_RS3_sel = bsel_float_RS3_lane0;
++  assign execute_ctrl1_down_float_RS3_lane0 = fb3_da | fb3_db | (fb3_e ? fb3_dc : 32'h0) | (fb3_p ? FpuPackerPlugin_logic_s2_fwb_value : 32'h0);
+   assign execute_lane0_logic_completions_onCtrl_0_port_valid = (((execute_ctrl4_down_LANE_SEL_lane0 && execute_ctrl4_down_isReady) && (! execute_lane0_ctrls_4_downIsCancel)) && execute_ctrl4_down_lane0_logic_completions_onCtrl_0_ENABLE_lane0);
+   assign execute_lane0_logic_completions_onCtrl_0_port_payload_uopId = execute_ctrl4_down_Decode_UOP_ID_lane0;
+@@ -17891,8 +18416,8 @@
+   assign execute_lane0_ctrls_2_downIsCancel = 1'b0;
+   assign execute_lane0_ctrls_2_upIsCancel = when_ExecuteLanePlugin_l306_2;
+-  assign when_ExecuteLanePlugin_l306_3 = (|{((early0_BranchPlugin_logic_flushPort_valid && 1'b1) && (1'b0 || (1'b1 && early0_BranchPlugin_logic_flushPort_payload_self))),(LsuPlugin_logic_flushPort_valid && 1'b1)});
++  assign when_ExecuteLanePlugin_l306_3 = (lb_fl || |{((early0_BranchPlugin_logic_flushPort_valid && 1'b1) && (1'b0 || (1'b1 && early0_BranchPlugin_logic_flushPort_payload_self))),(LsuPlugin_logic_flushPort_valid && 1'b1)});
+   assign execute_lane0_ctrls_3_downIsCancel = 1'b0;
+   assign execute_lane0_ctrls_3_upIsCancel = when_ExecuteLanePlugin_l306_3;
+-  assign when_ExecuteLanePlugin_l306_4 = (|((LsuPlugin_logic_flushPort_valid && 1'b1) && (1'b0 || (1'b1 && LsuPlugin_logic_flushPort_payload_self))));
++  assign when_ExecuteLanePlugin_l306_4 = (lb_fl || |((LsuPlugin_logic_flushPort_valid && 1'b1) && (1'b0 || (1'b1 && LsuPlugin_logic_flushPort_payload_self))));
+   assign execute_lane0_ctrls_4_downIsCancel = 1'b0;
+   assign execute_lane0_ctrls_4_upIsCancel = when_ExecuteLanePlugin_l306_4;
+@@ -19470,4 +19995,5 @@
+       execute_ctrl4_up_LsuL1_SEL_lane0 <= 1'b0;
+       LsuPlugin_logic_onCtrl_io_tooEarly <= 1'b0;
++      io_post_commit <= 1'b0; iop_done <= 1'b0;
+       LsuPlugin_logic_onCtrl_io_allowIt <= 1'b0;
+       LsuPlugin_logic_onCtrl_io_doItReg <= 1'b0;
+@@ -19854,4 +20380,6 @@
+       end
+       LsuPlugin_logic_onAddress0_ls_storeId <= (LsuPlugin_logic_onAddress0_ls_storeId + _zz_LsuPlugin_logic_onAddress0_ls_storeId);
++      io_post_commit <= iop_st && when_LsuPlugin_l638 && (! execute_freeze_valid);
++      iop_done <= iop_st && execute_freeze_valid && (iop_done || (! io_post_full));
+       LsuPlugin_logic_onCtrl_io_tooEarly <= 1'b1;
+       if(execute_freeze_valid) begin
+@@ -19893,5 +20421,5 @@
+       end
+       if(when_LsuPlugin_l927) begin
+-        LsuPlugin_logic_onCtrl_cmbTrap_cmbTrigger <= ((execute_ctrl4_up_LANE_SEL_lane0 && execute_ctrl4_down_AguPlugin_SEL_lane0) && (execute_ctrl4_down_LsuL1_CLEAN_lane0 || execute_ctrl4_down_LsuL1_INVALID_lane0));
++        LsuPlugin_logic_onCtrl_cmbTrap_cmbTrigger <= ((lb_lane4 && execute_ctrl4_down_AguPlugin_SEL_lane0) && (execute_ctrl4_down_LsuL1_CLEAN_lane0 || execute_ctrl4_down_LsuL1_INVALID_lane0));
+       end
+       LsuPlugin_logic_onCtrl_cmbTrap_pendingWritebacks <= ((LsuPlugin_logic_onCtrl_cmbTrap_pendingWritebacks & (execute_freeze_valid ? 2'b11 : LsuL1_WRITEBACK_BUSY)) | (LsuPlugin_logic_onCtrl_cmbTrap_cmbTrigger ? LsuL1_WRITEBACK_BUSY : 2'b00));
+@@ -19931,5 +20459,5 @@
+       end
+       if(LsuPlugin_logic_onCtrl_commitProbeReq) begin
+-        LsuPlugin_logic_onCtrl_commitProbeToken <= LsuPlugin_logic_onCtrl_lsuTrap;
++        LsuPlugin_logic_onCtrl_commitProbeToken <= tr_T;
+       end
+       if(LsuPlugin_logic_storeBuffer_ops_pip_node_0_isReady) begin
+@@ -20770,23 +21298,33 @@
+       LsuPlugin_logic_storeBuffer_ops_pip_node_2_read_OPS_storeId <= LsuPlugin_logic_storeBuffer_ops_pip_node_1_read_OPS_storeId;
+     end
+-    al_buf_enabled <= when_AlignerPlugin_l256;
++    al_buf_enabled_c0 <= when_AlignerPlugin_l256;
++    al_buf_enabled_c1 <= when_AlignerPlugin_l256;
++    al_buf_enabled_c2 <= when_AlignerPlugin_l256;
++    al_buf_enabled_c3 <= when_AlignerPlugin_l256;
++    al_buf_enabled_c4 <= when_AlignerPlugin_l256;
++    al_buf_enabled_c5 <= when_AlignerPlugin_l256;
++    al_buf_enabled_c6 <= when_AlignerPlugin_l256;
+     AlignerPlugin_logic_buffer_pc_raw <= fetch_skid_Fetch_WORD_PC;
+-    if(al_buf_enabled) AlignerPlugin_logic_buffer_pc_held <= AlignerPlugin_logic_buffer_pc_raw;
++    if (al_buf_enabled_c0) AlignerPlugin_logic_buffer_pc_held[7:0] <= AlignerPlugin_logic_buffer_pc_raw[7:0];
++    if (al_buf_enabled_c1) AlignerPlugin_logic_buffer_pc_held[15:8] <= AlignerPlugin_logic_buffer_pc_raw[15:8];
++    if (al_buf_enabled_c2) AlignerPlugin_logic_buffer_pc_held[31:16] <= AlignerPlugin_logic_buffer_pc_raw[31:16];
+     AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR_raw <= fetch_skid_BtbPlugin_RAS_PTR;
+-    if(al_buf_enabled) AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR_held <= AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR_raw;
++    if (al_buf_enabled_c3) AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR_held[2:0] <= AlignerPlugin_logic_buffer_hm_BtbPlugin_RAS_PTR_raw[2:0];
+     AlignerPlugin_logic_buffer_hm_Fetch_ID_raw <= fetch_skid_Fetch_ID;
+-    if(al_buf_enabled) AlignerPlugin_logic_buffer_hm_Fetch_ID_held <= AlignerPlugin_logic_buffer_hm_Fetch_ID_raw;
++    if (al_buf_enabled_c3) AlignerPlugin_logic_buffer_hm_Fetch_ID_held[9:0] <= AlignerPlugin_logic_buffer_hm_Fetch_ID_raw[9:0];
+     AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY_raw <= fetch_skid_Prediction_BRANCH_HISTORY;
+-    if(al_buf_enabled) AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY_held <= AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY_raw;
++    if (al_buf_enabled_c3) AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY_held[7:0] <= AlignerPlugin_logic_buffer_hm_Prediction_BRANCH_HISTORY_raw[7:0];
+     AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0_raw <= fetch_skid_GSharePlugin_GSHARE_COUNTER_0;
+-    if(al_buf_enabled) AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0_held <= AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0_raw;
++    if (al_buf_enabled_c3) AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0_held[1:0] <= AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_0_raw[1:0];
+     AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1_raw <= fetch_skid_GSharePlugin_GSHARE_COUNTER_1;
+-    if(al_buf_enabled) AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1_held <= AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1_raw;
++    if (al_buf_enabled_c3) AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1_held[1:0] <= AlignerPlugin_logic_buffer_hm_GSharePlugin_GSHARE_COUNTER_1_raw[1:0];
+     AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_raw <= fetch_skid_Prediction_WORD_JUMP_PC;
+-    if(al_buf_enabled) AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_held <= AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_raw;
++    if (al_buf_enabled_c4) AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_held[7:0] <= AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_raw[7:0];
++    if (al_buf_enabled_c5) AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_held[15:8] <= AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_raw[15:8];
++    if (al_buf_enabled_c6) AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_held[31:16] <= AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_PC_raw[31:16];
+     AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED_raw <= fetch_skid_Prediction_WORD_JUMPED;
+-    if(al_buf_enabled) AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED_held <= AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED_raw;
++    if (al_buf_enabled_c3) AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED_held <= AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMPED_raw;
+     AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE_raw <= fetch_skid_Prediction_WORD_JUMP_SLICE;
+-    if(al_buf_enabled) AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE_held <= AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE_raw;
++    if (al_buf_enabled_c3) AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE_held <= AlignerPlugin_logic_buffer_hm_Prediction_WORD_JUMP_SLICE_raw;
+     if(when_AlignerPlugin_l256) begin
+       AlignerPlugin_logic_buffer_data <= fetch_skid_Fetch_WORD;
+@@ -20798,4 +21336,5 @@
+       FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent <= _zz_FpuPackerPlugin_logic_pip_node_1_s0_VALUE_exponent;
+       FpuPackerPlugin_logic_s2_mr <= FpuPackerPlugin_logic_pip_node_0_s0_VALUE_mantissa;
++      fp_m1 <= {&FpuPackerPlugin_logic_pip_node_0_s0_VALUE_mantissa[24:19], &FpuPackerPlugin_logic_pip_node_0_s0_VALUE_mantissa[18:13], &FpuPackerPlugin_logic_pip_node_0_s0_VALUE_mantissa[12:7], &FpuPackerPlugin_logic_pip_node_0_s0_VALUE_mantissa[6:2]};
+       FpuPackerPlugin_logic_pip_node_1_s0_FORMAT <= FpuPackerPlugin_logic_pip_node_0_s0_FORMAT;
+       FpuPackerPlugin_logic_pip_node_1_s0_ROUNDMODE <= FpuPackerPlugin_logic_pip_node_0_s0_ROUNDMODE;
+@@ -20856,6 +21395,10 @@
+     CsrAccessPlugin_logic_fsm_interface_onWriteBits <= CsrAccessPlugin_logic_fsm_writeLogic_alu_result;
+     fetch_logic_ctrls_1_up_Fetch_WORD_PC_raw <= fetch_logic_ctrls_0_down_Fetch_WORD_PC;
+-    fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled <= fetch_logic_ctrls_0_down_isReady;
+-    if (fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled) fetch_logic_ctrls_1_up_Fetch_WORD_PC_held <= fetch_logic_ctrls_1_up_Fetch_WORD_PC_raw;
++    fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c0 <= fetch_logic_ctrls_0_down_isReady;
++    fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c1 <= fetch_logic_ctrls_0_down_isReady;
++    fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c2 <= fetch_logic_ctrls_0_down_isReady;
++    if (fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c0) fetch_logic_ctrls_1_up_Fetch_WORD_PC_held[7:0] <= fetch_logic_ctrls_1_up_Fetch_WORD_PC_raw[7:0];
++    if (fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c1) fetch_logic_ctrls_1_up_Fetch_WORD_PC_held[15:8] <= fetch_logic_ctrls_1_up_Fetch_WORD_PC_raw[15:8];
++    if (fetch_logic_ctrls_1_up_Fetch_WORD_PC_enabled_c2) fetch_logic_ctrls_1_up_Fetch_WORD_PC_held[31:16] <= fetch_logic_ctrls_1_up_Fetch_WORD_PC_raw[31:16];
+     if(fetch_logic_ctrls_0_down_isReady) begin
+       fetch_logic_ctrls_1_up_Fetch_PC_FAULT <= fetch_logic_ctrls_0_down_Fetch_PC_FAULT;
+@@ -20870,6 +21413,10 @@
+     end
+     fetch_logic_ctrls_2_up_Fetch_WORD_PC_raw <= fetch_logic_ctrls_1_down_Fetch_WORD_PC;
+-    fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled <= fetch_logic_ctrls_1_down_isReady;
+-    if (fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled) fetch_logic_ctrls_2_up_Fetch_WORD_PC_held <= fetch_logic_ctrls_2_up_Fetch_WORD_PC_raw;
++    fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c0 <= fetch_logic_ctrls_1_down_isReady;
++    fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c1 <= fetch_logic_ctrls_1_down_isReady;
++    fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c2 <= fetch_logic_ctrls_1_down_isReady;
++    if (fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c0) fetch_logic_ctrls_2_up_Fetch_WORD_PC_held[7:0] <= fetch_logic_ctrls_2_up_Fetch_WORD_PC_raw[7:0];
++    if (fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c1) fetch_logic_ctrls_2_up_Fetch_WORD_PC_held[15:8] <= fetch_logic_ctrls_2_up_Fetch_WORD_PC_raw[15:8];
++    if (fetch_logic_ctrls_2_up_Fetch_WORD_PC_enabled_c2) fetch_logic_ctrls_2_up_Fetch_WORD_PC_held[31:16] <= fetch_logic_ctrls_2_up_Fetch_WORD_PC_raw[31:16];
+     if(fetch_logic_ctrls_1_down_isReady) begin
+       fetch_logic_ctrls_2_up_Fetch_PC_FAULT <= fetch_logic_ctrls_1_down_Fetch_PC_FAULT;
+@@ -20889,12 +21436,20 @@
+     end
+     fetch_logic_ctrls_3_up_Fetch_WORD_PC_raw <= fetch_logic_ctrls_2_down_Fetch_WORD_PC;
+-    fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled <= fetch_logic_ctrls_2_down_isReady;
+-    if (fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled) fetch_logic_ctrls_3_up_Fetch_WORD_PC_held <= fetch_logic_ctrls_3_up_Fetch_WORD_PC_raw;
++    fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c0 <= fetch_logic_ctrls_2_down_isReady;
++    fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c1 <= fetch_logic_ctrls_2_down_isReady;
++    fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c2 <= fetch_logic_ctrls_2_down_isReady;
++    if (fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c0) fetch_logic_ctrls_3_up_Fetch_WORD_PC_held[7:0] <= fetch_logic_ctrls_3_up_Fetch_WORD_PC_raw[7:0];
++    if (fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c1) fetch_logic_ctrls_3_up_Fetch_WORD_PC_held[15:8] <= fetch_logic_ctrls_3_up_Fetch_WORD_PC_raw[15:8];
++    if (fetch_logic_ctrls_3_up_Fetch_WORD_PC_enabled_c2) fetch_logic_ctrls_3_up_Fetch_WORD_PC_held[31:16] <= fetch_logic_ctrls_3_up_Fetch_WORD_PC_raw[31:16];
+     fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_raw <= fetch_logic_ctrls_2_down_FetchL1Plugin_logic_BANKS_MUXES_0;
+-    fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled <= fetch_logic_ctrls_2_down_isReady;
+-    if (fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled) fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_held <= fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_raw;
++    fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled_c0 <= fetch_logic_ctrls_2_down_isReady;
++    fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled_c1 <= fetch_logic_ctrls_2_down_isReady;
++    if (fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled_c0) fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_held[15:0] <= fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_raw[15:0];
++    if (fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_enabled_c1) fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_held[31:16] <= fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_0_raw[31:16];
+     fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_raw <= fetch_logic_ctrls_2_down_FetchL1Plugin_logic_BANKS_MUXES_1;
+-    fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled <= fetch_logic_ctrls_2_down_isReady;
+-    if (fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled) fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_held <= fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_raw;
++    fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled_c0 <= fetch_logic_ctrls_2_down_isReady;
++    fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled_c1 <= fetch_logic_ctrls_2_down_isReady;
++    if (fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled_c0) fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_held[15:0] <= fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_raw[15:0];
++    if (fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_enabled_c1) fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_held[31:16] <= fetch_logic_ctrls_3_up_FetchL1Plugin_logic_BANKS_MUXES_1_raw[31:16];
+     if(fetch_logic_ctrls_2_down_isReady) begin
+       fetch_logic_ctrls_3_up_Fetch_PC_FAULT <= fetch_logic_ctrls_2_down_Fetch_PC_FAULT;
+@@ -21164,6 +21719,6 @@
+       execute_ctrl3_up_Prediction_ALIGNED_JUMPED_lane0 <= execute_ctrl2_down_Prediction_ALIGNED_JUMPED_lane0;
+       execute_ctrl3_up_BtbPlugin_RAS_PTR_lane0 <= execute_ctrl2_down_BtbPlugin_RAS_PTR_lane0;
+-      execute_ctrl3_up_GSharePlugin_GSHARE_COUNTER_lane0_0 <= execute_ctrl2_down_GSharePlugin_GSHARE_COUNTER_lane0_0;
+-      execute_ctrl3_up_GSharePlugin_GSHARE_COUNTER_lane0_1 <= execute_ctrl2_down_GSharePlugin_GSHARE_COUNTER_lane0_1;
++      if(!lb_keep) execute_ctrl3_up_GSharePlugin_GSHARE_COUNTER_lane0_0 <= execute_ctrl2_down_GSharePlugin_GSHARE_COUNTER_lane0_0;
++      if(!lb_keep) execute_ctrl3_up_GSharePlugin_GSHARE_COUNTER_lane0_1 <= execute_ctrl2_down_GSharePlugin_GSHARE_COUNTER_lane0_1;
+       execute_ctrl3_up_Prediction_BRANCH_HISTORY_lane0 <= execute_ctrl2_down_Prediction_BRANCH_HISTORY_lane0;
+       execute_ctrl3_up_Decode_INSTRUCTION_SLICE_COUNT_lane0 <= execute_ctrl2_down_Decode_INSTRUCTION_SLICE_COUNT_lane0;
+@@ -21241,5 +21796,5 @@
+       execute_ctrl3_up_FpuFlagsWritebackPlugin_logic_FLAGS_lane0_NV <= execute_ctrl2_down_FpuFlagsWritebackPlugin_logic_FLAGS_lane0_NV;
+       execute_ctrl3_up_early0_SrcPlugin_ADD_SUB_lane0 <= execute_ctrl2_down_early0_SrcPlugin_ADD_SUB_lane0;
+-      execute_ctrl3_up_early0_SrcPlugin_LESS_lane0 <= execute_ctrl2_down_early0_SrcPlugin_LESS_lane0;
++      execute_ctrl3_up_early0_SrcPlugin_LESS_lane0 <= lb4 ? lb_lt : execute_ctrl2_down_early0_SrcPlugin_LESS_lane0;
+       execute_ctrl3_up_LsuL1_MIXED_ADDRESS_lane0 <= execute_ctrl2_down_LsuL1_MIXED_ADDRESS_lane0;
+       execute_ctrl3_up_LsuL1Plugin_logic_BANK_BUSY_lane0 <= execute_ctrl2_down_LsuL1Plugin_logic_BANK_BUSY_lane0;
+@@ -21274,11 +21829,11 @@
+       execute_ctrl3_up_LsuPlugin_logic_onAddress0_SB_DATA_lane0 <= execute_ctrl2_down_LsuPlugin_logic_onAddress0_SB_DATA_lane0;
+       execute_ctrl3_up_LsuPlugin_logic_onAddress0_STORE_BUFFER_EMPTY_lane0 <= execute_ctrl2_down_LsuPlugin_logic_onAddress0_STORE_BUFFER_EMPTY_lane0;
+-      execute_ctrl3_up_early0_BranchPlugin_pcCalc_PC_TRUE_lane0 <= execute_ctrl2_down_early0_BranchPlugin_pcCalc_PC_TRUE_lane0;
+-      execute_ctrl3_up_early0_BranchPlugin_pcCalc_PC_FALSE_lane0 <= execute_ctrl2_down_early0_BranchPlugin_pcCalc_PC_FALSE_lane0;
+-      execute_ctrl3_up_early0_BranchPlugin_pcCalc_PC_LAST_SLICE_lane0 <= execute_ctrl2_down_early0_BranchPlugin_pcCalc_PC_LAST_SLICE_lane0;
++      if(!lb_keep) execute_ctrl3_up_early0_BranchPlugin_pcCalc_PC_TRUE_lane0 <= execute_ctrl2_down_early0_BranchPlugin_pcCalc_PC_TRUE_lane0;
++      if(!lb_keep) execute_ctrl3_up_early0_BranchPlugin_pcCalc_PC_FALSE_lane0 <= execute_ctrl2_down_early0_BranchPlugin_pcCalc_PC_FALSE_lane0;
++      if(!lb_keep) execute_ctrl3_up_early0_BranchPlugin_pcCalc_PC_LAST_SLICE_lane0 <= execute_ctrl2_down_early0_BranchPlugin_pcCalc_PC_LAST_SLICE_lane0;
+       execute_ctrl3_up_FpuUtils_ROUNDING_lane0 <= execute_ctrl2_down_FpuUtils_ROUNDING_lane0;
+-      execute_ctrl3_up_early0_BranchPlugin_logic_alu_EQ_lane0 <= execute_ctrl2_down_early0_BranchPlugin_logic_alu_EQ_lane0;
+-      execute_ctrl3_up_early0_BranchPlugin_logic_alu_btb_BAD_TARGET_lane0 <= execute_ctrl2_down_early0_BranchPlugin_logic_alu_btb_BAD_TARGET_lane0;
+-      execute_ctrl3_up_early0_BranchPlugin_logic_alu_MSB_FAILED_lane0 <= execute_ctrl2_down_early0_BranchPlugin_logic_alu_MSB_FAILED_lane0;
++      execute_ctrl3_up_early0_BranchPlugin_logic_alu_EQ_lane0 <= lb4 ? lb_eq : execute_ctrl2_down_early0_BranchPlugin_logic_alu_EQ_lane0;
++      if(!lb_keep) execute_ctrl3_up_early0_BranchPlugin_logic_alu_btb_BAD_TARGET_lane0 <= execute_ctrl2_down_early0_BranchPlugin_logic_alu_btb_BAD_TARGET_lane0;
++      if(!lb_keep) execute_ctrl3_up_early0_BranchPlugin_logic_alu_MSB_FAILED_lane0 <= execute_ctrl2_down_early0_BranchPlugin_logic_alu_MSB_FAILED_lane0;
+       execute_ctrl3_up_FpuUnpack_RS1_IS_SUBNORMAL_lane0 <= execute_ctrl2_down_FpuUnpack_RS1_IS_SUBNORMAL_lane0;
+       execute_ctrl3_up_FpuUnpack_RS1_RS_lane0_mode <= execute_ctrl2_down_FpuUnpack_RS1_RS_lane0_mode;
+@@ -21325,5 +21880,5 @@
+       execute_ctrl4_up_COMPLETED_lane0 <= execute_ctrl3_down_COMPLETED_lane0;
+       execute_ctrl4_up_AguPlugin_SIZE_lane0 <= execute_ctrl3_down_AguPlugin_SIZE_lane0;
+-      execute_ctrl4_up_integer_RS1_lane0 <= execute_ctrl3_down_integer_RS1_lane0;
++      execute_ctrl4_up_integer_RS1_lane0 <= (lb3 && lm2_3) ? execute_ctrl5_up_lane0_integer_WriteBackPlugin_logic_DATA_lane0 : execute_ctrl3_down_integer_RS1_lane0;
+       execute_ctrl4_up_integer_RS2_lane0 <= execute_ctrl3_down_integer_RS2_lane0;
+       execute_ctrl4_up_float_RS2_lane0 <= execute_ctrl3_down_float_RS2_lane0;

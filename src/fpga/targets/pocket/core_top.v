@@ -3138,6 +3138,9 @@ assign video_hs = vidout_hs;
     // Both clocks from one PLL: single registers across, timed like any other path.
     assign mem_s_bready = 1'b1;
     sdram_ratio_bridge sdram_ratio (
+`ifdef SDRAM_FRAME_CLK
+        .frame_clk(clk_ram_frame),
+`endif
         .s_clk(clk_cpu), .m_clk(clk_ram_controller), .reset_n(pll_ram_locked),
         .s_arvalid(arb_s_arvalid), .m_arvalid(mem_s_arvalid),
         .s_arready(arb_s_arready), .m_arready(mem_s_arready),
@@ -4253,6 +4256,9 @@ assign gpu_wr_bvalid      = gpu_mem_wr_bvalid;
     wire    clk_vid_90deg;
     wire    clk_cpu;
     wire    clk_ram_controller;
+`ifdef SDRAM_FRAME_CLK
+    wire    clk_ram_frame;
+`endif
     wire    clk_ram_chip;
 
     wire    pll_core_locked;
@@ -4302,6 +4308,9 @@ mf_pllram_133 mp_ram (
     .outclk_0       ( clk_ram_controller ),
     .outclk_1       ( clk_ram_chip ),
     .outclk_2       ( `ifdef OS30_SDRAM_BRIDGED clk_cpu `endif ),
+`ifdef SDRAM_FRAME_CLK
+    .outclk_3       ( clk_ram_frame ),
+`endif
     .locked         ( pll_ram_locked )
 );
 
@@ -4341,7 +4350,9 @@ io_sdram #(
     // Cycle counts of the 166 MHz preset are also legal (slightly long) at
     // 133/150 MHz.  Refresh every 7.36 us as at 100 MHz.
     , .FAST_166(1)
-    , .REFRESH_INTERVAL((`OS30_SDRAM_FAST_MHZ == 166) ? 1227 :
+    , .REFRESH_INTERVAL((`OS30_SDRAM_FAST_MHZ == 166) ? 1223 :
+                        (`OS30_SDRAM_FAST_MHZ == 160) ? 1177 : (`OS30_SDRAM_FAST_MHZ == 158) ? 1165 :
+                        (`OS30_SDRAM_FAST_MHZ == 152) ? 1118 :
                         (`OS30_SDRAM_FAST_MHZ == 150) ? 1104 :
                         (`OS30_SDRAM_FAST_MHZ == 142) ? 1050 :   // INCLUDE_SDRAM_RATIO
                         981)

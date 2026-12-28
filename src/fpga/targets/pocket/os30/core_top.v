@@ -3418,6 +3418,9 @@ assign video_hs = vidout_hs;
     // Both clocks from one PLL: single registers across, timed like any other path.
     assign mem_s_bready = 1'b1;
     sdram_ratio_bridge sdram_ratio (
+`ifdef SDRAM_FRAME_CLK
+        .frame_clk(clk_ram_frame),
+`endif
         .s_clk(clk_cpu), .m_clk(clk_ram_controller), .reset_n(pll_ram_locked),
         .s_arvalid(arb_s_arvalid), .m_arvalid(mem_s_arvalid),
         .s_arready(arb_s_arready), .m_arready(mem_s_arready),
@@ -4215,7 +4218,7 @@ gpu_core #(
     // halves it for ALM-pressed variants; INCLUDE_CB_WINDOW1 compiles the
     // window out (legacy per-pixel blend reads — measurement/fallback).
     // Byte-identical behavior at every size.
-    .GPU_CB_READ_WINDOW(`ifdef INCLUDE_CB_WINDOW1 1 `else `ifdef INCLUDE_CB_WINDOW2 2 `else 4 `endif `endif),
+    .GPU_CB_READ_WINDOW(`ifdef INCLUDE_CB_WINDOW1 1 `else `ifdef INCLUDE_CB_WINDOW4 4 `elsif INCLUDE_CB_WINDOW2 2 `else 4 `endif `endif),
     // Additive: only a build that lists INCLUDE_PARALLEL_DIVS gets the concurrent
     // slope dividers.  Neither pocket variant lists it today (both = 0), which is
     // bit-identical to the old EXCLUDE_PARALLEL_DIVS/DIRECT_COLOR derivation and
@@ -4306,6 +4309,9 @@ gpu_core #(
 `ifdef INCLUDE_RC_FAST_CLEAR
     .cache_fc_start(gpu_cache_fc_start), .cache_fc_run(gpu_cache_fc_run), .cache_fc_base(gpu_cache_fc_base),
     .cache_fc_value(gpu_cache_fc_value), .cache_fc_done(gpu_cache_fc_done),
+`ifdef INCLUDE_RC_LARGE_CLEAR
+    .cache_fc_lines(gpu_cache_fc_lines),
+`endif
 `endif
     .cache_soft_reset(gpu_cache_soft_reset),
     .cache_tex_flush(gpu_cache_tex_flush),
@@ -4374,6 +4380,9 @@ wire        gpu_cache_soft_reset, gpu_cache_tex_flush;
 wire        gpu_cache_fc_start, gpu_cache_fc_run, gpu_cache_fc_done;
 wire [25:0] gpu_cache_fc_base;
 wire [7:0]  gpu_cache_fc_value;
+`ifdef INCLUDE_RC_LARGE_CLEAR
+wire [13:0] gpu_cache_fc_lines;
+`endif
 `endif
 wire        gpu_cache_busy, gpu_cache_has_lines, gpu_cache_flush_done;
 wire [25:0] gpu_cache_m_araddr, gpu_cache_m_awaddr;
@@ -4406,6 +4415,9 @@ gpu_color_depth_cache #(
 `ifdef INCLUDE_RC_FAST_CLEAR
     .fc_start(gpu_cache_fc_start), .fc_run(gpu_cache_fc_run), .fc_base_in(gpu_cache_fc_base),
     .fc_value_in(gpu_cache_fc_value), .fc_done(gpu_cache_fc_done),
+`ifdef INCLUDE_RC_LARGE_CLEAR
+    .fc_lines(gpu_cache_fc_lines),
+`endif
 `endif
     .flush_req((gpu_cache_barrier_req && gpu_cache_has_lines) || gpu_cache_idle_flush
                || gpu_cache_tex_flush_pending),
@@ -4456,6 +4468,9 @@ assign gpu_wr_bvalid      = gpu_mem_wr_bvalid;
     wire    clk_vid_90deg;
     wire    clk_cpu;
     wire    clk_ram_controller;
+`ifdef SDRAM_FRAME_CLK
+    wire    clk_ram_frame;
+`endif
     wire    clk_ram_chip;
 
     wire    pll_core_locked;
@@ -4505,6 +4520,9 @@ mf_pllram_133 mp_ram (
     .outclk_0       ( clk_ram_controller ),
     .outclk_1       ( clk_ram_chip ),
     .outclk_2       ( `ifdef OS30_SDRAM_BRIDGED clk_cpu `endif ),
+`ifdef SDRAM_FRAME_CLK
+    .outclk_3       ( clk_ram_frame ),
+`endif
     .locked         ( pll_ram_locked )
 );
 
@@ -4547,7 +4565,9 @@ io_sdram #(
     // Cycle counts of the 166 MHz preset are also legal (slightly long) at
     // 133/150 MHz.  Refresh every 7.36 us as at 100 MHz.
     , .FAST_166(1)
-    , .REFRESH_INTERVAL((`OS30_SDRAM_FAST_MHZ == 166) ? 1227 :
+    , .REFRESH_INTERVAL((`OS30_SDRAM_FAST_MHZ == 166) ? 1223 :
+                        (`OS30_SDRAM_FAST_MHZ == 158) ? 1165 :
+                        (`OS30_SDRAM_FAST_MHZ == 152) ? 1118 :
 `ifdef INCLUDE_SDRAM_RATIO
                         (`OS30_SDRAM_FAST_MHZ == 150) ? 1104 :
                         (`OS30_SDRAM_FAST_MHZ == 142) ? 1050 : 981)

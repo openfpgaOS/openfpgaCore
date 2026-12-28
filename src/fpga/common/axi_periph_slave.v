@@ -1983,7 +1983,7 @@ always @(*) begin
 `endif
             6'd36: sysreg_rdata = {dt_query_valid, dt_query_data[30:0]};
             6'd37: sysreg_rdata = dt_query_data;                    // DT_QUERY_DATA full 32-bit result
-            6'd38: sysreg_rdata = HW_FEATURES_RESOLVED;                     // HW_FEATURES
+            6'd38: sysreg_rdata = HW_FEATURES_RESOLVED `ifdef EXCLUDE_GPU & ~32'h7EFF_FC10 `endif ;                     // HW_FEATURES
             6'd39: sysreg_rdata = {31'b0, vsync_irq_pending};      // VSYNC_IRQ_PENDING
             // SNAC Shifter + GPIO registers (0xA0-0xAC)
             6'd40: sysreg_rdata = {22'b0, snac_mode_reg, snac_en_reg, 6'b0, snac_busy};

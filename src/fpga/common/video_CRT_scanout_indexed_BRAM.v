@@ -1323,10 +1323,21 @@ module video_CRT_scanout_indexed_BRAM #(
 `ifdef INCLUDE_SCAN_CALC_PIPE
     // Timing: the product gets its own clock, so ST_CALC takes two (one more per line).
     reg [24:0] calc_offset;
+`ifdef INCLUDE_SCAN_CALC_PIPE2
+    reg [24:0] calc_sum;
+    reg        calc_half;
+`endif
     reg        calc_ready;
     always @(posedge clk_sdram) begin
         calc_offset <= line_offset_for_stride(calc_line, calc_stride);
+`ifdef INCLUDE_SCAN_CALC_PIPE2
+        // The sum gets its own clock too: ST_CALC takes three.
+        calc_sum    <= calc_base + calc_offset;
+        calc_half   <= state == ST_CALC && !calc_half && !calc_ready;
+        calc_ready  <= calc_half;
+`else
         calc_ready  <= state == ST_CALC && !calc_ready;
+`endif
     end
 `endif
 
@@ -1422,7 +1433,11 @@ module video_CRT_scanout_indexed_BRAM #(
                 // latch on the same edge burst_rd asserts, as before.
 `ifdef INCLUDE_SCAN_CALC_PIPE
                 ST_CALC: if (calc_ready) begin
+`ifdef INCLUDE_SCAN_CALC_PIPE2
+                    burst_addr <= calc_sum;
+`else
                     burst_addr <= calc_base + calc_offset;
+`endif
 `else
                 ST_CALC: begin
                     burst_addr <= calc_base +

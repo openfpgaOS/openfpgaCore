@@ -1,0 +1,14 @@
+# SDRAM at 160 MHz next to a 100 MHz CPU (SDRAM_160=1, 8:5). Phase and read point are those of sdram158.qsf, moved to this clock.
+set_global_assignment -name VERILOG_FILE os30/sdram_ratio_bridge.v
+set_location_assignment CLKCTRL_G5 -to "core_top:ic|mf_pllram_fast:mp_ram|altera_pll:altera_pll_i|outclk_wire[0]~CLKENA0"
+set_location_assignment CLKCTRL_G8 -to "core_top:ic|mf_pllram_fast:mp_ram|altera_pll:altera_pll_i|outclk_wire[1]~CLKENA0"
+set_global_assignment -name VERILOG_MACRO "INCLUDE_OS30_SDRAM_FAST"
+set_global_assignment -name VERILOG_MACRO "INCLUDE_SDRAM_RATIO"
+set_global_assignment -name VERILOG_MACRO "OS30_SDRAM_FAST_MHZ=160"
+set_global_assignment -name VERILOG_MACRO "OS30_SDRAM_FAST_CLKOUT=1"
+set_global_assignment -name VERILOG_MACRO "OS30_SDRAM_FAST_PHASE_PS=4219"
+set_global_assignment -name VERILOG_MACRO "OS30_SDRAM_FAST_RD_HALF=2"
+set_global_assignment -name VERILOG_MACRO "INCLUDE_SDRAM_EXACT"
+set_global_assignment -name VERILOG_MACRO "SDRAM_FRAME_CLK"
+set_global_assignment -name VERILOG_MACRO "SDRAM_TRAS=8"
+set_global_assignment -name VERILOG_MACRO "SDRAM_TRFC=13"

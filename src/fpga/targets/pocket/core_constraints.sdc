@@ -44,6 +44,9 @@ set os30_fast_rd_half 1
 set os30_fast_mhz 133
 set os30_fast_phase_ps 0
 set os30_fit_margin 0
+set os30_fit_margin_cpu -1
+set os30_fit_hold {0.040 0}
+set ratio_head 0
 foreach_in_collection assignment [get_all_global_assignments -name VERILOG_MACRO] {
     set macro [lindex $assignment 2]
     if {$macro eq "INCLUDE_OS30_SDRAM_FAST"} { set os30_sdram_fast 1 }
@@ -51,8 +54,13 @@ foreach_in_collection assignment [get_all_global_assignments -name VERILOG_MACRO
     regexp {^OS30_SDRAM_FAST_RD_HALF=(\d+)$} $macro -> os30_fast_rd_half
     regexp {^OS30_SDRAM_FAST_MHZ=(\d+)$} $macro -> os30_fast_mhz
     regexp {^OS30_SDRAM_FAST_PHASE_PS=(\d+)$} $macro -> os30_fast_phase_ps
-    regexp {^OS30_FIT_MARGIN_PS=(\d+)$} $macro -> os30_fit_margin
+    regexp {^OS30_FIT_MARGIN_PS=([\d.]+)$} $macro -> os30_fit_margin
+    regexp {^OS30_FIT_MARGIN_CPU_PS=(\d+)$} $macro -> os30_fit_margin_cpu
+    # Hold: from the CPU clock to the SDRAM clock, and inside the CPU clock.
+    if {[regexp {^OS30_FIT_HOLD_PS=(\d+)$} $macro -> hold]} { set os30_fit_hold [list 0.100 [expr {$hold/1000.0}]] }
+    if {[regexp {^INCLUDE_SDRAM_SHORT4(=1)?$} $macro]} { set ratio_head 1 }
 }
+if {$os30_fit_margin_cpu < 0} { set os30_fit_margin_cpu [expr {$os30_fit_margin/2.0}] }
 set ram_clock_group {
     ic|mp_ram|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk
     ic|mp_ram|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk
@@ -61,6 +69,7 @@ set cpu_clock_pin {ic|mp_ram|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|div
 if {$os30_sdram166 || $os30_sdram_fast} {
     set cpu_clock_pin {ic|mp_ram|altera_pll_i|general[2].gpll~PLL_OUTPUT_COUNTER|divclk}
     lappend ram_clock_group $cpu_clock_pin
+    if {$os30_fast_mhz in {152 158 160 166}} { lappend ram_clock_group {ic|mp_ram|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk} }
 }
 set_clock_groups -asynchronous \
  -group { bridge_spiclk } \
@@ -191,7 +200,7 @@ set fast_ctrl_clk [get_clocks $fast_ctrl_pin]
 # Nominal period/phase (the PLL quantizes the phase to VCO/8; only the
 # whole-cycle pairing is derived from these).
 # 142: INCLUDE_SDRAM_RATIO, 95 MHz CPU
-set fast_T [expr {$os30_fast_mhz == 166 ? 6.0 : $os30_fast_mhz == 150 ? 20.0/3.0 : $os30_fast_mhz == 142 ? 1000.0/142.5 : 7.5}]
+set fast_T [expr {$os30_fast_mhz == 166 ? 1000.0/166.25 : $os30_fast_mhz == 158 ? 1000.0/158.3333 : $os30_fast_mhz == 160 ? 6.25 : $os30_fast_mhz == 152 ? 1000.0/152.0 : $os30_fast_mhz == 150 ? 20.0/3.0 : $os30_fast_mhz == 142 ? 1000.0/142.5 : 7.5}]
 set fast_phase [expr {$os30_fast_clkout == 2 ? $fast_T/2.0 : $os30_fast_phase_ps/1000.0}]
 set fast_x [expr {(1.5 + 0.5*$os30_fast_rd_half)*$fast_T - $fast_phase}]
 set fast_first [expr {($os30_fast_rd_half & 1) ? 0.0 : $fast_T/2.0}]
@@ -214,9 +223,18 @@ if {$fast_mc > 1} {
 # conservative statement of that; the Gray pointers themselves, the reset
 # synchronizers and every other crossing stay single-cycle timed.
 set fast_bridge_mem [get_keepers -nowarn {*axi_sdram_clock_bridge:sdram_clock_bridge|sdram_cdc_fifo:*|mem*}]
-if {$os30_fast_mhz == 142} {
+if {$os30_fast_mhz in {142 152 158 160 166}} {
     # Payload of the ratio bridge: written together with the pointer, which needs one more clock of the reader.
     set fast_bridge_mem [get_keepers -nowarn {*sdram_ratio_bridge:sdram_ratio|sdram_ratio_fifo:*|mem*}]
+    if {$ratio_head} {
+        # Control bits of the queues c and w (HEAD): registers written together with the pointer copy, so they have its time.
+        set fast_head_mem [get_registers -nowarn {*sdram_ratio_fifo:*hm*}]
+        set fast_head_reg [get_registers -nowarn {*sdram_ratio_fifo:*hd_r*}]
+        post_message -type info "RATIO_HEAD storage [get_collection_size $fast_head_mem] head [get_collection_size $fast_head_reg] valid [get_collection_size [get_registers -nowarn {*sdram_ratio_fifo:*rv_r*}]]"
+        # Bound by the source alone: the fitter may move logic across the head registers, what it captures is still taken at the same edges.
+        if {[get_collection_size $fast_head_mem] > 0} { set_max_delay -from $fast_head_mem $fast_T } else { post_message -type critical_warning "RATIO_HEAD: no register matched" }
+        set_max_delay -from [get_registers {*sdram_ratio_fifo:c|wx[*] *sdram_ratio_fifo:w|wx[*]}] $fast_T
+    }
     # The bridge leaves out the edge pairs that are 3.51 ns apart (sdram_ratio_bridge.v), the next ones are 7.02 ns apart.
     set_max_delay -from [get_keepers {*sdram_ratio_fifo:*|wx[*] *sdram_ratio_fifo:*|rx[*]}] -to [get_keepers {*sdram_ratio_fifo:*|rq_w[*] *sdram_ratio_fifo:*|wq_r[*]}] $fast_T
     set_max_delay -to [get_keepers {*|scan_cfg[*]}] $fast_T
@@ -230,8 +248,9 @@ if {$os30_fast_mhz == 142} {
             set fit_ram [get_clocks {ic|mp_ram|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}]
             set fit_cpu [get_clocks $cpu_clock_pin]
             set_clock_uncertainty -add -setup -from $fit_ram -to $fit_ram [expr {$os30_fit_margin/1000.0}]
-            set_clock_uncertainty -add -setup -from $fit_cpu -to $fit_cpu [expr {$os30_fit_margin/2000.0}]
-            set_clock_uncertainty -add -hold -from $fit_cpu -to $fit_ram 0.040
+            set_clock_uncertainty -add -setup -from $fit_cpu -to $fit_cpu [expr {$os30_fit_margin_cpu/1000.0}]
+            set_clock_uncertainty -add -hold -from $fit_cpu -to $fit_ram [lindex $os30_fit_hold 0]
+            if {[lindex $os30_fit_hold 1] > 0} { set_clock_uncertainty -add -hold -from $fit_cpu -to $fit_cpu [lindex $os30_fit_hold 1] }
             post_message -type info "OS30_FIT_MARGIN $os30_fit_margin ps"
         }
     }

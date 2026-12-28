@@ -133,3 +133,103 @@ endif
 # For the boot screen.
 MEM_CLK_KHZ := 142500
 endif
+
+# The next steps, the images of release 1.1.1. The memory controller waits exactly as long as the chip needs.
+#   SDRAM_158=1: SDRAM at 158.33 MHz, CPU and GPU at 95 MHz (5:3). os20 with or without BLIT2D=1, and os30 with GPU_FLOW=1.
+#   SDRAM_160=1: SDRAM at 160 MHz, CPU and GPU at 100 MHz (8:5). os25.
+#   make build VARIANT=os20 OS20_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_158=1
+#   make build VARIANT=os20 OS20_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_158=1 BLIT2D=1
+#   make build VARIANT=os25 OS25_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_160=1
+#   make build VARIANT=os30 OS30_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_158=1 GPU_FLOW=1
+# As at 142.5 MHz the logic closes timing and the memory pins cannot be signed off on paper. Clock phase and read point at
+# 158.33 MHz (fastpath/sdram158.qsf) come from a 61 minute test on one Pocket without errors, where 33 of 48 phases passed.
+# 160 MHz uses the same setting, moved to the shorter clock; it was not measured on its own.
+SDRAM_FAST := $(if $(filter 1,$(SDRAM_158)),158)$(if $(filter 1,$(SDRAM_160)),160)
+ifneq ($(SDRAM_FAST),)
+ifneq ($(filter 1,$(SDRAM_142)),)
+$(error Choose one of SDRAM_142=1, SDRAM_158=1 and SDRAM_160=1)
+endif
+ifeq ($(filter os20-158 os25-160 os30-158-1,$(VARIANT)-$(SDRAM_FAST)$(if $(filter os30,$(VARIANT)),-$(GPU_FLOW))),)
+$(error SDRAM_158=1 is made for os20 and for os30 with GPU_FLOW=1, SDRAM_160=1 for os25)
+endif
+JOB         := $(VARIANT)$(if $(filter 1,$(BLIT2D)),-blit)-sdram$(SDRAM_FAST)
+BITSTREAM   := $(BITSTREAM:f=)x
+SEED_FILE   := seeds/$(JOB).seed
+PROFILE_QSF := $(filter-out fastpath/clocks.qsf,$(PROFILE_QSF)) fastpath/sdram$(SDRAM_FAST).qsf fastpath/sdram-capture.qsf
+# Timing only: shorter controller paths, a register behind the line address product of the picture output. INCLUDE_SDRAM_REF_WAIT
+# is a repair: a refresh leaves the last opened row its minimum time (tRAS).
+DEFS += INCLUDE_SDRAM_SHORT INCLUDE_SCAN_CALC_PIPE INCLUDE_SDRAM_SHORT2 INCLUDE_SDRAM_REF_WAIT INCLUDE_SDRAM_SHORT3
+ifeq ($(VARIANT),os30)
+PROFILE_QSF += fastpath/sdram142-area.qsf
+DEFS += INCLUDE_SDRAM_SHORT4 INCLUDE_RC_FIRST_LEN OS30_FIT_MARGIN_PS=300 OS30_FIT_HOLD_PS=60
+# Texture filter: a program can have the texel position of a pixel moved by up to half a texel in a fixed 4x4 pattern, where a
+# texel covers more than one pixel (bit 1 of the texture route register, off after reset).
+DEFS += INCLUDE_TEX_DITHER TEX_DITHER_4X4 TEX_DITHER_MAG
+else
+PROFILE_SOURCE_MAP := fastpath/sdram142.sources
+# No counter for short picture fetches (it only prints a warning).
+DEFS += EXCLUDE_SCANOUT_DIAG
+endif
+ifeq ($(VARIANT),os20)
+# Timing only: the request flag of the controller does not wait for the next state, and the line address of the picture output
+# gets another register. The fitter aims for more room.
+DEFS += INCLUDE_SDRAM_REQ_FLAG INCLUDE_SCAN_CALC_PIPE2
+ifeq ($(BLIT2D),1)
+# The Diablo port does not use the 3D unit: left out, for room. HW_FEATURES says so.
+DEFS += EXCLUDE_GPU INCLUDE_SDRAM_STATE_COPY
+DEFS += OS30_FIT_MARGIN_PS=62.5 OS30_FIT_MARGIN_CPU_PS=500 OS30_FIT_HOLD_PS=60
+else
+DEFS += OS30_FIT_MARGIN_PS=500 OS30_FIT_HOLD_PS=120
+endif
+endif
+ifneq ($(VARIANT),os20)
+# CPU: a conditional branch does not wait for a load or multiplication in front of it, it compares two stages later.
+CPU_TIMING_PATCH  := $(VEXII_DIR)/../$(VARIANT)-latebranch-timing.patch
+TIMING_CPU_OUT_SHA := $(LATEBRANCH_CPU_OUT_$(VARIANT))
+endif
+ifeq ($(SDRAM_FAST),160)
+DEFS := $(filter-out INCLUDE_CLK95,$(DEFS))
+endif
+# For the boot screen.
+MEM_CLK_KHZ := $(if $(filter 158,$(SDRAM_FAST)),158333,160000)
+endif
+
+# The next step of the os30 GPU and its way to the memory: GPU_FLOW=1 in addition to SDRAM_142=1, own image (os30nab with the
+# audio bank) and own seed.
+#   make build VARIANT=os30 OS30_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_142=1 GPU_FLOW=1
+# Programs run on it as before. What a program must ask for has a bit in GPU_STATUS (23 to 25, see of_gpu.h).
+# Tests: make gpu-flow-os30 arb-write-soak in src/fpga/test.
+ifeq ($(GPU_FLOW),1)
+ifneq ($(VARIANT)$(filter 1,$(SDRAM_142) $(SDRAM_158)),os301)
+$(error GPU_FLOW=1 is made for os30 with SDRAM_142=1 or SDRAM_158=1)
+endif
+ifeq ($(SDRAM_142),1)
+JOB         := os30-flow
+BITSTREAM   := os30n
+SEED_FILE   := seeds/os30-flow.seed
+endif
+# Repairs: the light of a pixel stops at the end of its range (it wrapped: single bright pixels on polygon edges), and a
+# refresh leaves the last opened row its minimum time (tRAS).
+DEFS += INCLUDE_LIGHT_CLAMP INCLUDE_SDRAM_REF_WAIT
+# Render cache: a word in every clock when colour and depth take turns, an old line is copied aside and written in the
+# background, and a new line starts with the word that is wanted.
+DEFS += INCLUDE_Z_TURN INCLUDE_WRITE_FLOW INCLUDE_RC_WB_BUFFER INCLUDE_RC_FILL_WRAP
+# Arbiter: whole cache lines in one burst, and a write ends its grant with its last word instead of its answer.
+DEFS += INCLUDE_WQ_LINES INCLUDE_WR_OVERLAP
+# Spans that write depth without a test get the look-ahead of the others, and the next span of a triangle takes over sooner.
+DEFS += INCLUDE_ZWO_LOOKAHEAD INCLUDE_Z_SOURCE_FLOW INCLUDE_SPAN_QUICK
+# Marked depth clears up to 640x480 (GPU_STATUS bit 24).
+DEFS += INCLUDE_RC_LARGE_CLEAR
+# Shorter vertex, triangle and fragment commands (bit 23). Timing only: the half word for the depth compare is chosen one
+# stage earlier.
+DEFS += INCLUDE_GEOM_SHORT INCLUDE_Z_HALF_SAMPLE
+# Textures with one byte per texel and a palette behind the texture cache (bit 25).
+DEFS += INCLUDE_TEX_PALETTE
+# Room for all of it, same clocks: what a pixel carries waits in one memory instead of seven stages of registers, and the
+# corner values of a triangle stay in the vertex memory.
+DEFS += INCLUDE_PIPE_LEAN INCLUDE_TRI_LEAN
+# Up to 15 rows of a triangle are prepared ahead of its pixels, and the next triangle is read and set up beside them.
+DEFS += INCLUDE_ROW_FLOW INCLUDE_TRI_AHEAD
+# Blended pixels read and mix ahead, four words of the picture at a time; light texels are answered during a base texture fill.
+DEFS += INCLUDE_BLEND_AHEAD INCLUDE_CB_WINDOW4 INCLUDE_TEX_HUM INCLUDE_TEX_B_FIRST
+endif

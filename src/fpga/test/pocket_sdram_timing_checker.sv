@@ -21,6 +21,8 @@ module pocket_sdram_timing_checker #(parameter MHZ=166) (
     initial for(integer i=0;i<4;i=i+1) begin
         act[i]=-100000; pre[i]=-100000; wr[i]=-100000;
     end
+    integer m_rcd=999,m_rp=999,m_ras=999,m_wr=999,m_rc=999,m_rpr=999,m_rfc=999,h_rcd=0,n_act=0;
+    function automatic integer mn(integer a,integer b); mn=a<b?a:b; endfunction
     task check(input bit condition, input string name);
         if (!condition) begin
             errors=errors+1;
@@ -41,26 +43,26 @@ module pocket_sdram_timing_checker #(parameter MHZ=166) (
                 check(!active[bank],"ACT with open row");
                 check(cycle-act[bank]>=RC,"tRC");
                 check(cycle-pre[bank]>=RP,"tRP");
-                check(cycle-last_act>=RRD,"tRRD");
+                check(cycle-last_act>=RRD,"tRRD"); m_rp=mn(m_rp,cycle-pre[bank]); m_rc=mn(m_rc,cycle-act[bank]); m_rfc=mn(m_rfc,cycle-last_refresh); n_act=n_act+1;
                 active[bank]=1; act[bank]=cycle; last_act=cycle;
             end
             3'b101,3'b100: begin
                 check(active[bank],"READ/WRITE without ACT");
-                check(cycle-act[bank]>=RCD,"tRCD");
+                check(cycle-act[bank]>=RCD,"tRCD"); m_rcd=mn(m_rcd,cycle-act[bank]);
                 if (cmd==3'b100) begin
                     wr[bank]=cycle; write_tail=1; write_bank=bank;
                 end
             end
             3'b010: for(b=0;b<4;b=b+1) if(address[10] || bank==b) begin
                 if(active[b]) begin
-                    check(cycle-act[b]>=RAS,"tRAS");
+                    check(cycle-act[b]>=RAS,"tRAS"); m_ras=mn(m_ras,cycle-act[b]); m_wr=mn(m_wr,cycle-wr[b]);
                     check(cycle-wr[b]>=WR,"tWR");
                 end
                 active[b]=0; pre[b]=cycle;
             end
             3'b001: begin
                 check(active==0,"refresh with open bank");
-                for(b=0;b<4;b=b+1) check(cycle-pre[b]>=RP,"refresh tRP");
+                for(b=0;b<4;b=b+1) begin check(cycle-pre[b]>=RP,"refresh tRP"); m_rpr=mn(m_rpr,cycle-pre[b]); end
                 if(first_refresh<0) begin
                     first_refresh=cycle;
                     check(cycle>=(200*MHZ),"200us initialization");
@@ -68,7 +70,7 @@ module pocket_sdram_timing_checker #(parameter MHZ=166) (
                 refreshes=refreshes+1;
                 last_refresh=cycle;
             end
-            3'b000: begin
+            3'b000: begin $display("  mode set bank %b value %b",bank,address);
                 check(active==0,"mode set with open bank");
                 last_mode=cycle;
             end
@@ -80,4 +82,5 @@ module pocket_sdram_timing_checker #(parameter MHZ=166) (
                 check(cycle-first_refresh <= refreshes*REFI+4096+REFI,"refresh debt");
         end
     end
+    final $display("  smallest gaps in cycles: ACT-READ/WRITE %0d, PRE-ACT %0d, ACT-PRE %0d, ACT-ACT %0d, last data-PRE %0d, PRE-REF %0d, REF-ACT %0d; %0d rows opened in %0d cycles",m_rcd,m_rp,m_ras,m_rc,m_wr,m_rpr,m_rfc,n_act,cycle);
 endmodule

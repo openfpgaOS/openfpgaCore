@@ -155,6 +155,24 @@ reg [31:0] active_next_wdata; // Beat selected by the last sdram_wr_data_next pu
 reg [3:0]  active_next_wstrb;
 reg        wready_given; // Next W beat already accepted
 reg        wcont_r;      // latched s_axi_wcont for the in-flight write
+`undef SLV
+`ifdef INCLUDE_SDRAM_SHORT3
+// Timing only: these registers load by the state alone, also when nothing is taken, because nobody looks at them then.
+// sdram_ratio_bridge offers reads and writes on one queue, so AR and AW carry the same address and length.
+reg [31:0] slv_unused;
+reg [7:0]  read_left;    // ARLEN minus the words already asked for
+`define SLV(r) slv_unused
+`else
+`define SLV(r) r
+`endif
+`ifdef INCLUDE_WR_OVERLAP
+// The words of the next group may already wait behind the last word of this one: nothing is taken after WLAST.
+reg        w_last_taken;
+wire       w_offer = s_axi_wvalid && !w_last_taken;
+`define W_OFFER w_offer
+`else
+`define W_OFFER s_axi_wvalid
+`endif
 // EARLY_WRITE_ACK bookkeeping.  b_owed counts released writes whose
 // word_wr_done has not arrived; done pulses are attributed oldest-first, so a
 // done while b_owed != 0 always belongs to a released write (io_sdram executes
@@ -222,7 +240,13 @@ reg  [1:0] rq_count;
 reg  [4:0] rq_head, rq_next;        // {ends the AXI burst, native length - 1}
 reg  [3:0] rq_beat;
 wire read_incoming = sdram_rdata_valid;
+`ifdef INCLUDE_SDRAM_SHORT4
+reg  [3:0] rq_left;                 // rq_head[3:0] - rq_beat
+reg        rq_end;                  // rq_left == 0
+wire rq_beat_end   = rq_end;
+`else
 wire rq_beat_end   = (rq_beat == rq_head[3:0]);
+`endif
 wire beat_is_last  = rq_beat_end && rq_head[4];
 wire rq_pop  = read_incoming && rq_beat_end;
 wire rq_push = (state == S_RD_CMD) && cmd_issued && sdram_accepted;
@@ -239,6 +263,17 @@ always @(posedge clk or posedge reset) begin
         if (read_incoming) rq_beat <= rq_beat_end ? 4'd0 : rq_beat + 4'd1;
     end
 end
+`ifdef INCLUDE_SDRAM_SHORT4
+always @(posedge clk or posedge reset) begin
+    if (reset) begin rq_left <= 4'd0; rq_end <= 1'b1; end
+    else if (rq_push && (rq_count == (rq_pop ? 2'd1 : 2'd0))) begin rq_left <= rq_new[3:0]; rq_end <= rq_new[3:0] == 4'd0; end
+    else if (rq_pop) begin rq_left <= rq_next[3:0]; rq_end <= rq_next[3:0] == 4'd0; end
+    else if (read_incoming) begin rq_left <= rq_left - 4'd1; rq_end <= rq_left == 4'd1; end
+end
+`ifdef VERILATOR
+always @(posedge clk) if (!reset && read_incoming && rq_end != (rq_beat == rq_head[3:0])) $fatal(1, "MISMATCH rq_end");
+`endif
+`endif
 `else
 wire beat_is_last = (beat_count == burst_len);
 wire read_incoming = (state == S_RD_DAT) && started && sdram_rdata_valid;
@@ -257,13 +292,20 @@ sync_fifo #(.WIDTH(33), .DEPTH(32), .ADDR_WIDTH(5),
 `else
 sync_fifo #(.WIDTH(33), .DEPTH(16), .ADDR_WIDTH(4),
 `endif
+`ifdef INCLUDE_SDRAM_SHORT4
+            .REG_EMPTY(1),
+`endif
             .RAMSTYLE("MLAB, no_rw_check")) read_fifo (
     .clk(clk), .reset(reset), .clear(1'b0),
     .push(read_fifo_push), .din({beat_is_last, sdram_rdata}),
     .pop(read_fifo_pop), .dout(read_fifo_head),
     .empty(read_fifo_empty), .full(), .count()
 );
+`ifdef INCLUDE_SDRAM_SHORT3
+wire [7:0] read_remaining = read_left;
+`else
 wire [7:0] read_remaining = burst_len - beat_count;
+`endif
 wire [3:0] native_read_len = read_remaining > 8'd15 ? 4'd15 : read_remaining[3:0];
 
 // Serialize a multi-beat write unless its W stream is continuously available
@@ -271,9 +313,63 @@ wire [3:0] native_read_len = read_remaining > 8'd15 ? 4'd15 : read_remaining[3:0
 // native streaming bursts for the GPU (queue-fed, underrun-immune) and the
 // buffered writeback path, while anything too long for a native io_sdram
 // burst stays on the safe per-beat path.
+`ifdef INCLUDE_SDRAM_SHORT4
+wire wr_serialized_now = SERIALIZE_WRITE_BURSTS ||
+`else
 wire write_burst_serialized = SERIALIZE_WRITE_BURSTS ||
-                              (burst_len > MAX_NATIVE_WRITE_BURST_LEN) ||
-                              (!wcont_r && !wbuf_active && (burst_len != 8'd0));
+`endif
+                         (burst_len > MAX_NATIVE_WRITE_BURST_LEN) ||
+                         (!wcont_r && !wbuf_active && (burst_len != 8'd0));
+`ifdef INCLUDE_SDRAM_SHORT4
+// Compares of the burst length and the counters, held in registers. The length stands still outside S_IDLE.
+// A burst that is not wcont and fits is always buffered (S_WR_FILL), so only the length decides about the serialized path.
+reg  [7:0] bl_m1, bl_m2;            // burst_len - 1, - 2
+reg        bl_zero, bl_ser;         // burst_len == 0, serialized
+reg        bc_eq, bc_last;          // beat_count == burst_len, == burst_len - 1
+reg        wb_eq;                   // wbuf_wptr == burst_len[3:0]
+wire       wb_take = (state == S_WR_FILL) && s_axi_wvalid && s_axi_wready;
+always @(posedge clk) begin
+    bl_m1 <= burst_len - 8'd1; bl_m2 <= burst_len - 8'd2;
+    if (state == S_IDLE) begin
+        bl_zero <= s_axi_awlen == 8'd0;
+        bl_ser  <= SERIALIZE_WRITE_BURSTS || (s_axi_awlen > MAX_NATIVE_WRITE_BURST_LEN);
+    end
+    bc_eq   <= beat_count == burst_len;
+    bc_last <= ((state == S_WR_BURST) && sdram_wr_data_next) ? (beat_count == bl_m2) : (beat_count == bl_m1);
+    wb_eq   <= wb_take ? (wbuf_wptr == bl_m1[3:0]) : (wbuf_wptr == burst_len[3:0]);
+end
+wire write_burst_serialized = bl_ser;
+wire bl_is_zero = bl_zero, bc_is_end = bc_eq, bc_is_last = bc_last, wb_is_end = wb_eq;
+`define SLV_ONE_BEAT  bl_is_zero
+`define SLV_ONE_BEAT0 bl_is_zero
+`define SLV_MORE_BEATS !bl_is_zero
+`define SLV_AT_END    bc_is_end
+`define SLV_NOT_AT_END !bc_is_end
+`define SLV_AT_LAST   bc_is_last
+`define SLV_FILLED    wb_is_end
+`define SLV_FILLED_P  wb_is_end
+`ifdef VERILATOR
+always @(posedge clk) if (!reset) begin
+    if (state != S_IDLE && state != S_RD_CMD && bl_zero != (burst_len == 8'd0)) $fatal(1, "MISMATCH bl_zero");
+    if ((state == S_WR_CMD || state == S_WR_BURST || state == S_WR_DON) && bl_ser != wr_serialized_now) $fatal(1, "MISMATCH bl_ser");
+    if (state == S_WR_DON && started && (wr_op_done_seen || own_wr_done) && bc_eq != (beat_count == burst_len)) $fatal(1, "MISMATCH bc_eq done");
+    if (state == S_WR_NEXT && s_axi_wvalid && s_axi_wready && bc_eq != (beat_count == burst_len)) $fatal(1, "MISMATCH bc_eq next");
+    if (state == S_WR_BURST && bc_last != (beat_count == burst_len - 8'd1)) $fatal(1, "MISMATCH bc_last");
+    if (wb_take && wb_eq != (wbuf_wptr == burst_len[3:0])) $fatal(1, "MISMATCH wb_eq");
+end
+`endif
+`else
+// Written out in place, to the letter: with named wires, or another width of a zero, the synthesis of os20 and os25
+// gives more logic and a layout that misses timing.
+`define SLV_ONE_BEAT  (burst_len == 8'd0)
+`define SLV_ONE_BEAT0 burst_len == 0         // even the width of this zero counts
+`define SLV_MORE_BEATS (burst_len != 8'd0)
+`define SLV_AT_END    (beat_count == burst_len)
+`define SLV_NOT_AT_END (beat_count != burst_len)
+`define SLV_AT_LAST   (beat_count == burst_len - 8'd1)
+`define SLV_FILLED    wbuf_wptr == burst_len[3:0]
+`define SLV_FILLED_P  (wbuf_wptr == burst_len[3:0])
+`endif
 wire idle_aw_serialized = SERIALIZE_WRITE_BURSTS ||
                           (s_axi_awlen > MAX_NATIVE_WRITE_BURST_LEN) ||
                           (!s_axi_wcont && (s_axi_awlen != 8'd0));
@@ -292,12 +388,12 @@ wire idle_aw_native = !idle_aw_serialized && (s_axi_awlen != 8'd0);
 //    the next burst's own pulls, so io_sdram's late capture of the last pulled
 //    beat stays valid.
 wire early_rel_cmd   = EARLY_WRITE_ACK && wcont_r && (state == S_WR_CMD) &&
-                       cmd_issued && sdram_accepted && (burst_len == 8'd0);
+                       cmd_issued && sdram_accepted && `SLV_ONE_BEAT;
 wire early_rel_burst = EARLY_WRITE_ACK && wcont_r && !wbuf_active &&
                        (state == S_WR_BURST) && started &&
                        !wr_op_done_seen && !own_wr_done &&
-                       (beat_count == burst_len - 8'd1) &&
-                       !s_axi_wready && !wready_given && !s_axi_wvalid &&
+                       `SLV_AT_LAST &&
+                       !s_axi_wready && !wready_given && !`W_OFFER &&
                        !sdram_wr_data_next;
 wire early_rel = early_rel_cmd || early_rel_burst;
 
@@ -307,12 +403,39 @@ wire idle_aw_buffered = !SERIALIZE_WRITE_BURSTS && !s_axi_wcont &&
                         (s_axi_awlen != 8'd0) &&
                         (s_axi_awlen <= MAX_NATIVE_WRITE_BURST_LEN);
 
+`ifdef INCLUDE_SDRAM_SHORT3
+always @(posedge clk) begin
+    if (state == S_IDLE) begin
+        addr_r <= s_axi_araddr; burst_len <= s_axi_arlen; read_left <= s_axi_arlen; wcont_r <= s_axi_wcont;
+    end else if (state == S_RD_CMD && cmd_issued && sdram_accepted) begin
+        addr_r <= addr_r + 32'd64; read_left <= read_left - 8'd16;
+    end else if (state == S_WR_DON && started && (wr_op_done_seen || own_wr_done))
+        addr_r <= addr_r + 32'd4;
+    if (state == S_IDLE) begin
+        sdram_addr         <= s_axi_araddr[25:2];
+        sdram_burst_len    <= s_axi_arlen > 8'd15 ? 4'd15 : s_axi_arlen[3:0];
+        sdram_burst_wr_len <= s_axi_arvalid ? {4{s_axi_araddr[0]}} : (idle_aw_serialized && (s_axi_awlen != 8'd0)) ? 4'd0 : s_axi_awlen[3:0];
+    end else begin
+        sdram_addr         <= addr_r[25:2];
+        sdram_burst_len    <= native_read_len;
+        sdram_burst_wr_len <= (state == S_RD_CMD) ? {4{addr_r[0]}} : (write_burst_serialized && `SLV_MORE_BEATS) ? 4'd0 : burst_len[3:0];
+    end
+    if (state == S_IDLE || state == S_WR_NATIVE_W0 || state == S_WR_NEXT || (state == S_WR_FILL && wbuf_wptr == 4'd0)) begin
+        sdram_wdata <= s_axi_wdata; sdram_wstrb <= s_axi_wstrb;
+    end
+    if (state == S_WR_NATIVE_W1 || (state == S_WR_FILL && wbuf_wptr == 4'd1) ||
+        (state == S_WR_BURST && !wbuf_active && (sdram_wr_data_next || !wready_given))) begin
+        next_wdata <= s_axi_wdata; next_wstrb <= s_axi_wstrb;
+    end
+end
+`endif
+
 always @(posedge clk or posedge reset) begin
     if (reset) begin
         state <= S_IDLE;
-        burst_len <= 0;
+        `SLV(burst_len) <= 0;
         beat_count <= 0;
-        addr_r <= 0;
+        `SLV(addr_r) <= 0;
         cmd_issued <= 0;
         started <= 0;
 
@@ -329,17 +452,20 @@ always @(posedge clk or posedge reset) begin
 
         sdram_rd <= 0;
         sdram_wr <= 0;
-        sdram_addr <= 0;
-        sdram_wdata <= 0;
-        sdram_wstrb <= 0;
-        sdram_burst_len <= 0;
-        sdram_burst_wr_len <= 0;
-        next_wdata <= 0;
-        next_wstrb <= 0;
+        `SLV(sdram_addr) <= 0;
+        `SLV(sdram_wdata) <= 0;
+        `SLV(sdram_wstrb) <= 0;
+        `SLV(sdram_burst_len) <= 0;
+        `SLV(sdram_burst_wr_len) <= 0;
+        `SLV(next_wdata) <= 0;
+        `SLV(next_wstrb) <= 0;
         active_next_wdata <= 0;
         active_next_wstrb <= 0;
         wready_given <= 0;
-        wcont_r <= 0;
+        `SLV(wcont_r) <= 0;
+`ifdef INCLUDE_WR_OVERLAP
+        w_last_taken <= 0;
+`endif
         wr_op_done_seen <= 0;
         wbuf_wptr <= 0;
         wbuf_rptr <= 0;
@@ -357,8 +483,8 @@ always @(posedge clk or posedge reset) begin
         s_axi_wready <= 0;
         sdram_rd <= 0;
         sdram_wr <= 0;
-        sdram_burst_len <= 0;
-        sdram_burst_wr_len <= 0;
+        `SLV(sdram_burst_len) <= 0;
+        `SLV(sdram_burst_wr_len) <= 0;
 
         // Consume the oldest queued response before accepting newer data.
         if (s_axi_rvalid && s_axi_rready) begin
@@ -387,6 +513,9 @@ always @(posedge clk or posedge reset) begin
         case (state)
 
         S_IDLE: begin
+`ifdef INCLUDE_SDRAM_SHORT3
+            beat_count <= 0;
+`endif
             cmd_issued <= 0;
             started <= 0;
             // Reads have priority over writes.  Accept a new AR as soon
@@ -406,26 +535,30 @@ always @(posedge clk or posedge reset) begin
             if (s_axi_arvalid && read_fifo_empty) begin
 `endif
                 s_axi_arready <= 1;
-                addr_r <= s_axi_araddr;
-                burst_len <= s_axi_arlen;
+                `SLV(addr_r) <= s_axi_araddr;
+                `SLV(burst_len) <= s_axi_arlen;
+`ifndef INCLUDE_SDRAM_SHORT3
                 beat_count <= 0;
+`endif
                 // Early command issue: if SDRAM idle, start read 1 cycle sooner
                 if (!sdram_busy) begin
                     sdram_rd <= 1;
-                    sdram_addr <= s_axi_araddr[25:2];
-                    sdram_burst_len <= s_axi_arlen > 8'd15 ? 4'd15 : s_axi_arlen[3:0];
+                    `SLV(sdram_addr) <= s_axi_araddr[25:2];
+                    `SLV(sdram_burst_len) <= s_axi_arlen > 8'd15 ? 4'd15 : s_axi_arlen[3:0];
 `ifdef INCLUDE_LINE_WRAP
-                    sdram_burst_wr_len <= {4{s_axi_araddr[0]}};  // read: wrap in the 16-word line
+                    `SLV(sdram_burst_wr_len) <= {4{s_axi_araddr[0]}};  // read: wrap in the 16-word line
 `endif
                     cmd_issued <= 1;
                 end
                 state <= S_RD_CMD;
             end else if (s_axi_awvalid && (!s_axi_bvalid || s_axi_bready)) begin
                 s_axi_awready <= 1;
-                addr_r <= s_axi_awaddr;
-                burst_len <= s_axi_awlen;
+                `SLV(addr_r) <= s_axi_awaddr;
+                `SLV(burst_len) <= s_axi_awlen;
+`ifndef INCLUDE_SDRAM_SHORT3
                 beat_count <= 0;
-                wcont_r <= s_axi_wcont;
+`endif
+                `SLV(wcont_r) <= s_axi_wcont;
                 if (idle_aw_buffered) begin
                     // CPU writeback-class burst: collect every W beat into
                     // the local FIFO before any SDRAM command is issued.
@@ -447,13 +580,13 @@ always @(posedge clk or posedge reset) begin
                     // single/serialized writes because the first data beat is
                     // held stable until the registered WREADY handshake lands.
                     s_axi_wready <= 1;
-                    sdram_wdata <= s_axi_wdata;
-                    sdram_wstrb <= s_axi_wstrb;
+                    `SLV(sdram_wdata) <= s_axi_wdata;
+                    `SLV(sdram_wstrb) <= s_axi_wstrb;
                     // Early command issue for writes too
                     if (!sdram_busy) begin
                         sdram_wr <= 1;
-                        sdram_addr <= s_axi_awaddr[25:2];
-                        sdram_burst_wr_len <= (idle_aw_serialized && (s_axi_awlen != 8'd0))
+                        `SLV(sdram_addr) <= s_axi_awaddr[25:2];
+                        `SLV(sdram_burst_wr_len) <= (idle_aw_serialized && (s_axi_awlen != 8'd0))
                                             ? 4'd0 : s_axi_awlen[3:0];
                         cmd_issued <= 1;
                     end
@@ -476,10 +609,10 @@ always @(posedge clk or posedge reset) begin
                 if (!sdram_busy && read_fifo_empty) begin
 `endif
                     sdram_rd <= 1;
-                    sdram_addr <= addr_r[25:2];
-                    sdram_burst_len <= native_read_len;
+                    `SLV(sdram_addr) <= addr_r[25:2];
+                    `SLV(sdram_burst_len) <= native_read_len;
 `ifdef INCLUDE_LINE_WRAP
-                    sdram_burst_wr_len <= {4{addr_r[0]}};
+                    `SLV(sdram_burst_wr_len) <= {4{addr_r[0]}};
 `endif
                     cmd_issued <= 1;
                     started <= 0;
@@ -491,10 +624,10 @@ always @(posedge clk or posedge reset) begin
 `else
                 sdram_rd <= 1;
 `endif
-                sdram_addr <= addr_r[25:2];
-                sdram_burst_len <= native_read_len;
+                `SLV(sdram_addr) <= addr_r[25:2];
+                `SLV(sdram_burst_len) <= native_read_len;
 `ifdef INCLUDE_LINE_WRAP
-                sdram_burst_wr_len <= {4{addr_r[0]}};
+                `SLV(sdram_burst_wr_len) <= {4{addr_r[0]}};
 `endif
                 if (sdram_accepted) begin
 `ifdef INCLUDE_SDRAM_OVERLAP
@@ -502,7 +635,7 @@ always @(posedge clk or posedge reset) begin
                     if (read_remaining > 8'd15) begin
                         // Next native burst of a long AXI read.
                         beat_count <= beat_count + 8'd16;
-                        addr_r <= addr_r + 32'd64;
+                        `SLV(addr_r) <= addr_r + 32'd64;
                     end else
                         state <= S_IDLE;
 `else
@@ -530,7 +663,7 @@ always @(posedge clk or posedge reset) begin
                 end else if (beat_count[3:0] == 4'd15) begin
                     // AXI permits 256 beats; io_sdram accepts at most 16.
                     // Keep the AXI transaction open across native bursts.
-                    addr_r <= addr_r + 32'd64;
+                    `SLV(addr_r) <= addr_r + 32'd64;
                     cmd_issued <= 0;
                     started <= 0;
                     state <= S_RD_CMD;
@@ -547,8 +680,8 @@ always @(posedge clk or posedge reset) begin
             if (!cmd_issued) begin
                 if (!sdram_busy) begin
                     sdram_wr <= 1;
-                    sdram_addr <= addr_r[25:2];
-                    sdram_burst_wr_len <= (write_burst_serialized && (burst_len != 8'd0))
+                    `SLV(sdram_addr) <= addr_r[25:2];
+                    `SLV(sdram_burst_wr_len) <= (write_burst_serialized && `SLV_MORE_BEATS)
                                         ? 4'd0 : burst_len[3:0];
                     cmd_issued <= 1;
                     started <= 0;
@@ -559,8 +692,8 @@ always @(posedge clk or posedge reset) begin
 `else
                 sdram_wr <= 1;
 `endif
-                sdram_addr <= addr_r[25:2];
-                sdram_burst_wr_len <= (write_burst_serialized && (burst_len != 8'd0))
+                `SLV(sdram_addr) <= addr_r[25:2];
+                `SLV(sdram_burst_wr_len) <= (write_burst_serialized && `SLV_MORE_BEATS)
                                     ? 4'd0 : burst_len[3:0];
                 if (early_rel_cmd) begin
                     // EARLY_WRITE_ACK single word: release now; the commit
@@ -581,7 +714,7 @@ always @(posedge clk or posedge reset) begin
                     // 1-cycle pulse from io_sdram tied to ST_WRITE_4→ST_IDLE
                     // for THIS write — robust against back-to-back ops.
                     wr_op_done_seen <= 0;
-                    if (burst_len == 0 || write_burst_serialized)
+                    if (`SLV_ONE_BEAT0 || write_burst_serialized)
                         state <= S_WR_DON;   // Single/serialized word: wait for done pulse
                     else begin
                         // Beat 1 went out as the command-time preload
@@ -645,21 +778,27 @@ always @(posedge clk or posedge reset) begin
                     if (wready_given) begin
                         active_next_wdata <= next_wdata;
                         active_next_wstrb <= next_wstrb;
-                        sdram_wdata  <= next_wdata;
-                        sdram_wstrb  <= next_wstrb;
-                        if (s_axi_wvalid) begin
-                            next_wdata   <= s_axi_wdata;
-                            next_wstrb   <= s_axi_wstrb;
+                        `SLV(sdram_wdata)  <= next_wdata;
+                        `SLV(sdram_wstrb)  <= next_wstrb;
+                        if (`W_OFFER) begin
+`ifdef INCLUDE_WR_OVERLAP
+                            w_last_taken <= s_axi_wlast;
+`endif
+                            `SLV(next_wdata)   <= s_axi_wdata;
+                            `SLV(next_wstrb)   <= s_axi_wstrb;
                             wready_given <= 1'b1;
                             s_axi_wready <= 1'b1;
                         end else begin
                             wready_given <= 1'b0;
                         end
-                    end else if (s_axi_wvalid) begin
+                    end else if (`W_OFFER) begin
+`ifdef INCLUDE_WR_OVERLAP
+                        w_last_taken <= s_axi_wlast;
+`endif
                         active_next_wdata <= s_axi_wdata;
                         active_next_wstrb <= s_axi_wstrb;
-                        sdram_wdata  <= s_axi_wdata;
-                        sdram_wstrb  <= s_axi_wstrb;
+                        `SLV(sdram_wdata)  <= s_axi_wdata;
+                        `SLV(sdram_wstrb)  <= s_axi_wstrb;
                         s_axi_wready <= 1'b1;
                     end
                     /* else: genuine underrun — no pre-staged beat ready.
@@ -667,11 +806,14 @@ always @(posedge clk or posedge reset) begin
                      * would write stale.  Should be unreachable in
                      * practice with 1 beat of buffering versus the
                      * ~3-cycle pull→capture window. */
-                end else if (s_axi_wvalid && !wready_given) begin
+                end else if (`W_OFFER && !wready_given) begin
+`ifdef INCLUDE_WR_OVERLAP
+                    w_last_taken <= s_axi_wlast;
+`endif
                     /* Pre-stage: capture W beat into next_wdata the cycle it
                      * arrives, decoupled from io_sdram's pull rate. */
-                    next_wdata   <= s_axi_wdata;
-                    next_wstrb   <= s_axi_wstrb;
+                    `SLV(next_wdata)   <= s_axi_wdata;
+                    `SLV(next_wstrb)   <= s_axi_wstrb;
                     wready_given <= 1'b1;
                     s_axi_wready <= 1'b1;
                 end
@@ -693,12 +835,12 @@ always @(posedge clk or posedge reset) begin
                 cmd_issued <= 0;
                 started <= 0;
                 wr_op_done_seen <= 0;
-                if (write_burst_serialized && (beat_count != burst_len)) begin
+                if (write_burst_serialized && `SLV_NOT_AT_END) begin
                     // AXI burst accepted as one transaction, executed as
                     // independent io_sdram word writes.  Hold B until the
                     // final beat commits.
                     beat_count <= beat_count + 8'd1;
-                    addr_r <= addr_r + 32'd4;
+                    `SLV(addr_r) <= addr_r + 32'd4;
                     cmd_issued <= 0;
                     started <= 0;
                     wr_op_done_seen <= 0;
@@ -726,8 +868,8 @@ always @(posedge clk or posedge reset) begin
                     s_axi_bresp  <= 2'b10;  // SLVERR
                     state <= S_IDLE;
                 end else begin
-                    sdram_wdata <= s_axi_wdata;
-                    sdram_wstrb <= s_axi_wstrb;
+                    `SLV(sdram_wdata) <= s_axi_wdata;
+                    `SLV(sdram_wstrb) <= s_axi_wstrb;
                     state <= S_WR_NATIVE_W1;
                 end
             end
@@ -748,8 +890,11 @@ always @(posedge clk or posedge reset) begin
                     wlast_err_count <= wlast_err_count + 8'd1;
                     state <= S_WR_RESYNC;
                 end else begin
-                    next_wdata <= s_axi_wdata;
-                    next_wstrb <= s_axi_wstrb;
+`ifdef INCLUDE_WR_OVERLAP
+                    w_last_taken <= s_axi_wlast;
+`endif
+                    `SLV(next_wdata) <= s_axi_wdata;
+                    `SLV(next_wstrb) <= s_axi_wstrb;
                     state <= S_WR_CMD;
                 end
             end else begin
@@ -770,7 +915,7 @@ always @(posedge clk or posedge reset) begin
             if (s_axi_wvalid && s_axi_wready) begin
                 /* wbuf write itself happens in the dedicated SDP write
                  * block above (memory-inference structure). */
-                if ((wbuf_wptr == burst_len[3:0]) != s_axi_wlast) begin
+                if (`SLV_FILLED_P != s_axi_wlast) begin
                     // AW/W desync: the beat count and WLAST disagree, so the
                     // W stream is skewed (a replayed or lost beat upstream).
                     // Committing it would land this line shifted and every
@@ -791,15 +936,15 @@ always @(posedge clk or posedge reset) begin
                     end
                 end else begin
                     if (wbuf_wptr == 4'd0) begin
-                        sdram_wdata <= s_axi_wdata;
-                        sdram_wstrb <= s_axi_wstrb;
+                        `SLV(sdram_wdata) <= s_axi_wdata;
+                        `SLV(sdram_wstrb) <= s_axi_wstrb;
                     end
                     if (wbuf_wptr == 4'd1) begin
-                        next_wdata <= s_axi_wdata;
-                        next_wstrb <= s_axi_wstrb;
+                        `SLV(next_wdata) <= s_axi_wdata;
+                        `SLV(next_wstrb) <= s_axi_wstrb;
                     end
                     wbuf_wptr <= wbuf_wptr + 4'd1;
-                    if (wbuf_wptr == burst_len[3:0]) begin
+                    if (`SLV_FILLED) begin
                         // Final beat buffered — issue one native burst.  Beats 0
                         // and 1 ride the command itself (sdram_wdata + preload);
                         // the first continuation pull fetches beat 2.
@@ -841,7 +986,7 @@ always @(posedge clk or posedge reset) begin
             // corruption.  Cross-check WLAST against the serialized beat
             // counter for the same containment as S_WR_FILL.
             if (s_axi_wvalid && s_axi_wready) begin
-                if ((beat_count == burst_len) != s_axi_wlast) begin
+                if (`SLV_AT_END != s_axi_wlast) begin
                     wlast_err_count <= wlast_err_count + 8'd1;
                     if (s_axi_wlast) begin
                         s_axi_bvalid <= 1'b1;
@@ -851,8 +996,8 @@ always @(posedge clk or posedge reset) begin
                         state <= S_WR_RESYNC;
                     end
                 end else begin
-                    sdram_wdata <= s_axi_wdata;
-                    sdram_wstrb <= s_axi_wstrb;
+                    `SLV(sdram_wdata) <= s_axi_wdata;
+                    `SLV(sdram_wstrb) <= s_axi_wstrb;
                     state <= S_WR_CMD;
                 end
             end else begin

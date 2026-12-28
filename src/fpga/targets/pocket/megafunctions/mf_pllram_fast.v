@@ -21,9 +21,14 @@ module mf_pllram_fast #(
     output wire outclk_0,
     output wire outclk_1,
     output wire outclk_2,
+`ifdef SDRAM_FRAME_CLK
+    output wire outclk_3,
+`endif
     output wire locked
 );
+`ifndef SDRAM_FRAME_CLK
     wire unused_outclk3;
+`endif
     wire unused_outclk4;
 
     // "<n> ps" as a Verilog string value (same bits as the literal).
@@ -41,12 +46,17 @@ module mf_pllram_fast #(
         end
     endfunction
     localparam [8*10-1:0] PHASE1 = ps_string(PHASE_PS);
+`ifdef SDRAM_FRAME_CLK
+    localparam FAST_FREQ = (MHZ == 166) ? "166.127500 MHz" : (MHZ == 160) ? "160.000000 MHz" : (MHZ == 158) ? "158.333333 MHz" : "152.000000 MHz";
+    localparam FRAME_FREQ = (MHZ == 166) ? "23.732500 MHz" : (MHZ == 160) ? "20.000000 MHz" : (MHZ == 158) ? "31.666666 MHz" : "19.000000 MHz";
+`else
     localparam FAST_FREQ = (MHZ == 166) ? "166.666666 MHz" :
                            (MHZ == 150) ? "150.000000 MHz" :
 `ifdef INCLUDE_SDRAM_RATIO
                            (MHZ == 142) ? "142.500000 MHz" :
 `endif
                                           "133.333333 MHz";
+`endif
 
     altera_pll #(
         .fractional_vco_multiplier("true"),
@@ -60,13 +70,17 @@ module mf_pllram_fast #(
         .phase_shift1(PHASE1),
         .duty_cycle1(50),
 `ifdef INCLUDE_SDRAM_RATIO
-        .output_clock_frequency2((MHZ == 142) ? "95.000000 MHz" : "100.000000 MHz"),
+        .output_clock_frequency2((MHZ == 166) ? "94.930000 MHz" : (MHZ == 142 || MHZ == 152 || MHZ == 158) ? "95.000000 MHz" : "100.000000 MHz"),
 `else
         .output_clock_frequency2("100.000000 MHz"),
 `endif
         .phase_shift2("0 ps"),
         .duty_cycle2(50),
+`ifdef SDRAM_FRAME_CLK
+        .output_clock_frequency3(FRAME_FREQ),
+`else
         .output_clock_frequency3("0 MHz"),
+`endif
         .phase_shift3("0 ps"),
         .duty_cycle3(50),
         .output_clock_frequency4("0 MHz"),
@@ -76,7 +90,7 @@ module mf_pllram_fast #(
         .pll_subtype("General")
     ) altera_pll_i (
         .rst    (rst),
-        .outclk ({unused_outclk4, unused_outclk3, outclk_2, outclk_1, outclk_0}),
+        .outclk ({unused_outclk4, `ifdef SDRAM_FRAME_CLK outclk_3 `else unused_outclk3 `endif , outclk_2, outclk_1, outclk_0}),
         .locked (locked),
         .fboutclk (),
         .fbclk  (1'b0),
