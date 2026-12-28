@@ -1422,7 +1422,7 @@ gpu_tex_cache #(
 //     `dma_bus_idle`, an in-flight tex burst MUST keep receiving its
 //     R-beats — masking them would leave the cache deadlocked in
 //     S_FILL_DATA after DMA's burst eventually starts.
-wire blend_owns_m0  = zw_fill_busy || (fbss == FBSS_ZTEST_R_WAIT)
+wire blend_owns_m0  = zw_fill_busy || cbw_fill_busy || (fbss == FBSS_ZTEST_R_WAIT)
                    || (fbss == FBSS_BLEND_R_WAIT)
                    || (fbss == FBSS_CB_FILLR);
 wire dma_owns_ar    = (dma_state == DMA_S_AR)
@@ -5437,7 +5437,7 @@ reg [15:0] cb_dst_r;
 `ifdef INCLUDE_HLP_FRAGMENT
 `ifdef INCLUDE_HLP_BLEND_REGISTERS
 // Half-Life: retain independent DSP result registers for hits and misses.
-reg hlp_sum_slow;
+reg hlp_sum_slow, hlp_pre_ok;
 `ifdef INCLUDE_BLEND_AHEAD
 // A pixel whose destination was found while it waited in p2b brings its products along.
 reg [15:0] hlp_fast_sum_r, hlp_slow_sum_r;
@@ -5605,21 +5605,44 @@ reg                    z_acc_took;       // the accumulator was loaded from the 
 // cycles/pixel after the first.  Reachability-pruned without
 // INCLUDE_DIRECT_COLOR: sp_blend is constant 0, the fill state is
 // unreachable, cbw_valid stays 0 and the window sweeps.
+localparam CBW_MAX = 2;                         // index bits kept
 localparam CBW_WORDS = (GPU_CB_READ_WINDOW >= 4) ? 4
                      : (GPU_CB_READ_WINDOW >= 2) ? 2 : 1;
 localparam CBW_LG    = (CBW_WORDS == 4) ? 2 : (CBW_WORDS == 2) ? 1 : 0;
 localparam CBW_LOW   = 2 + CBW_LG;              // byte-addr line shift (4/3/2)
-localparam [1:0] CBW_ARLEN = CBW_WORDS - 1;     // fill burst arlen (3/1/0)
-reg [3:0]                    cbw_valid;          // upper bits const-0 below 4 words
-reg [GPU_ADDR_W-1-CBW_LOW:0] cbw_base;
+localparam [CBW_MAX-1:0] CBW_ARLEN = CBW_WORDS - 1;     // fill burst arlen (3/1/0)
+`ifdef INCLUDE_BLEND_READAHEAD
+reg [(2<<CBW_MAX)-1:0]       cbw_valid;
+`else
+reg [(1<<CBW_MAX)-1:0]       cbw_valid;
+`endif
+`ifdef INCLUDE_BLEND_READAHEAD
+localparam CBS = 1;                 // two windows: one more index bit
+`else
+localparam CBS = 0;
+`endif
+reg [GPU_ADDR_W-1-CBW_LOW:0] cbw_base, cbw_base1;
+reg                          cbw_fill_sel = 1'b0;      // the window filled last
+reg                          cbq_pend = 1'b0;          // a line wanted ahead
+reg [GPU_ADDR_W-1-CBW_LOW:0] cbq_line, cbq_seen;
+reg                          cbq_go, cbq_new, cbq_age;
+reg                          cbw_new;
+`ifdef INCLUDE_BLEND_READAHEAD
+(* ramstyle = "MLAB, no_rw_check" *) reg [31:0] cbw_word [0:(1<<(CBW_MAX+CBS))-1];   // written below, never read in the clock after the write of the same word
+`else
 `ifdef INCLUDE_LEAN_QUEUES
 // A fill ends with FBSS_CB_RESOLVE and FBSS_IDLE before the next look, so no
 // word is used in the clock after its write.
-(* ramstyle = "no_rw_check" *) reg [31:0] cbw_word [0:3];     // entries >= CBW_WORDS sweep
+(* ramstyle = "no_rw_check" *) reg [31:0] cbw_word [0:(1<<(CBW_MAX+CBS))-1];     // entries >= CBW_WORDS sweep
 `else
-reg [31:0]                   cbw_word [0:3];     // entries >= CBW_WORDS sweep
+reg [31:0]                   cbw_word [0:(1<<(CBW_MAX+CBS))-1];     // entries >= CBW_WORDS sweep
 `endif
-reg [1:0]                    cbw_fill_beat;
+`endif
+reg [CBW_MAX-1:0]            cbw_fill_beat;
+reg                          cbw_fill_busy;      // INCLUDE_BLEND_RESTART: words are still coming
+reg [(1<<CBW_MAX)-1:0]       cbw_fill_killed;
+wire [CBW_MAX+CBS-1:0]       cbw_fill_at = (CBS == 1) ? {cbw_fill_sel, cbw_fill_beat} : cbw_fill_beat;
+reg [CBW_MAX+CBS-1:0]        cbw_wr_idx;
 reg                          cbw_snoop_pending;
 wire [7:0]  blend_lut_src_byte = fb_lane_read(blend_group_src_data, blend_lane_iter);
 wire [7:0]  blend_lut_fb_byte  = fb_lane_read(blend_result_word, blend_lane_iter);
@@ -6406,15 +6429,36 @@ function [RP_BITS-1:0] rp_hash(input [GPU_ADDR_W-1:0] a);
     end
 endfunction
 reg [(1<<RP_BITS)-1:0] rp_map;
+`ifdef INCLUDE_BLEND_READAHEAD
+wire [RP_BITS-1:0] cbq_h = rp_hash({cbq_line, {CBW_LOW{1'b0}}}), cbq_h2 = cbq_h;
+reg cbq_free, cbq_old, cbq_have, cbq_busy;
+always @(posedge clk) begin
+    cbq_free <= rp_none || !(rp_map[cbq_h] || rp_map[cbq_h2] || fbwq_req_valid || fbwq_stage_valid);
+    cbq_old  <= cbq_pend;                                               // the compares below belong to this line
+    cbq_have <= cbw_base == cbq_line || cbw_base1 == cbq_line;
+    cbq_busy <= cbw_fill_sel ? cbw_p3_c0 : cbw_p3_c1;                   // p3 was in the window to be replaced: a hint
+end
+wire cbq_clear = !z_flush_valid && !z_src_pending_valid && !wc_busy && !fbwq_req_valid && !fbwq_stage_valid && cbq_free;
+`endif
 wire rp_none = !fbwq_req_valid && !fbwq_stage_valid && fbwq_empty && !m_wr_awvalid;
 always @(posedge clk) begin
     if (!reset_n || soft_reset || rp_none) rp_map <= 0;
     else if (fbwq_req_valid) rp_map[rp_hash(fbwq_req_addr)] <= 1'b1;
 end
+`ifdef INCLUDE_BLEND_PASS
+// The colour read of a blend passes writes to other lines too. Both 16-byte lines of an 8-word window count: they differ in hash bit 0.
+wire [RP_BITS-1:0] rp_read = rp_hash(fbss == FBSS_CB_REQ ? p3_fb_addr : p3_z_addr);
+wire rp_pass = (fbss == FBSS_IDLE) || (fbss == FBSS_CB_REQ);
+wire [RP_BITS-1:0] rp_read2 = rp_read;
+wire [RP_BITS-1:0] rp_new = rp_hash(fbwq_req_addr);
+wire rp_conflict = rp_map[rp_read] || rp_map[rp_read2] || (fbwq_req_valid && (rp_new == rp_read || rp_new == rp_read2));
+`else
+wire rp_pass = (fbss == FBSS_IDLE);
 wire [RP_BITS-1:0] rp_read = rp_hash(p3_z_addr);
 wire rp_conflict = rp_map[rp_read] || (fbwq_req_valid && rp_hash(fbwq_req_addr) == rp_read);
+`endif
 wire fb_read_barrier_clear = !z_flush_valid && !z_src_pending_valid && !wc_busy
-                           && (rp_none || (fbss == FBSS_IDLE && !rp_conflict));
+                           && (rp_none || (rp_pass && !rp_conflict));
 `else
 wire fb_read_barrier_clear = fb_write_drain_complete;
 `endif
@@ -6455,8 +6499,22 @@ wire [31:0] cb_lane_data_w = p3_fb_addr[1] ? {cb_mixed_w, 16'b0}
                                            : {16'b0, cb_mixed_w};
 // Word index inside the blend window for p3 (the MISS-path pixel parked in
 // p3 during CB_FILLR) / the snooped push (constant 0 with a 1-word window).
-wire [1:0]  cbw_p3_idx     = (CBW_LG == 2) ? p3_fb_addr[3:2]
-                           : (CBW_LG == 1) ? {1'b0, p3_fb_addr[2]} : 2'd0;
+wire cbw_p3_c0 = cbw_base  == p3_fb_addr[GPU_ADDR_W-1:CBW_LOW];
+wire cbw_p3_c1 = (CBS == 1) && cbw_base1 == p3_fb_addr[GPU_ADDR_W-1:CBW_LOW];
+`ifdef INCLUDE_BLEND_READAHEAD
+reg cbw_p3_r0, cbw_p3_r1;
+always @(posedge clk) begin cbw_p3_r0 <= cbw_p3_c0; cbw_p3_r1 <= cbw_p3_c1; end
+wire cbw_p3_idx_m1 = cbw_p3_r1;
+wire cbw_p3_idx_m  = cbw_p3_r0 || cbw_p3_r1;
+`ifdef VERILATOR
+always @(posedge clk) if (reset_n && !soft_reset && fbss == FBSS_CB_REQ && {cbw_p3_r0, cbw_p3_r1} != {cbw_p3_c0, cbw_p3_c1}) $fatal(1, "MISMATCH p3 window compare");
+`endif
+`else
+wire cbw_p3_idx_m1 = cbw_p3_c1;
+wire cbw_p3_idx_m = cbw_p3_c0 || cbw_p3_c1;
+`endif
+wire [CBW_MAX-1:0] cbw_p3_idx_l = (CBW_LG == 0) ? {CBW_MAX{1'b0}} : p3_fb_addr[CBW_MAX+1:2] & CBW_ARLEN;
+wire [CBW_MAX+CBS-1:0] cbw_p3_idx = (CBS == 1) ? {cbw_p3_idx_m1, cbw_p3_idx_l} : cbw_p3_idx_l;
 // ---- The blend fold: dst probe at p2b (mirrors the p2b z-test fold) ----
 // A blend pixel's dst halfword is resolved while it sits in p2b, from
 // registered state only, through THREE coherency overlays (freshest wins):
@@ -6487,8 +6545,7 @@ wire [1:0]  cbw_p3_idx     = (CBW_LG == 2) ? p3_fb_addr[3:2]
 wire cbw_p2_hit_w = 1'b0;
 wire [15:0] cbw_p2_dst_w = 16'd0;
 `else
-wire [1:0]  cbw_p2_idx     = (CBW_LG == 2) ? p2_fb_addr[3:2]
-                           : (CBW_LG == 1) ? {1'b0, p2_fb_addr[2]} : 2'd0;
+wire [CBW_MAX-1:0]  cbw_p2_idx     = (CBW_LG == 0) ? {CBW_MAX{1'b0}} : p2_fb_addr[CBW_MAX+1:2] & CBW_ARLEN;
 wire [GPU_ADDR_W-1:0] p2_fb_word_addr_w
                            = p2_fb_addr & {{(GPU_ADDR_W-2){1'b1}}, 2'b00};
 wire [GPU_ADDR_W-1:0] p2b_fb_word_addr_w
@@ -6526,13 +6583,21 @@ assign cbw_p2_dst_w[15:8] = (cbw_p2_acc_same_w && cbw_p2_acc_half_mask[1])
 `ifdef INCLUDE_SHORT_PATHS2
 // FBSS_CB_REQ is the only user; p3 and the window base are stable from the
 // cycle before it, so the compare comes from a register.
+`ifdef INCLUDE_BLEND_READAHEAD
+wire cbw_p3_same_r = cbw_p3_idx_m;
+`else
 reg  cbw_p3_same_r;
 always @(posedge clk) cbw_p3_same_r <= (cbw_base == p3_fb_addr[GPU_ADDR_W-1:CBW_LOW]);
+`endif
 wire cbw_p3_hit_w = (CBW_WORDS > 1) && cbw_valid[cbw_p3_idx]
-                 && cbw_p3_same_r && !cbw_snoop_pending;
+                 && cbw_p3_same_r && !cbw_snoop_pending
+`ifdef INCLUDE_BLEND_RESTART
+                 && !(cbw_wr_last && cbw_wr_idx == cbw_p3_idx)
+`endif
+                 ;
 `ifdef VERILATOR
 always @(posedge clk) if (reset_n && !soft_reset && fbss == FBSS_CB_REQ
-                          && cbw_p3_same_r != (cbw_base == p3_fb_addr[GPU_ADDR_W-1:CBW_LOW]))
+                          && cbw_p3_same_r != cbw_p3_idx_m)
     $fatal(1, "MISMATCH cbw_p3_same_r");
 `endif
 `else
@@ -6552,8 +6617,8 @@ wire [31:0] cbw_p3_word_w = cbw_word[cbw_p3_idx];
 `ifdef VERILATOR
 reg cbw_wr_prev;
 always @(posedge clk) begin
-    cbw_wr_prev <= (fbss == FBSS_CB_FILLR) && blend_rvalid;
-    if (reset_n && !soft_reset && cbw_wr_prev && fbss == FBSS_CB_REQ) $fatal(1, "MISMATCH cbw_word read after write");
+    cbw_wr_prev <= (fbss == FBSS_CB_FILLR || cbw_fill_busy) && blend_rvalid;
+    if (reset_n && !soft_reset && cbw_wr_prev && fbss == FBSS_CB_REQ && cbw_p3_hit_w && cbw_wr_idx == cbw_p3_idx) $fatal(1, "MISMATCH cbw_word read after write");
 end
 `endif
 `endif
@@ -6581,8 +6646,18 @@ wire [15:0] cbw_p3_latest_half_w = p3_fb_addr[1] ? cbw_p3_latest_w[31:16]
 // in p3 has not reached the accumulator: then there is no hit, and the pixel takes the way through CB_REQ. All other older
 // pixels are in the accumulator or were pushed, and a push invalidates the window's word (the clock of the snoop is blocked).
 reg  cbw_wr_last;      // the window memory was written at the last edge: not read in the clock after it
-always @(posedge clk) cbw_wr_last <= (fbss == FBSS_CB_FILLR) && blend_rvalid;
-wire [1:0]  ba_idx  = (CBW_LG == 2) ? p2b_fb_addr[3:2] : (CBW_LG == 1) ? {1'b0, p2b_fb_addr[2]} : 2'd0;
+`ifdef INCLUDE_BLEND_RESTART
+always @(posedge clk) begin cbw_wr_last <= cbw_fill_busy && blend_rvalid; cbw_wr_idx <= cbw_fill_at; end
+`ifdef INCLUDE_BLEND_READAHEAD
+always @(posedge clk) if (cbw_fill_busy && blend_rvalid) cbw_word[cbw_fill_at] <= blend_rdata;
+`endif
+`else
+always @(posedge clk) begin cbw_wr_last <= (fbss == FBSS_CB_FILLR) && blend_rvalid; cbw_wr_idx <= cbw_fill_at; end
+`endif
+wire ba_idx_m1 = (CBS == 1) && cbw_base1 == p2b_fb_addr[GPU_ADDR_W-1:CBW_LOW];
+wire ba_idx_m = ba_idx_m1 || cbw_base == p2b_fb_addr[GPU_ADDR_W-1:CBW_LOW];
+wire [CBW_MAX-1:0] ba_idx_l = (CBW_LG == 0) ? {CBW_MAX{1'b0}} : p2b_fb_addr[CBW_MAX+1:2] & CBW_ARLEN;
+wire [CBW_MAX+CBS-1:0] ba_idx = (CBS == 1) ? {ba_idx_m1, ba_idx_l} : ba_idx_l;
 wire [31:0] ba_word = cbw_word[ba_idx];
 wire        ba_acc  = fb_acc_valid && p2b_is_acc_w;
 wire [15:0] ba_win_half  = p2b_fb_addr[1] ? ba_word[31:16] : ba_word[15:0];
@@ -6590,10 +6665,35 @@ wire [15:0] ba_acc_half  = p2b_fb_addr[1] ? fb_acc_data[31:16] : fb_acc_data[15:
 wire [1:0]  ba_acc_mask  = p2b_fb_addr[1] ? fb_acc_mask[3:2] : fb_acc_mask[1:0];
 wire [15:0] ba_dst = {(ba_acc && ba_acc_mask[1]) ? ba_acc_half[15:8] : ba_win_half[15:8],
                       (ba_acc && ba_acc_mask[0]) ? ba_acc_half[7:0]  : ba_win_half[7:0]};
-wire ba_in_window = (CBW_WORDS > 1) && cbw_valid[ba_idx] && (cbw_base == p2b_fb_addr[GPU_ADDR_W-1:CBW_LOW])
-                 && !cbw_snoop_pending && !cbw_wr_last;
+wire ba_in_window = (CBW_WORDS > 1) && cbw_valid[ba_idx] && ba_idx_m
+                 && !cbw_snoop_pending && !(cbw_wr_last && cbw_wr_idx == ba_idx);
 wire ba_hit = (ba_in_window || (ba_acc && (&ba_acc_mask)))
            && !(p3_valid && p2b_is_p3_w && p2b_fb_addr[1] == p3_fb_addr[1]);
+`endif
+`ifdef INCLUDE_BLEND_EARLY
+// The same look for the pixel in p2h3, taken when the pipe moves. Older pixels for the same halfword may still be in p2b and p3:
+// then there is no hit. Everything older than those is in the accumulator, or was pushed and is snooped.
+wire [GPU_ADDR_W-1:0] be_addr =
+`ifdef INCLUDE_PIPE_LEAN
+    place_fb_addr;
+`else
+    p2h3_fb_addr;
+`endif
+wire be_idx_m1 = (CBS == 1) && cbw_base1 == be_addr[GPU_ADDR_W-1:CBW_LOW];
+wire be_idx_m = be_idx_m1 || cbw_base == be_addr[GPU_ADDR_W-1:CBW_LOW];
+wire [CBW_MAX-1:0] be_idx_l = (CBW_LG == 0) ? {CBW_MAX{1'b0}} : be_addr[CBW_MAX+1:2] & CBW_ARLEN;
+wire [CBW_MAX+CBS-1:0] be_idx = (CBS == 1) ? {be_idx_m1, be_idx_l} : be_idx_l;
+wire [31:0] be_word = cbw_word[be_idx];
+wire        be_acc  = fb_acc_valid && (fb_acc_addr[GPU_ADDR_W-1:2] == be_addr[GPU_ADDR_W-1:2]);
+wire [15:0] be_win_half = be_addr[1] ? be_word[31:16] : be_word[15:0];
+wire [15:0] be_acc_half = be_addr[1] ? fb_acc_data[31:16] : fb_acc_data[15:0];
+wire [1:0]  be_acc_mask = be_addr[1] ? fb_acc_mask[3:2] : fb_acc_mask[1:0];
+wire [15:0] be_dst = {(be_acc && be_acc_mask[1]) ? be_acc_half[15:8] : be_win_half[15:8],
+                      (be_acc && be_acc_mask[0]) ? be_acc_half[7:0]  : be_win_half[7:0]};
+wire be_hit = (((CBW_WORDS > 1) && cbw_valid[be_idx] && be_idx_m && !cbw_snoop_pending && !(cbw_wr_last && cbw_wr_idx == be_idx))
+               || (be_acc && (&be_acc_mask)))
+           && !(p2b_valid && p2b_fb_addr[GPU_ADDR_W-1:1] == be_addr[GPU_ADDR_W-1:1])
+           && !(p3_valid && p3_fb_addr[GPU_ADDR_W-1:1] == be_addr[GPU_ADDR_W-1:1]);
 `endif
 // A commit "lands" this cycle for staleness purposes whenever the IDLE arm
 // can merge/load p3's lanes.  Queue-gated cross-word commits that PARK
@@ -6813,7 +6913,19 @@ always @(posedge clk) begin
 end
 wire [GPU_ADDR_W-1:0] place_fb_addr, place_z_addr;
 wire [15:0] place_z_value;
+`ifdef INCLUDE_TIMING_158
+// The look for the pixel under a see-through one starts from this address, and a block RAM is slow to give it: the address has its own copy
+// in MLABs and comes from ordinary registers. Both entries that can be next are read, the pipe's late stop only chooses between them.
+(* ramstyle = "MLAB, no_rw_check" *) reg [GPU_ADDR_W-1:0] place_fb_a [0:31], place_fb_b [0:31];
+reg [GPU_ADDR_W-1:0] place_fb_q;
+wire [4:0] place_rd1 = place_rd + 5'd1;
+always @(posedge clk)
+    place_fb_q <= (`GPU_PIX_STATE == S_FRAG_PIPE && !fp_pipe_stall && p2h3_valid) ? place_fb_b[place_rd1] : place_fb_a[place_rd];
+assign {place_z_addr, place_z_value} = place_q[GPU_ADDR_W+15:0];
+assign place_fb_addr = place_fb_q;
+`else
 assign {place_fb_addr, place_z_addr, place_z_value} = place_q;
+`endif
 `define P2H3_Z_ADDR place_z_addr
 `else
 `define P2H3_Z_ADDR p2h3_z_addr
@@ -7817,6 +7929,9 @@ wire [20:0] dith_s_sum = {sp_s[31:11]} + (tex_dither_on ? {{15{dither_s[5]}}, di
 wire [20:0] dith_t_sum = {sp_t[31:11]} + (tex_dither_on ? {{15{dither_t[5]}}, dither_t} : 21'd0);
 `define TEX_S_INT dith_s_sum[20:5]
 `define TEX_T_INT dith_t_sum[20:5]
+`else
+`define TEX_S_INT sp_s[31:16]
+`define TEX_T_INT sp_t[31:16]
 `endif
 pocket_row_flow #(.ADDR_W(GPU_ADDR_W)) row_flow (
     .clk(clk),
@@ -8111,7 +8226,7 @@ task finish_fragment_stream_after_flush;
 `ifdef INCLUDE_TRI_AHEAD
         // For S_DECODE, which may be ahead: the read windows end here.
         zw_valid  <= 4'b0;
-        cbw_valid <= 4'b0;
+        cbw_valid <= 0;
 `endif
         if (spanprod_active)
             spanprod_active <= 1'b0;
@@ -8124,7 +8239,7 @@ assign flow_tail_empty = !stream_pending && !p0a_valid && !p0_valid && !p1_valid
 `ifdef INCLUDE_HLP_FRAGMENT
                       && !p2h1_valid && !p2h2_valid && !p2h3_valid
 `endif
-                      && !p2b_valid && !p3_valid && fbss == FBSS_IDLE && !zw_fill_busy && !blend_group_active;
+                      && !p2b_valid && !p3_valid && fbss == FBSS_IDLE && !zw_fill_busy && !cbw_fill_busy && !blend_group_active;
 `endif
 
 // ================================================================
@@ -8391,10 +8506,10 @@ always @(posedge clk) begin : main_fsm
 `ifdef INCLUDE_Z_TURN
         zw_snoop_block <= 1'b0; z_acc_took <= 1'b0;
 `endif
-        cbw_valid        <= 4'b0;
-        cbw_base         <= {(GPU_ADDR_W-CBW_LOW){1'b0}};
+        cbw_valid        <= 0;
+        cbw_base         <= {(GPU_ADDR_W-CBW_LOW){1'b0}}; cbw_base1 <= {(GPU_ADDR_W-CBW_LOW){1'b1}};
         cbw_fill_beat    <= 2'd0;
-        cbw_snoop_pending <= 1'b0;
+        cbw_snoop_pending <= 1'b0; cbw_fill_busy <= 1'b0; cbw_fill_killed <= 0;
         blend_group_active <= 0;
         blend_group_word_addr <= 0;
         blend_group_mask <= 0;
@@ -8584,9 +8699,9 @@ always @(posedge clk) begin : main_fsm
 `ifdef INCLUDE_Z_TURN
             zw_snoop_block <= 1'b0; z_acc_took <= 1'b0;
 `endif
-            cbw_valid     <= 4'b0;
-            cbw_fill_beat <= 2'd0;
-            cbw_snoop_pending <= 1'b0;
+            cbw_valid     <= 0;
+            cbw_fill_beat <= 0;
+            cbw_snoop_pending <= 1'b0; cbw_fill_busy <= 1'b0; cbw_fill_killed <= 0;
             blend_group_active <= 1'b0;
             blend_group_mask <= 4'b0;
             spanprod_active <= 1'b0;
@@ -8700,9 +8815,9 @@ always @(posedge clk) begin : main_fsm
 `ifdef INCLUDE_Z_TURN
             zw_snoop_block <= 1'b0; z_acc_took <= 1'b0;
 `endif
-            cbw_valid     <= 4'b0;
-            cbw_fill_beat <= 2'd0;
-            cbw_snoop_pending <= 1'b0;
+            cbw_valid     <= 0;
+            cbw_fill_beat <= 0;
+            cbw_snoop_pending <= 1'b0; cbw_fill_busy <= 1'b0; cbw_fill_killed <= 0;
             blend_group_active <= 1'b0;
             blend_group_mask <= 4'b0;
             spanprod_active <= 1'b0;
@@ -8972,7 +9087,7 @@ always @(posedge clk) begin : main_fsm
             // window contents.  The blend dst window follows the same rule.
 `ifndef INCLUDE_TRI_AHEAD
             zw_valid  <= 4'b0;
-            cbw_valid <= 4'b0;
+            cbw_valid <= 0;
 `endif
             cmd_is_fence          <= (cmd_type == CMD_FENCE);
             cmd_is_clear_rect     <= (cmd_type == CMD_CLEAR_RECT);
@@ -12346,6 +12461,7 @@ always @(posedge clk) begin : main_fsm
 `else
                 cb_sb <= cbm_sum_b_w;
 `endif
+                hlp_pre_ok  <= 1'b0;
                 p3_cb_ready <= p2b_valid && sp_truecolor && sp_blend
                             && p2b_cb_hit;
                 p3_cb_stale <= p2b_valid && sp_truecolor && sp_blend
@@ -12483,10 +12599,21 @@ always @(posedge clk) begin : main_fsm
                 p2b_z_addr<=p2h3_z_addr;
                 p2b_z_value<=p2h3_z_value;
 `endif
+`ifdef INCLUDE_BLEND_EARLY
+                p2b_cb_dst<=be_dst;
+                p2b_cb_hit<=be_hit;
+`else
                 p2b_cb_dst<=p2h3_cb_dst;
                 p2b_cb_hit<=p2h3_cb_hit;
+`endif
+`ifdef INCLUDE_BLEND_EARLY
+                // This look is newer than all commits that the older flag tells of, and it is no hit if one is still to come. With
+                // the flag the pixel would take its destination from the accumulator, which can hold another word by then.
+                p2b_cb_stale<=1'b0;
+`else
                 p2b_cb_stale<=p2h3_cb_stale || (p3_commit_land_w &&
                     p3_fb_addr[GPU_ADDR_W-1:1]==p2h3_fb_addr[GPU_ADDR_W-1:1]);
+`endif
 `ifdef INCLUDE_Z_WINDOW_PREDECODE
 `ifdef INCLUDE_Z_COMPARE_PARALLEL
                 p2b_zw_half_select<=p2h3_zw_half_select;
@@ -12745,9 +12872,12 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
             end
 `ifdef INCLUDE_PIPE_LEAN
             place_mem[place_wr] <= {source_fb_addr, sp_z_addr, source_z_half};
+`ifdef INCLUDE_TIMING_158
+            place_fb_a[place_wr] <= source_fb_addr; place_fb_b[place_wr] <= source_fb_addr;
+`endif
             if (load_p0a) place_wr <= place_wr + 5'd1;
 `ifdef VERILATOR
-            if (p2h3_valid && place_q !== {p2h3_fb_addr, p2h3_z_addr, p2h3_z_value}) $fatal(1, "INCLUDE_PIPE_LEAN: wrong place at p2h3");
+            if (p2h3_valid && {place_fb_addr, place_z_addr, place_z_value} !== {p2h3_fb_addr, p2h3_z_addr, p2h3_z_value}) $fatal(1, "INCLUDE_PIPE_LEAN: wrong place at p2h3");
             if (p2h3_valid && {p2h3_z_test, p2h3_z_write} !== {sp_z_test_enable, sp_z_test_enable && sp_z_write_enable})
                 $fatal(1, "INCLUDE_PIPE_LEAN: depth mode changed under a fragment");
             if ((p0a_valid && p0a_tex_width !== sp_tex_width) || (p0_valid && p0_tex_base !== sp_tex_addr))
@@ -12792,10 +12922,6 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
                 p0a_z_write   <= sp_z_test_enable && sp_z_write_enable;
                 p0a_z_addr    <= sp_z_addr;
                 p0a_z_value   <= source_z_half;
-`ifndef TEX_S_INT
-`define TEX_S_INT sp_s[31:16]
-`define TEX_T_INT sp_t[31:16]
-`endif
 `ifdef INCLUDE_GPU_CLAMP_PIPE
                 // Register the raw mirrored coordinate and clamp decisions
                 // in parallel.  Only a three-way selection precedes the row
@@ -12970,11 +13096,17 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
             // Restart on the requested depth word while the remaining beats
             // fill in the background. Keep M0 until the entire burst drains.
 `ifdef INCLUDE_BLEND_AHEAD
-            if (fp_pipe_stall) begin
+`ifndef BLEND_NO_WAITLOOK
+            if (fp_pipe_stall
+`ifdef INCLUDE_BLEND_EARLY
+                && !p2b_cb_hit      // what was found stays right: only p3 is older, and it has another halfword
+`endif
+               ) begin
                 p2b_cb_dst   <= ba_dst;
                 p2b_cb_hit   <= ba_hit;
                 p2b_cb_stale <= 1'b0;
             end
+`endif
 `endif
 `ifdef OS30_Z_SAMPLE
             if (!fp_pipe_stall) begin
@@ -13013,8 +13145,42 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
                 if (zw_fill_beat == ZW_WORDS-1)
                     zw_fill_active <= 1'b0;
             end
+`ifdef INCLUDE_BLEND_RESTART
+            if (cbw_fill_busy && blend_rvalid) begin
+`ifndef INCLUDE_BLEND_READAHEAD
+                cbw_word[cbw_fill_at]  <= blend_rdata;
+`endif
+                cbw_valid[cbw_fill_at] <= !cbw_fill_killed[cbw_fill_beat];
+                cbw_fill_beat <= cbw_fill_beat + 1'b1;
+                if (cbw_fill_beat == CBW_ARLEN) cbw_fill_busy <= 1'b0;
+            end
+`endif
+`ifdef INCLUDE_BLEND_PREFINISH
+            if (fp_pipe_stall) begin
+                hlp_pre_ok <= p2b_valid && p2b_cb_hit && hlp_pre_free;
+                if (hlp_pre_free) begin hlp_fast_sum_r <= hlp_fast_r; hlp_fast_sum_g <= hlp_fast_g; hlp_fast_sum_b <= hlp_fast_b; end
+            end
+`endif
             if (blend_arvalid && blend_arready)
                 blend_arvalid <= 1'b0;
+`ifdef INCLUDE_BLEND_READAHEAD
+            cbq_new = 1'b0;
+            if (sp_truecolor && sp_blend && p1_valid && p1_fb_addr[GPU_ADDR_W-1:CBW_LOW] != cbq_seen) begin
+                cbq_seen <= p1_fb_addr[GPU_ADDR_W-1:CBW_LOW]; cbq_line <= p1_fb_addr[GPU_ADDR_W-1:CBW_LOW]; cbq_pend <= 1'b1; cbq_new = 1'b1;
+            end
+            if (!(sp_truecolor && sp_blend)) begin cbq_pend <= 1'b0; cbq_seen <= ~0; end
+            cbq_age <= !cbq_new;
+            cbq_go = cbq_pend && cbq_age && !cbq_new && fbss == FBSS_IDLE && p3_valid && !p3_discard && sp_truecolor && sp_blend && !p3_z_test && p3_cb_ready
+                  && !blend_arvalid && !zw_fill_busy && !cbw_fill_busy && !tex_axi_arvalid && !tex_m0_in_flight && !dma_owns_ar
+                  && cbq_old && !cbq_have && !cbq_busy && cbq_clear;
+            if (cbq_pend && cbq_age && !cbq_new && cbq_old && cbq_have) cbq_pend <= 1'b0;
+            if (cbq_go) begin
+                blend_arvalid <= 1'b1; blend_araddr <= {cbq_line, {CBW_LOW{1'b0}}}; blend_arlen_r <= CBW_ARLEN;
+                cbw_fill_sel <= !cbw_fill_sel; cbw_fill_beat <= 0; cbw_fill_busy <= 1'b1; cbw_fill_killed <= 0; cbq_pend <= 1'b0;
+                if (!cbw_fill_sel) begin cbw_base1 <= cbq_line; cbw_valid[(2<<CBW_MAX)-1:(1<<CBW_MAX)] <= 0; end
+                else begin cbw_base <= cbq_line; cbw_valid[(1<<CBW_MAX)-1:0] <= 0; end
+            end
+`endif
             case (fbss)
                 FBSS_IDLE: begin
                     // Translucent fragments are grouped by destination word.
@@ -13117,7 +13283,7 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
                             ztest_cap_from_read = 1'b1;
                             ztest_cap_word = zw_word[p3_z_word_addr[ZW_LOW-1:2]];
                             fbss               <= FBSS_ZTEST_ACC_EVAL;
-                        end else if (!zw_fill_busy && !tex_axi_arvalid && !tex_m0_in_flight
+                        end else if (!zw_fill_busy && !cbw_fill_busy && !tex_axi_arvalid && !tex_m0_in_flight
                                   && fb_read_barrier_clear) begin
                             // Z-window fill: burst read of the whole aligned
                             // depth line.  The drain barrier is the
@@ -13315,6 +13481,14 @@ p3_z_value >= ztest_acc_old_half
                     if (cbw_p3_hit_w || cbw_p3_acc_owned_w) begin
                         cb_dst_r <= cbw_p3_latest_half_w;
                         fbss <= FBSS_CB_RESOLVE;
+`ifdef INCLUDE_BLEND_EARLY
+                    end else if (cbw_snoop_pending
+`ifdef INCLUDE_BLEND_RESTART
+                                 || (cbw_fill_busy && cbw_p3_same_r && cbw_p3_idx[CBW_MAX+CBS-1 -: 1] == (CBS == 1 ? cbw_fill_sel : cbw_p3_idx[CBW_MAX+CBS-1]))
+`endif
+                                ) begin
+                        // The window is right in a moment: do not read it again.
+`endif
                     end else if (fb_acc_valid) begin
                         // Flush any pending accumulator first so the blend read
                         // sees committed pixels (it may target the same word).
@@ -13330,7 +13504,7 @@ p3_z_value >= ztest_acc_old_half
                         end else begin
                             fbss <= FBSS_FLUSH_W_RSP;   // queue full: drain, retry
                         end
-                    end else if (!zw_fill_busy && !tex_axi_arvalid && !tex_m0_in_flight
+                    end else if (!zw_fill_busy && !cbw_fill_busy && !tex_axi_arvalid && !tex_m0_in_flight
                               && fb_read_barrier_clear) begin
                         // All writes drained: fill the dst window with one
                         // aligned burst (the requested word feeds this pixel;
@@ -13341,12 +13515,29 @@ p3_z_value >= ztest_acc_old_half
                         blend_araddr  <= {p3_fb_word_addr_w[GPU_ADDR_W-1:CBW_LOW],
                                           {CBW_LOW{1'b0}}};
                         blend_arlen_r <= CBW_ARLEN;
+`ifdef INCLUDE_BLEND_READAHEAD
+                        // The line's own window if it is there with a word missing, else the older one.
+                        cbw_new = cbw_p3_idx_m ? cbw_p3_idx_m1 : !cbw_fill_sel;
+                        cbw_fill_sel <= cbw_new;
+                        if (cbw_new) begin cbw_base1 <= p3_fb_word_addr_w[GPU_ADDR_W-1:CBW_LOW]; cbw_valid[(2<<CBW_MAX)-1:(1<<CBW_MAX)] <= 0; end
+                        else begin cbw_base <= p3_fb_word_addr_w[GPU_ADDR_W-1:CBW_LOW]; cbw_valid[(1<<CBW_MAX)-1:0] <= 0; end
+`else
                         cbw_base      <= p3_fb_word_addr_w[GPU_ADDR_W-1:CBW_LOW];
-                        cbw_valid     <= 4'b0;
-                        cbw_fill_beat <= 2'd0;
+                        cbw_valid     <= 0;
+`endif
+                        cbw_fill_beat <= 0;
+`ifdef INCLUDE_BLEND_RESTART
+                        cbw_fill_busy <= 1'b1; cbw_fill_killed <= 0;
+`endif
                         fbss          <= FBSS_CB_FILLR;
                     end
                 end
+`ifdef INCLUDE_BLEND_RESTART
+                FBSS_CB_FILLR: if (blend_rvalid && cbw_fill_beat == cbw_p3_idx_l) begin
+                    cb_dst_r <= cb_dst_half_w;
+                    fbss     <= FBSS_CB_RESOLVE;
+                end
+`else
                 FBSS_CB_FILLR: begin
                     if (blend_rvalid) begin
                         // Collect all burst beats into the window; the beat
@@ -13356,16 +13547,16 @@ p3_z_value >= ztest_acc_old_half
                         // burst).  1-word window: single beat, no valid set
                         // (the window bookkeeping goes write-only and sweeps).
                         cbw_word[cbw_fill_beat] <= blend_rdata;
-                        cbw_fill_beat           <= cbw_fill_beat + 2'd1;
+                        cbw_fill_beat           <= cbw_fill_beat + 1'b1;
                         if (cbw_fill_beat == cbw_p3_idx)
                             cb_dst_r <= cb_dst_half_w;
                         if (cbw_fill_beat == CBW_ARLEN) begin
-                            cbw_valid <= (CBW_WORDS == 4) ? 4'hF
-                                       : (CBW_WORDS == 2) ? 4'b0011 : 4'b0000;
+                            cbw_valid <= (CBW_WORDS == 1) ? 0 : {(1<<CBW_MAX){1'b1}} >> ((1<<CBW_MAX) - CBW_WORDS);
                             fbss      <= FBSS_CB_RESOLVE;
                         end
                     end
                 end
+`endif
                 FBSS_CB_RESOLVE: begin
                     // One cycle: this pixel's weighted sums through the SAME
                     // shared multipliers the p2b fold uses (operand-muxed to
@@ -13426,7 +13617,7 @@ p3_z_value >= ztest_acc_old_half
                     //      gates catch the ones that have.
                     if (!blend_group_active) begin
                         fbss <= FBSS_IDLE;
-                    end else if (!zw_fill_busy && !tex_axi_arvalid && !tex_m0_in_flight
+                    end else if (!zw_fill_busy && !cbw_fill_busy && !tex_axi_arvalid && !tex_m0_in_flight
                               && fb_read_barrier_clear) begin
                         blend_arvalid <= 1;
                         blend_araddr  <= blend_group_word_addr;
@@ -13548,7 +13739,7 @@ p3_z_value >= ztest_acc_old_half
                 && !(z_acc_valid && z_acc_addr[GPU_ADDR_W-1:2] == p3_z_addr[GPU_ADDR_W-1:2])
                 && !(zw_base == p3_z_addr[GPU_ADDR_W-1:ZW_LOW]
                      && zw_valid[p3_z_addr[ZW_LOW-1:2]])
-                && !zw_fill_busy && !zw_snoop_pending
+                && !zw_fill_busy && !cbw_fill_busy && !zw_snoop_pending
                 && !tex_axi_arvalid && !tex_m0_in_flight
                 && !dma_owns_ar && fb_write_drain_complete) begin
                 blend_arvalid <= 1'b1;
@@ -14533,7 +14724,7 @@ p3_z_value >= ztest_acc_old_half
 		                         && !p2h1_valid && !p2h2_valid && !p2h3_valid
 `endif
 		                         && !p2b_valid
-		                         && !p3_valid && fbss == FBSS_IDLE && !zw_fill_busy
+		                         && !p3_valid && fbss == FBSS_IDLE && !zw_fill_busy && !cbw_fill_busy
 		                         && !blend_group_active
 		                         && !persp_active && !span_la_owned) begin
 	                src_done <= 0;
@@ -14587,7 +14778,7 @@ p3_z_value >= ztest_acc_old_half
             else if (sp_fastpath && spanprod_active
                   && (spanprod_idx != spanprod_last_idx)
                   && src_done && !stream_pending && !p0a_valid && !p0_valid
-                  && !blend_group_active && !persp_active && !zw_fill_busy) begin
+                  && !blend_group_active && !persp_active && !zw_fill_busy && !cbw_fill_busy) begin
                 src_done <= 0;
                 spanprod_idx <= spanprod_idx + 2'd1;
                 state <= S_SPANPROD_SELECT;
@@ -15046,11 +15237,16 @@ p3_z_value >= ztest_acc_old_half
             // the clear is constant-dead).
             cbw_snoop_pending <= (CBW_WORDS > 1)
                               && fbwq_push_req && fbwq_can_push;
-            if ((CBW_WORDS > 1) && cbw_snoop_pending
-                && (fbwq_req_addr[GPU_ADDR_W-1:CBW_LOW] == cbw_base))
-                cbw_valid[(CBW_LG == 2) ? fbwq_req_addr[3:2]
-                         : (CBW_LG == 1) ? {1'b0, fbwq_req_addr[2]}
-                         : 2'd0] <= 1'b0;
+            if ((CBW_WORDS > 1) && cbw_snoop_pending && (fbwq_req_addr[GPU_ADDR_W-1:CBW_LOW] == cbw_base)) begin
+                cbw_valid[fbwq_req_addr[CBW_MAX+1:2] & CBW_ARLEN] <= 1'b0;
+                if (cbw_fill_busy && !(CBS == 1 && cbw_fill_sel)) cbw_fill_killed[fbwq_req_addr[CBW_MAX+1:2] & CBW_ARLEN] <= 1'b1;
+            end
+`ifdef INCLUDE_BLEND_READAHEAD
+            if (cbw_snoop_pending && (fbwq_req_addr[GPU_ADDR_W-1:CBW_LOW] == cbw_base1)) begin
+                cbw_valid[{1'b1, fbwq_req_addr[CBW_MAX+1:2] & CBW_ARLEN}] <= 1'b0;
+                if (cbw_fill_busy && cbw_fill_sel) cbw_fill_killed[fbwq_req_addr[CBW_MAX+1:2] & CBW_ARLEN] <= 1'b1;
+            end
+`endif
         end  // closes the housekeeping `begin` introduced for m_wr_inflight + gpu_swap_req auto-clear
     end
     if (spanprod_pl_origin_we)
@@ -15216,9 +15412,9 @@ p3_z_value >= ztest_acc_old_half
 `ifdef INCLUDE_Z_TURN
         zw_snoop_block <= 1'b0; z_acc_took <= 1'b0;
 `endif
-        cbw_valid        <= 4'b0;
+        cbw_valid        <= 0;
         cbw_fill_beat    <= 2'd0;
-        cbw_snoop_pending <= 1'b0;
+        cbw_snoop_pending <= 1'b0; cbw_fill_busy <= 1'b0; cbw_fill_killed <= 0;
         blend_group_active <= 0;
         blend_group_mask <= 0;
         blend_lane_iter <= 0;

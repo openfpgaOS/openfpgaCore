@@ -56,8 +56,8 @@ struct Profile {
 struct Bench {
     Vtb_sdram_path *tb; Rng rng; uint32_t seed;
     std::vector<History> hist; std::vector<uint32_t> done, held; std::vector<uint8_t> chip;   // done: newest answered write of a byte, held: the write the chip has (or one before it with the same value)
-    std::deque<Write> w0; Write w1, w2; bool w1_on = false, w2_on = false;
-    Read r[5]; bool r_ar[5] = {};                       // 0..3 the masters, 4 the picture output
+    std::deque<Write> w0; Write w1{}, w2{}; bool w1_on = false, w2_on = false;
+    Read r[5]{}; bool r_ar[5] = {};                       // 0..3 the masters, 4 the picture output
     uint32_t seq = 0; uint64_t clk = 0, ram = 0; Profile p{}; bool traffic = false, verbose = getenv("VERBOSE") != nullptr; int errors = 0;
     std::vector<uint32_t> hot[3]; uint64_t scan_next = 0, words_w0 = 0, words_all = 0, n_b0 = 0, n_refused = 0, n_reads = 0, n_withdrawn = 0, overflow = 0, longest[8] = {}, total[8] = {}, number[8] = {};
     uint64_t n_scan = 0;

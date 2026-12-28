@@ -37,6 +37,11 @@ module sdram_ratio_fifo #(parameter WIDTH = 32, parameter ADDR_BITS = 3, paramet
             if (!rrst) begin rv_r <= 1'b0; rbin_p1 <= 1; end
             else begin rv_r <= pop ? (rq_n != rbin_p1) : (rq_n != rbin); if (pop) rbin_p1 <= rbin_p1 + 1'b1; end
             hd_r <= hm[pop ? rbin_p1[ADDR_BITS-1:0] : rbin[ADDR_BITS-1:0]];
+`ifdef TEST_HEAD_RACE
+            if (HEAD != `TEST_HEAD_RACE)
+            // Test: a slot that has just been written, or is written at this edge, reads as rubbish while its pointer has not arrived. Nothing may change.
+            if (pop ? (rq_n == rbin_p1) : (rq_n == rbin)) hd_r <= {HEAD{1'b1}} ^ hm[pop ? rbin_p1[ADDR_BITS-1:0] : rbin[ADDR_BITS-1:0]];
+`endif
         end
         wire [WIDTH-1:0] rd_m = mem[rbin[ADDR_BITS-1:0]];
         assign rvalid = rv_r; assign rdata = {hd_r, rd_m[WIDTH-HEAD-1:0]};

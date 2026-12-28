@@ -47,6 +47,7 @@ set os30_fit_margin 0
 set os30_fit_margin_cpu -1
 set os30_fit_hold {0.040 0}
 set ratio_head 0
+set head_no_hold 0
 foreach_in_collection assignment [get_all_global_assignments -name VERILOG_MACRO] {
     set macro [lindex $assignment 2]
     if {$macro eq "INCLUDE_OS30_SDRAM_FAST"} { set os30_sdram_fast 1 }
@@ -59,6 +60,7 @@ foreach_in_collection assignment [get_all_global_assignments -name VERILOG_MACRO
     # Hold: from the CPU clock to the SDRAM clock, and inside the CPU clock.
     if {[regexp {^OS30_FIT_HOLD_PS=(\d+)$} $macro -> hold]} { set os30_fit_hold [list 0.100 [expr {$hold/1000.0}]] }
     if {[regexp {^INCLUDE_SDRAM_SHORT4(=1)?$} $macro]} { set ratio_head 1 }
+    if {[regexp {^INCLUDE_TIMING_158(=1)?$} $macro]} { set head_no_hold 1 }
 }
 if {$os30_fit_margin_cpu < 0} { set os30_fit_margin_cpu [expr {$os30_fit_margin/2.0}] }
 set ram_clock_group {
@@ -233,6 +235,10 @@ if {$os30_fast_mhz in {142 152 158 160 166}} {
         post_message -type info "RATIO_HEAD storage [get_collection_size $fast_head_mem] head [get_collection_size $fast_head_reg] valid [get_collection_size [get_registers -nowarn {*sdram_ratio_fifo:*rv_r*}]]"
         # Bound by the source alone: the fitter may move logic across the head registers, what it captures is still taken at the same edges.
         if {[get_collection_size $fast_head_mem] > 0} { set_max_delay -from $fast_head_mem $fast_T } else { post_message -type critical_warning "RATIO_HEAD: no register matched" }
+        # No hold check from the slots: a slot changes only at the edge at which its pointer copy changes too, and the reader at a common
+        # edge still sees the old pointer (that hold is checked). So what it takes from this slot at this edge is not used: valid is 0.
+        # TEST_HEAD_RACE in sdram_ratio_bridge.v feeds the reader rubbish at exactly these edges.
+        if {$head_no_hold && [get_collection_size $fast_head_mem] > 0} { set_false_path -hold -from $fast_head_mem }
         set_max_delay -from [get_registers {*sdram_ratio_fifo:c|wx[*] *sdram_ratio_fifo:w|wx[*]}] $fast_T
     }
     # The bridge leaves out the edge pairs that are 3.51 ns apart (sdram_ratio_bridge.v), the next ones are 7.02 ns apart.
