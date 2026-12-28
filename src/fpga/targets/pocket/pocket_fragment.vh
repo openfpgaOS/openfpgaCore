@@ -39,7 +39,12 @@ always @(posedge clk)
 always @(posedge clk)
     gc_up_cmd <= cmd_type == 8'h67 && cmd_payload_words >= 13'd2;
 `endif
+`ifdef INCLUDE_GEOM_SHORT
+// Three words, or the first of them alone: the other two stay as they are.
+wire hlp_state_word = state == S_PAY_DATA && cmd_type == 8'h60 && cmd_payload_words[12:2] == 0 && cmd_payload_words[0];
+`else
 wire hlp_state_word = state == S_PAY_DATA && cmd_type == 8'h60 && cmd_payload_words == 3;
+`endif
 wire hlp_table_word = state == S_PAY_DATA && cmd_type == 8'h61 && cmd_payload_words == 33;
 wire [8:0] hlp_table_addr = hlp_fog_offset + {3'd0, pay_idx} - 9'd1;
 always @(posedge clk) begin
@@ -241,7 +246,7 @@ wire [12:0] hlp_norm_b=hlp_blend_finish(hlp_finish_sums[15:0],1'b0,hlp_blend_mod
 always @(posedge clk)begin
     if(!reset_n||soft_reset||ring_reset)begin
         hlp_finished_color<=0;hlp_finished_valid<=0;hlp_finish_staged<=0;
-    end else if(state==S_FRAG_PIPE)begin
+    end else if(`GPU_PIX_STATE==S_FRAG_PIPE)begin
         if(!fp_pipe_stall||fbss==FBSS_CB_RESOLVE)begin
             hlp_finished_valid<=0;hlp_finish_staged<=0;
         end
@@ -262,7 +267,7 @@ wire [12:0] hlp_norm_g=hlp_blend_finish(cb_sg,1'b1,hlp_blend_mode);
 wire [12:0] hlp_norm_b=hlp_blend_finish(cb_sb,1'b0,hlp_blend_mode);
 always @(posedge clk)begin
     if(!reset_n||soft_reset||ring_reset)begin hlp_finished_color<=0;hlp_finished_valid<=0;end
-    else if(state==S_FRAG_PIPE)begin
+    else if(`GPU_PIX_STATE==S_FRAG_PIPE)begin
         if(!fp_pipe_stall||fbss==FBSS_CB_RESOLVE)hlp_finished_valid<=0;
         if(hlp_finish_wait)begin
             hlp_finished_color<={hlp_norm_r[10:6],hlp_norm_g[11:6],hlp_norm_b[10:6]};
@@ -295,7 +300,7 @@ wire [15:0] hlp_tint_color={hlp_tint_fr[4:0],hlp_tint_fg,hlp_tint_fb[4:0]};
 always @(posedge clk)begin
     // Draw state is settled before fragments enter the pipeline.
     hlp_tint_on<=hlp_control[7]&&hlp_control[6];
-    if(state==S_FRAG_PIPE&&!fp_pipe_stall)begin
+    if(`GPU_PIX_STATE==S_FRAG_PIPE&&!fp_pipe_stall)begin
         hlp_tint_r<=p2h2_color[15:11]*hlp_tint_keep+hlp_fog_r[12:0];
         hlp_tint_g<=p2h2_color[10:5]*hlp_tint_keep+hlp_fog_g[13:0];
         hlp_tint_b<=p2h2_color[4:0]*hlp_tint_keep+hlp_fog_b[12:0];
@@ -322,7 +327,7 @@ wire [9:0] hlp_factor_sum={1'b0,hlp_p2b_base}+{1'b0,hlp_p2b_delta[15:7]}+{9'd0,h
 wire [8:0] hlp_inverse_factor=9'd256-hlp_p2c_factor;
 reg [23:0] hlp_p2d_r0,hlp_p2d_r1,hlp_p2d_g0,hlp_p2d_g1,hlp_p2d_b0,hlp_p2d_b1;
 always @(posedge clk)begin
-    if(state==S_FRAG_PIPE&&!fp_pipe_stall)begin
+    if(`GPU_PIX_STATE==S_FRAG_PIPE&&!fp_pipe_stall)begin
 `ifdef INCLUDE_HLP_FOG_M10K
         hlp_fog_q<=hlp_fog_lut[hlp_optical_depth[15:7]];
         hlp_fog_ok<=&hlp_fog_loaded;

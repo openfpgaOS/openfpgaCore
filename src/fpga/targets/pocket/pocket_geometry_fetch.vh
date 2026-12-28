@@ -60,7 +60,11 @@ always @* begin
         // queue-space compare (write_ptr - output_rdptr).
         UPLOAD: begin word_out=32'h5d000000|{19'd0,left};if(space)emit=1;end
         DATA: begin word_out=m_rdata;if(m_rvalid)emit=1;end
+`ifdef INCLUDE_GEOM_SHORT
+        TRI_HEADER: begin word_out=32'h5b000000|{26'd0,vertices-6'd2};if(space)emit=1;end
+`else
         TRI_HEADER: begin word_out=32'h5b000001;if(space)emit=1;end
+`endif
         TRI_DATA: begin
             word_out=({30'd0,cull}<<15)|({26'd0,triangle+6'd1}<<10)|({26'd0,triangle}<<5);
             if(space)emit=1;
@@ -70,7 +74,11 @@ always @* begin
         PASS: if(take)begin emit=1;word_out=input_data;end
         UPLOAD: if(space)begin emit=1;word_out=32'h5d000000|{19'd0,left};end
         DATA: if(m_rvalid)begin emit=1;word_out=m_rdata;end
+`ifdef INCLUDE_GEOM_SHORT
+        TRI_HEADER: if(space)begin emit=1;word_out=32'h5b000000|{26'd0,vertices-6'd2};end
+`else
         TRI_HEADER: if(space)begin emit=1;word_out=32'h5b000001;end
+`endif
         TRI_DATA: if(space)begin
             emit=1;word_out=({30'd0,cull}<<15)|({26'd0,triangle+6'd1}<<10)|({26'd0,triangle}<<5);
         end
@@ -143,7 +151,11 @@ always @(posedge clk)begin
             TRI_HEADER:if(emit)state<=TRI_DATA;
             TRI_DATA:if(emit)begin
                 triangle<=triangle+1'b1;
+`ifdef INCLUDE_GEOM_SHORT
+                state<=triangle+2>=vertices?HEADER:TRI_DATA;   // one command for the fan
+`else
                 state<=triangle+2>=vertices?HEADER:TRI_HEADER;
+`endif
             end
             DRAIN_AR:if(m_arready)state<=DRAIN_DATA;
             DRAIN_DATA:if(m_rvalid&&m_rlast)state<=HEADER;

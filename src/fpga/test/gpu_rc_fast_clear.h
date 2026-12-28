@@ -5,6 +5,12 @@
 // and once with marked clears. The pictures must be the same, and so must every depth line that was drawn to. A line of
 // a marked clear that nothing was drawn to may keep its old data. Rectangles that the fast path cannot take (gaps, part
 // lines, too large) must give the same memory as before.
+#ifdef GPU_TEST_LARGE_CLEAR                                           // INCLUDE_RC_LARGE_CLEAR: 640x480 fits
+static const uint32_t RCF_ROW_LINES = 20, RCF_ROWS = 511;
+#else
+static const uint32_t RCF_ROW_LINES = 15, RCF_ROWS = 255;
+#endif
+
 struct RcfRandom {
     uint64_t s;
     uint32_t operator()() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return (uint32_t)(s >> 16); }
@@ -32,22 +38,23 @@ static void test_rc_fast_clear(int rounds, uint32_t seed) {
             for (int i = 0; i < 8; ++i) r();
             // The surface: kind 0, 5, 7 can be fast, the others break one condition each.
             const int kind = r.in(0, 99) < 55 ? 0 : r.in(1, 7);
-            uint32_t row = 64u * r.in(1, 15), rows = r.in(2, 64), w, at = 0, h;
-            if (kind == 6) { row = 64; rows = 256 + r.in(0, 20); }
-            if (kind == 7) { row = 64u * r.in(1, 2); rows = 255; }
-            if (kind == 4) row = 1024;
+            uint32_t row = 64u * r.in(1, RCF_ROW_LINES), rows = r.in(2, 64), w, at = 0, h;
+            if (kind == 6) { row = 64; rows = RCF_ROWS + 1 + r.in(0, 20); }
+            if (kind == 7) { row = 64u * r.in(1, 2); rows = RCF_ROWS; }
+            if (kind == 4) row = 64u * (RCF_ROW_LINES + 1);
             if (kind == 3) row = 64u * r.in(1, 14) + 4u * r.in(1, 15);
-            if (round % 50 == 49) { row = 960; rows = 280; }          // more lines than the cache has bits
+            if (round % 50 == 49) { row = 960; rows = RCF_ROWS + 25; }// too many rows
+            if (RCF_ROW_LINES == 20 && round % 25 == 12) { row = 1280; rows = round % 50 == 12 ? 480 : RCF_ROWS; }   // up to 10,220 lines
             if (r.in(0, 3) == 0 && row >= 640 && rows <= 64) row = 640;
             z_base = Z_MEM + GUARD + 64u * r.in(0, 300);
             if (kind == 2) z_base += 4u * r.in(1, 15);
             w = row; h = rows;
             if (kind == 1) { if (row == 64) row = 128; w = 64u * r.in(1, row / 64 - 1); }
             if (kind == 5) { at = r.in(0, rows - 1); h = r.in(1, rows - at); }
-            const bool can = (z_base & 63) == 0 && (w & 63) == 0 && w < 1024 && h < 256 && w == row;
+            const bool can = (z_base & 63) == 0 && (w & 63) == 0 && w <= 64 * RCF_ROW_LINES && h <= RCF_ROWS && w == row;
             const bool by_fb_stride = r.in(0, 2) == 0;                // stride 0: the frame buffer's stride
             first = z_base + at * row; lines = w * h / 64; eligible = can;
-            const int width = std::min<int>(row / 2, 320), fbw = 2 * width + 2 * r.in(0, 3);
+            const int width = std::min<int>(row / 2, RCF_ROW_LINES == 20 ? 640 : 320), fbw = 2 * width + 2 * r.in(0, 3);
             fb_bytes = (fbw * rows + 3) & ~3u; z_bytes = (z_base - Z_MEM + row * rows + GUARD + 3) & ~3u;
 
             gpu_init();

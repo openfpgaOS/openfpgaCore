@@ -213,8 +213,17 @@ reg [31:0]         rd_data_b;
 wire pipe_hit_a  = pipe_valid_a &&  rd_valid_a && (rd_tag_a == pipe_tag_a);
 wire pipe_miss_a = pipe_valid_a && !(rd_valid_a && (rd_tag_a == pipe_tag_a));
 
+`ifdef INCLUDE_TEX_HUM
+// Set while the request in the port B slot was looked up in the set that a port A fill was replacing: the RAM words may
+// be old, new or mixed, so the lookup counts as a miss and is repeated by a fill of its own.
+reg  pipe_conf_b;
+wire pipe_match_b = rd_valid_b && (rd_tag_b == pipe_tag_b) && !pipe_conf_b;
+wire pipe_hit_b  = pipe_valid_b &&  pipe_match_b;
+wire pipe_miss_b = pipe_valid_b && !pipe_match_b;
+`else
 wire pipe_hit_b  = pipe_valid_b &&  rd_valid_b && (rd_tag_b == pipe_tag_b);
 wire pipe_miss_b = pipe_valid_b && !(rd_valid_b && (rd_tag_b == pipe_tag_b));
+`endif
 
 // lat_port: 0 = A, 1 = B.  Captured on the cycle a miss enters S_FILL_AR
 // so the fill response is routed to the correct port.
@@ -245,8 +254,15 @@ assign req_ready   = (state_pipe_ready && !pipe_miss_a && !flush_block)
 reg pipe_b_live /*verilator public_flat_rd*/;    // pipe slot holds an accepted, not-yet-popped request
 reg held_valid_b /*verilator public_flat_rd*/;   // skid holds the oldest unconsumed response
 reg  [15:0] held_data_b;
+`ifdef INCLUDE_TEX_HUM
+// A fill for port A leaves RAM port B free.
+wire state_fill_a = ((state == S_FILL_AR) || (state == S_FILL_DATA) || (state == S_FILL_OUT)) && (lat_port == 1'b0);
+wire state_b_ready = state_pipe_ready || state_fill_a;
+`else
+wire state_b_ready = state_pipe_ready;
+`endif
 assign req_ready_b = !flush_block
-    && ( (state_pipe_ready
+    && ( (state_b_ready
           && (!pipe_b_live || (pipe_hit_b && !held_valid_b)))
       || (state_fillout_ready && (lat_port == 1'b1)
           && (!pipe_b_live || !held_valid_b)) );
@@ -326,7 +342,7 @@ wire                read_en_a   = !flush_block
 wire [SET_BITS-1:0] read_set_b  = prime_b ? lat_set  : addr_set_b;
 wire [1:0]          read_word_b = prime_b ? lat_word : addr_word_b;
 wire                read_en_b   = !flush_block
-    && ((state_pipe_ready && req_valid_b
+    && ((state_b_ready && req_valid_b
          && (!pipe_b_live || (pipe_hit_b && !held_valid_b)))
         || (state_fillout_ready && lat_port));
 
@@ -564,6 +580,17 @@ always @(posedge clk) begin
             end
         end
 
+`ifdef INCLUDE_TEX_HUM
+        if (accept_b)
+            pipe_conf_b <= ((state == S_FILL_AR) || (state == S_FILL_DATA)) && (addr_set_b == lat_set);
+        if (accept_b && state_fill_a) begin
+            pipe_valid_b  <= 1;
+            pipe_addr_b   <= req_addr_b;
+            pipe_tag_b_r  <= req_addr_b[25:TAG_LO];
+            pipe_byte_b_r <= req_addr_b[1:0];
+            pipe_wide_b   <= req_wide_b;
+        end
+`endif
         case (state)
         // ----------------------------------------------------------------
         // S_INIT: walk through 1024 sets writing tagv_mem[i].valid <= 0.
@@ -613,7 +640,11 @@ always @(posedge clk) begin
             // hit blocks accepts), so a miss is resolved before the next
             // B accept can occur.  The miss branch's pipe_valid_x<=0
             // cannot race with an accept on the same port.
+`ifdef INCLUDE_TEX_B_FIRST
+            if (pipe_miss_a && !pipe_miss_b) begin
+`else
             if (pipe_miss_a) begin
+`endif
                 axi_arvalid <= 1;
                 axi_araddr  <= {6'b0, pipe_addr_a[25:4], 4'b0};
                 axi_arlen   <= LINE_WORDS[7:0] - 8'd1;
@@ -746,6 +777,9 @@ always @(posedge clk) begin
                     end
                 end else begin
                     fill_resp_valid_b <= 0;
+`ifdef INCLUDE_TEX_HUM
+                    pipe_conf_b <= 1'b0;   // the slot is re-primed from the finished line, or takes a request that reads after the last write
+`endif
                     if (accept_b) begin
                         pipe_valid_b <= 1;
                         pipe_addr_b  <= req_addr_b;

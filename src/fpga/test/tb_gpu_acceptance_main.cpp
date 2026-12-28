@@ -10508,6 +10508,17 @@ static void test_vert_tri_fractional_plane_anchor() {
     else check_pass("vert_tri_fractional_plane_anchor");
 }
 
+// The colour of a pixel on the triangle's edge can leave its range by a little. INCLUDE_LIGHT_CLAMP limits it to 0 .. top,
+// without it the value wraps (a black pixel becomes a bright one).
+static int light_level(int64_t value, int top) {
+    const int level = (int8_t)(value >> 16);          // the accumulators are signed, 8.16
+#ifdef GPU_TEST_LIGHT_CLAMP
+    return level < 0 ? 0 : level > top ? top : level;
+#else
+    return level & top;
+#endif
+}
+
 // Renders ONE 0x4E truecolor triangle with three DISTINCT per-vertex RGB565
 // colours (exercises the rgb0/rgb1/rgb2 PACK at w12-13) and three DISTINCT
 // per-vertex depths with z-write (exercises the depth RENUMBER to w14-16).
@@ -10556,9 +10567,9 @@ static void test_vert_tri_rgb_pack_depth() {
         uint16_t fbg = sdram_read_u16_le(FB_BASE_BYTE + (uint32_t)Y*640u + (uint32_t)X*2u);
         if (fbg == 0xABAB) continue;                       // not covered
         covered++;
-        int R = (int)(((int64_t)plR.light_origin + (int64_t)plR.light_du*X + (int64_t)plR.light_dv*Y) >> 16) & 0x1F;
-        int G = (int)(((int64_t)plG.light_origin + (int64_t)plG.light_du*X + (int64_t)plG.light_dv*Y) >> 16) & 0x3F;
-        int B = (int)(((int64_t)plB.light_origin + (int64_t)plB.light_du*X + (int64_t)plB.light_dv*Y) >> 16) & 0x1F;
+        int R = light_level((int64_t)plR.light_origin + (int64_t)plR.light_du*X + (int64_t)plR.light_dv*Y, 0x1F);
+        int G = light_level((int64_t)plG.light_origin + (int64_t)plG.light_du*X + (int64_t)plG.light_dv*Y, 0x3F);
+        int B = light_level((int64_t)plB.light_origin + (int64_t)plB.light_du*X + (int64_t)plB.light_dv*Y, 0x1F);
         uint16_t want_fb = gouraud_white_ref(R, G, B);
         uint32_t dv = (uint32_t)(int32_t)((int64_t)plD.attr_origin[2] + (int64_t)plD.attr_du[2]*X + (int64_t)plD.attr_dv[2]*Y);
         uint16_t want_z = z_compress_ref(dv);
@@ -10638,9 +10649,9 @@ static void test_vert_tri_rgb_pack_depth_subpix_y() {
         for (int X = r.u; X < (int)r.u + (int)r.count; X++) {
             covered++;
             uint16_t fbg = sdram_read_u16_le(FB_BASE_BYTE + (uint32_t)Y*640u + (uint32_t)X*2u);
-            int R = (int)(((int64_t)plR.light_origin + (int64_t)plR.light_du*X + (int64_t)plR.light_dv*Y) >> 16) & 0x1F;
-            int G = (int)(((int64_t)plG.light_origin + (int64_t)plG.light_du*X + (int64_t)plG.light_dv*Y) >> 16) & 0x3F;
-            int B = (int)(((int64_t)plB.light_origin + (int64_t)plB.light_du*X + (int64_t)plB.light_dv*Y) >> 16) & 0x1F;
+            int R = light_level((int64_t)plR.light_origin + (int64_t)plR.light_du*X + (int64_t)plR.light_dv*Y, 0x1F);
+            int G = light_level((int64_t)plG.light_origin + (int64_t)plG.light_du*X + (int64_t)plG.light_dv*Y, 0x3F);
+            int B = light_level((int64_t)plB.light_origin + (int64_t)plB.light_du*X + (int64_t)plB.light_dv*Y, 0x1F);
             uint16_t want_fb = gouraud_white_ref(R, G, B);
             uint32_t dv = (uint32_t)(int32_t)((int64_t)plD.attr_origin[2] + (int64_t)plD.attr_du[2]*X + (int64_t)plD.attr_dv[2]*Y);
             uint16_t want_z = z_compress_ref(dv);
@@ -12038,6 +12049,9 @@ static void test_disabled_long_span_lists_drain() {
 #ifdef GPU_TEST_TRUECOLOR
 #include "gpu_os30_blend.h"
 #include "gpu_rc_fast_clear.h"
+#ifdef GPU_TEST_FLOW
+#include "gpu_flow_commands.h"
+#endif
 #endif
 
 static void run_acceptance_suite() {
@@ -12352,6 +12366,19 @@ int main(int argc, char **argv) {
     };
     if (const int rounds = number("rc_fast=", 0))
         test_rc_fast_clear(rounds, number("rc_seed=", 1));
+#ifdef GPU_TEST_FLOW
+    else if (const int rounds = number("flow=", 0))
+        test_flow_commands(rounds, number("flow_seed=", 1));
+    else if (const int rounds = number("flow_reset=", 0))
+        test_flow_reset(rounds, number("flow_seed=", 1));
+    else if (const int rounds = number("flow_over=", 0))
+        test_flow_over(rounds, number("flow_seed=", 1));
+    else if (const int rounds = number("flow_ahead=", 0))
+        test_flow_ahead(rounds, number("flow_seed=", 1), [] {
+            const char *arg = Verilated::commandArgsPlusMatch("flow_sum=");
+            return arg && *arg ? std::strtoull(std::strchr(arg, '=') + 1, nullptr, 16) : 0ull;
+        }());
+#endif
     else if (os30_blend_only) {
         test_truecolor_blend();
         test_truecolor_blend_same_pixel();

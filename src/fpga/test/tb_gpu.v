@@ -296,7 +296,11 @@ generate if (GPU_STREAM_PIPE) begin : stream_checks
             != ({1'b0, gpu.tex_stream.req_count} + {3'd0, gpu.p0_valid}))
             $fatal(1, "Texture request credit mismatch");
         if ({1'b0, gpu.tex_stream.res_reserved}
+`ifdef INCLUDE_TEX_PALETTE   // a texel of 8 bits spends one clock at the palette
+            != ({1'b0, gpu.tex_stream.res_count} + {3'd0, gpu.tex_stream.lookup_pending} + {3'd0, gpu.tex_stream.pal_push}))
+`else
             != ({1'b0, gpu.tex_stream.res_count} + {3'd0, gpu.tex_stream.lookup_pending}))
+`endif
             $fatal(1, "Texture response credit mismatch");
 `ifdef INCLUDE_GPU_FASTPATH
         if ((gpu.tex_stream.req_push && gpu.tex_stream.req_count == TQ_REQ)
@@ -342,6 +346,43 @@ always @(posedge clk) if (reset_n && !gpu.soft_reset && gpu.p2b_valid
         $fatal(1, "Predecoded depth address does not match the live window");
 end
 `endif
+`endif
+
+`ifdef GPU_TB_TEX_MEM
+// Fast texture memory, 4 MB: one burst at a time, the first word 12 clocks after the address, then one every second clock.
+// Words from the upload port keep it busy for some clocks. It is used once the test sets the route bit (register 14).
+reg  [31:0] tm_mem [0:1048575];
+wire        tm_arvalid, tm_up_wr;
+wire [31:0] tm_araddr, tm_up_wdata;
+wire [7:0]  tm_arlen;
+wire [21:0] tm_up_addr;
+reg         tm_arready, tm_rvalid, tm_rlast;
+reg  [31:0] tm_rdata;
+reg  [19:0] tm_word;
+reg  [8:0]  tm_left;
+reg  [3:0]  tm_wait;
+reg  [2:0]  tm_up_left;
+always @(posedge clk) begin
+    tm_arready <= 1'b0; tm_rvalid <= 1'b0; tm_rlast <= 1'b0;
+    if (!reset_n) begin
+        tm_left <= 9'd0; tm_up_left <= 3'd0;
+    end else begin
+        if (tm_up_wr) begin
+            tm_mem[tm_up_addr[19:0]] <= tm_up_wdata;
+            tm_up_left <= 3'd5;
+        end else if (tm_up_left != 0) tm_up_left <= tm_up_left - 3'd1;
+        if (tm_left == 0) begin
+            if (tm_arvalid && !tm_rvalid && tm_up_left == 0) begin
+                tm_arready <= 1'b1;
+                tm_word <= tm_araddr[21:2]; tm_left <= {1'b0, tm_arlen} + 9'd1; tm_wait <= 4'd11;
+            end
+        end else if (tm_wait != 0) tm_wait <= tm_wait - 4'd1;
+        else begin
+            tm_rvalid <= 1'b1; tm_rdata <= tm_mem[tm_word]; tm_rlast <= tm_left == 9'd1;
+            tm_word <= tm_word + 20'd1; tm_left <= tm_left - 9'd1; tm_wait <= 4'd1;
+        end
+    end
+end
 `endif
 
 gpu_core #(
@@ -401,15 +442,29 @@ gpu_core #(
     .clk(clk),
     .reset_n(reset_n),
     .gpu_enable(1'b1),
-    // Fast texture memory: no tb model — fill-master inputs tied idle,
+    // Fast texture memory (model above under GPU_TB_TEX_MEM): no tb model otherwise — fill-master inputs tied idle,
     // exactly like MiSTer's emu.sv (INCLUDE_TEX_MEM=0) instantiation.
     // Previously left unconnected (Verilator floats inputs to 0), so the
     // explicit ties are behaviour-identical for every existing config.
+`ifdef GPU_TB_TEX_MEM
+    .gpu_tex_mem_arvalid(tm_arvalid),
+    .gpu_tex_mem_arready(tm_arready),
+    .gpu_tex_mem_araddr(tm_araddr),
+    .gpu_tex_mem_arlen(tm_arlen),
+    .gpu_tex_mem_rvalid(tm_rvalid),
+    .gpu_tex_mem_rdata(tm_rdata),
+    .gpu_tex_mem_rlast(tm_rlast),
+    .gpu_tex_mem_up_wr(tm_up_wr),
+    .gpu_tex_mem_up_addr(tm_up_addr),
+    .gpu_tex_mem_up_wdata(tm_up_wdata),
+    .gpu_tex_mem_up_busy(tm_up_left != 0),
+`else
     .gpu_tex_mem_arready(1'b0),
     .gpu_tex_mem_rvalid(1'b0),
     .gpu_tex_mem_rdata(32'b0),
     .gpu_tex_mem_rlast(1'b0),
     .gpu_tex_mem_up_busy(1'b0),
+`endif
 `ifdef INCLUDE_GPU_RENDER_CACHE
     // AXI4 read
     .m_rd_arvalid(gpu_s_rd_arvalid),
@@ -479,6 +534,9 @@ gpu_core #(
 `ifdef INCLUDE_RC_FAST_CLEAR
     .cache_fc_start(gpu_cache_fc_start), .cache_fc_run(gpu_cache_fc_run), .cache_fc_base(gpu_cache_fc_base),
     .cache_fc_value(gpu_cache_fc_value), .cache_fc_done(gpu_cache_fc_done),
+`ifdef INCLUDE_RC_LARGE_CLEAR
+    .cache_fc_lines(gpu_cache_fc_lines),
+`endif
 `endif
 `endif
 `endif
@@ -521,6 +579,9 @@ wire        gpu_cache_soft_reset, gpu_cache_tex_flush;
 wire        gpu_cache_fc_start, gpu_cache_fc_run, gpu_cache_fc_done;
 wire [25:0] gpu_cache_fc_base;
 wire [7:0]  gpu_cache_fc_value;
+`ifdef INCLUDE_RC_LARGE_CLEAR
+wire [13:0] gpu_cache_fc_lines;
+`endif
 `endif
 wire        gpu_cache_busy, gpu_cache_has_lines, gpu_cache_flush_done, gpu_cache_protocol_error;
 wire [25:0] gpu_cache_m_araddr, gpu_cache_m_awaddr;
@@ -557,6 +618,9 @@ gpu_color_depth_cache #(
 `ifdef INCLUDE_RC_FAST_CLEAR
     .fc_start(gpu_cache_fc_start), .fc_run(gpu_cache_fc_run), .fc_base_in(gpu_cache_fc_base),
     .fc_value_in(gpu_cache_fc_value), .fc_done(gpu_cache_fc_done),
+`ifdef INCLUDE_RC_LARGE_CLEAR
+    .fc_lines(gpu_cache_fc_lines),
+`endif
 `endif
     .flush_req((gpu_cache_barrier_req && gpu_cache_has_lines) || gpu_cache_idle_flush
                || gpu_cache_tex_flush_pending),
@@ -705,6 +769,9 @@ localparam [9:0] LAT_VAR_MAX = 10'd60;
 
 reg        rd_active;
 reg [23:0] rd_addr;
+`ifdef INCLUDE_RC_FILL_WRAP
+reg        rd_wrap;            // address bit 0: the burst wraps in its 16-word line, as in axi_sdram_slave.v (INCLUDE_LINE_WRAP)
+`endif
 reg [7:0]  rd_beats_left;
 reg [9:0]  rd_delay;       // 10 bits so the texlat boost (up to ~1023) fits
 
@@ -811,6 +878,9 @@ always @(posedge clk) begin
         if (!rd_active && gpu_rd_arvalid) begin
             rd_active     <= 1;
             rd_addr       <= gpu_rd_araddr[25:2];
+`ifdef INCLUDE_RC_FILL_WRAP
+            rd_wrap       <= gpu_rd_araddr[0];
+`endif
             rd_beats_left <= gpu_rd_arlen;
             rd_delay      <= lat_pick;   // configurable initial latency
             dbg_rd_last_latency <= lat_pick;
@@ -829,6 +899,9 @@ always @(posedge clk) begin
                     rd_active <= 0;
                 end else begin
                     rd_addr       <= rd_addr + 1;
+`ifdef INCLUDE_RC_FILL_WRAP
+                    if (rd_wrap) rd_addr <= {rd_addr[23:4], rd_addr[3:0] + 4'd1};
+`endif
                     rd_beats_left <= rd_beats_left - 1;
                     rd_delay      <= cfg_rd_beat_gap;
                 end

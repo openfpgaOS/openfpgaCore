@@ -37,6 +37,9 @@ localparam PASS=0, OBJECT=1, RAW=2, CLIP=3, CULL=4
 `ifdef INCLUDE_HLP_WIDE
     , WIDE=5 // Half-Life 0x5d: Q24.8 positions, >>22 matrix scale
 `endif
+`ifdef INCLUDE_GEOM_SHORT
+    , SHORT=6 // 0x6a: two words, positions in 1/256 units and matrix scale as 0x5d
+`endif
     ;
 reg [5:0] state;
 reg [2:0] mode;
@@ -92,13 +95,33 @@ reg [2:0] step;
 reg       sending;
 reg [2:0] word;
 `ifdef INCLUDE_HLP_WIDE
+`ifdef INCLUDE_GEOM_SHORT
+wire wide = mode == WIDE || mode == SHORT;
+`else
 wire wide = mode == WIDE;
+`endif
 wire [31:0] row_sum = wide ? accumulator[53:22] : accumulator[47:16];
 `else
 wire wide = 1'b0;
 wire [31:0] row_sum = accumulator[47:16];
 `endif
+`ifdef INCLUDE_GEOM_SHORT
+// Vertices without s and t, which gpu_core keeps from a 0x6b (s, t of the
+// slots from 0 on, passed on as it is): for models whose texture coordinates
+// never change and wait in a command list. The rest is as if sent as 0x5d.
+// 0x6a: 1..32 vertices of two words for the slots from 0 on, {y, x} and
+//       {rgb565, z} in signed 8.8.
+// 0x6c: 1..32 times the first four words of an 0x5d vertex.
+// They leave as 0x5c with four words: {rgb565, slot}, {sy, sx}, 1/z, depth.
 wire vertex_mode = mode == RAW || mode == CLIP || wide;
+reg bare, bare_out;   // of the command being read, of the vertex being sent
+// Bit 31 of the object state's last word: depth times 256. A camera space 16
+// times as large as the world's keeps a model near the eye accurate; its depth
+// is then 16 times that of the world, as gl1's depth range asks for the weapon.
+reg depth_256;
+`else
+wire vertex_mode = mode == RAW || mode == CLIP || wide;
+`endif
 wire [3:0] mac_next = mac_on ? mac + 1'b1 : 4'd0;
 // The clamped divisor is at least 4096 or 65536 if one of its two sources is.
 // Then the quotient begins with 12 or 16 zeros, and the remainder up to there
@@ -173,6 +196,26 @@ function valid_wide;
     end
 endfunction
 `endif
+`ifdef INCLUDE_GEOM_SHORT
+function valid_short;
+    input [12:0] count;
+    begin
+        case (count)
+            2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64: valid_short=1'b1;
+            default: valid_short=1'b0;
+        endcase
+    end
+endfunction
+function valid_bare;
+    input [12:0] count;
+    begin
+        case (count)
+            4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128: valid_bare=1'b1;
+            default: valid_bare=1'b0;
+        endcase
+    end
+endfunction
+`endif
 function signed [15:0] sat16;
     input signed [63:0] value;
     begin
@@ -242,7 +285,11 @@ always @(*) begin
     if (sending) begin
         emit = enable;
         case (word)
+`ifdef INCLUDE_GEOM_SHORT
+            0: emit_data = bare_out ? 32'h5c000004 : 32'h5c000006;
+`else
             0: emit_data = 32'h5c000006;
+`endif
             1: emit_data = {rgb, 11'd0, slot};
             2: emit_data = {sy, sx};
             3: emit_data = zi;
@@ -284,6 +331,9 @@ always @(posedge clk) begin
 `ifdef INCLUDE_GEOM_PIPE
         mac_on <= 1'b0; mac <= 0; projecting <= 1'b0; sending <= 1'b0;
 `endif
+`ifdef INCLUDE_GEOM_SHORT
+        if (!reset_n) depth_256 <= 1'b0;
+`endif
         if (!reset_n || soft_reset) surface_valid <= 0;
         // A viewport must normally be bound before any vertex is submitted.
         if (!reset_n) begin xc <= 0; yc <= 0; xs <= 0; ys <= 0; nearclip <= 0; end
@@ -299,6 +349,9 @@ always @(posedge clk) begin
             DECODE: begin
                 state <= SPACE;
                 mode <= PASS; needed <= 1;
+`ifdef INCLUDE_GEOM_SHORT
+                bare <= header[29];   // 0x6a, 0x6c; not 0x59, 0x5d, 0x56
+`endif
                 if (header[31:24] == 8'h4a && (header[12:0] == 16 || header[12:0] == 17))
                     surface_valid <= 1'b1;
                 if ((header[31:24] == 8'h48 && header[12:0] >= 11)
@@ -325,13 +378,23 @@ always @(posedge clk) begin
                     mode <= WIDE; needed <= 7;
 `endif
 `endif
+`ifdef INCLUDE_GEOM_SHORT
+                end else if (header[31:24] == 8'h6a && valid_short(header[12:0])) begin
+                    mode <= SHORT; needed <= 14; slot <= 5'd31;   // the first vertex adds one
+                end else if (header[31:24] == 8'h6c && valid_bare(header[12:0])) begin
+                    mode <= WIDE; needed <= 14;
+`endif
                 end else if (header[31:24] == 8'h56 && header[12:0] == 8) begin
 `ifdef INCLUDE_GEOM_PIPE
                     mode <= CLIP; needed <= 14;   // and what is still to leave of the vertex before
 `else
                     mode <= CLIP; needed <= 7;
 `endif
+`ifdef INCLUDE_GEOM_SHORT
+                end else if (header[31:24] == 8'h5b && header[12:7] == 0 && header[6:0] != 0) begin   // 1..127 triangles
+`else
                 end else if (header[31:24] == 8'h5b && header[12:0] == 1) begin
+`endif
                     mode <= CULL; needed <= 2;
                 end
             end
@@ -350,6 +413,9 @@ always @(posedge clk) begin
 `ifdef INCLUDE_HLP_WIDE
                          mode == WIDE ||
 `endif
+`ifdef INCLUDE_GEOM_SHORT
+                         mode == SHORT ||
+`endif
                          mode == CLIP || mode == CULL) ? LOAD : COPY;
             COPY: if (take_input) begin
                 if (mode == OBJECT) case (index)
@@ -358,6 +424,9 @@ always @(posedge clk) begin
                     22: xs <= input_data;
                     23: ys <= input_data;
                     24: nearclip <= input_data;
+`ifdef INCLUDE_GEOM_SHORT
+                    25: depth_256 <= input_data[31];
+`endif
                     default: ;
                 endcase
                 remaining <= remaining - 1'b1; index <= index + 1'b1;
@@ -371,7 +440,9 @@ always @(posedge clk) begin
                 remaining <= remaining - 1'b1; index <= index + 1'b1;
                 if (mode == CULL) begin
                     triangle <= input_data; point_addr <= input_data[4:0];
-`ifdef INCLUDE_GEOM_PIPE
+`ifdef INCLUDE_GEOM_SHORT
+                    state <= (!surface_valid || input_data[16:15] == 3) ? (remaining == 1 ? HEADER : SPACE)
+`elsif INCLUDE_GEOM_PIPE
                     state <= (!surface_valid || input_data[16:15] == 3) ? HEADER
 `else
                     state <= (!surface_valid || input_data[16:15] == 3) ? COMMIT
@@ -384,7 +455,9 @@ always @(posedge clk) begin
                         0: begin slot <= input_data[4:0]; rgb <= input_data[31:16]; end
                         1: vx <= input_data;
                         2: vy <= input_data;
-`ifdef INCLUDE_GEOM_PIPE
+`ifdef INCLUDE_GEOM_SHORT
+                        3: begin vz <= input_data; mac_on <= 1'b1; if (bare) state <= MAC_ADDR; end
+`elsif INCLUDE_GEOM_PIPE
                         3: begin vz <= input_data; mac_on <= 1'b1; end
 `else
                         3: vz <= input_data;
@@ -395,6 +468,18 @@ always @(posedge clk) begin
 `else
                         5: begin v <= input_data; row <= 0; column <= 0; state <= MAC_ADDR; end
 `endif
+                        default: ;
+                    endcase
+`endif
+`ifdef INCLUDE_GEOM_SHORT
+                end else if (mode == SHORT) begin
+                    case (index)
+                        0: begin vx <= {{16{input_data[15]}},input_data[15:0]};
+                                 vy <= {{16{input_data[31]}},input_data[31:16]};
+                                 slot <= slot + 1'b1; end
+                        1: begin vz <= {{16{input_data[15]}},input_data[15:0]};
+                                 mac_on <= 1'b1; state <= MAC_ADDR;
+                                 rgb <= input_data[31:16]; end
                         default: ;
                     endcase
 `endif
@@ -499,6 +584,10 @@ mode == RAW ?
                 quotient <= next_quotient; remainder <= next_remainder;
                 iterations <= iterations - 1'b1;
                 if (iterations == 1) begin
+`ifdef INCLUDE_GEOM_SHORT
+                    zi <= mode != CLIP ? {6'd0,next_quotient[31:6]} : next_quotient[31:0];
+                    if (mode != CLIP) depth <= next_quotient[31:0];
+`else
                     zi <= 
 `ifdef INCLUDE_HLP_WIDE
 (mode == RAW || mode == WIDE) ?
@@ -513,6 +602,7 @@ if (mode == RAW || mode == WIDE) depth
 if (mode == RAW) depth
 `endif
  <= next_quotient[31:0];
+`endif
                     state <= RX_START;
 `ifdef INCLUDE_GEOM_PIPE
                     projecting <= 1'b1; step <= 0;
@@ -586,7 +676,12 @@ ratio <= product[47:16];
             end
             CULL_H: state <= (det_zero_q
                             || (triangle[15] && det_neg_q)
-                            || (triangle[16] && !det_neg_q)) ? HEADER : TRI_HEADER;
+                            || (triangle[16] && !det_neg_q)) ?
+`ifdef INCLUDE_GEOM_SHORT
+                             (remaining != 0 ? SPACE : HEADER) : TRI_HEADER;
+`else
+                             HEADER : TRI_HEADER;
+`endif
 `else
             CULL_A: state <= CULL_B;
             CULL_B: begin point0 <= point_q; point_addr <= triangle[9:5]; state <= CULL_C; end
@@ -612,7 +707,9 @@ ratio <= product[47:16];
 `endif
 `endif
             TRI_HEADER: state <= TRI_WORD;
-`ifdef INCLUDE_GEOM_PIPE
+`ifdef INCLUDE_GEOM_SHORT
+            TRI_WORD: state <= remaining != 0 ? SPACE : HEADER;
+`elsif INCLUDE_GEOM_PIPE
             TRI_WORD: state <= HEADER;
 `else
             TRI_WORD: state <= COMMIT;
@@ -649,11 +746,23 @@ state <= mode == RAW && remaining != 0 ? SPACE : HEADER;
             projected <= step == 5 ? ($signed({{32{xc[31]}},xc}) <<< 4) + (product >>> 12)
                                    : $signed({{32{yc[31]}},yc}) - (product >>> 16);
             if (step == 5) begin sending <= 1'b1; word <= 0; end   // word 2 leaves after step 7
+`ifdef INCLUDE_GEOM_SHORT
+            if (step == 5) bare_out <= bare;
+`endif
+`ifdef INCLUDE_GEOM_SHORT
+            // Steps 0 and 1 have used the depth for the projection.
+            if (step == 2 && depth_256 && mode != CLIP)
+                depth <= {1'b0, depth[22:0] | {23{depth[31:23] != 0}}, 8'd0};
+`endif
             if (step == 6) sx <= sat16(projected);
             if (step == 7) begin sy <= sat16(projected); projecting <= 1'b0; end
         end
         if (sending) begin
+`ifdef INCLUDE_GEOM_SHORT
+            word <= word == 3 && bare_out ? 3'd6 : word + 1'b1;
+`else
             word <= word + 1'b1;
+`endif
             if (word == 6) sending <= 1'b0;
         end
 `endif
@@ -669,6 +778,9 @@ state <= mode == RAW && remaining != 0 ? SPACE : HEADER;
 `endif
         surface_valid <= (!reset_n || soft_reset) ? 1'b0 : surface_valid;
         if (!reset_n) begin xc <= 0; yc <= 0; xs <= 0; ys <= 0; nearclip <= 0; end
+`ifdef INCLUDE_GEOM_SHORT
+        if (!reset_n) depth_256 <= 1'b0;
+`endif
     end
 `endif
 end

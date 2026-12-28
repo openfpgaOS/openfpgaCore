@@ -27,6 +27,22 @@
 
 `default_nettype none
 
+`ifdef INCLUDE_ROW_FLOW
+// pocket_row_flow prepares the rows, up to 15 ahead. It takes the place of the
+// look-ahead by one row and of the perspective unit in this file.
+`undef INCLUDE_SPAN_LOOKAHEAD
+`undef INCLUDE_SPAN_EARLY
+`endif
+`ifdef INCLUDE_TRI_AHEAD
+`ifndef INCLUDE_ROW_FLOW
+INCLUDE_TRI_AHEAD_needs_INCLUDE_ROW_FLOW error();
+`endif
+// The pixels have a state of their own, beside the command processor's.
+`define GPU_PIX_STATE pix_state
+`else
+`define GPU_PIX_STATE state
+`endif
+
 module gpu_core #(
     // os20 keeps affine texturing, colormaps and translucency, but its
     // ScummVM/Diablo clients do not use perspective or depth. Disabled
@@ -359,6 +375,9 @@ module gpu_core #(
     output wire [25:0]           cache_fc_base,
     output wire [7:0]            cache_fc_value,
     output wire                  cache_fc_run,      // from the next clock on, one clock per line of the region
+`ifdef INCLUDE_RC_LARGE_CLEAR
+    output wire [13:0]           cache_fc_lines,    // lines of the region; complete while cache_fc_run is high
+`endif
     input  wire                  cache_fc_done,     // all bits are written
 `endif
     output wire        cache_soft_reset,
@@ -464,9 +483,11 @@ reg signed [15:0] gc_p0a_ls, gc_p0a_lt;    // unwrapped texel coordinate + const
 reg [25:0] gc_p0_lm_offset;                // byte offset of the luxel in the atlas
 `define GC_ALPHA_META (gc_lm_on ? gc_p0_lm_offset : fp_tex_offset)
 `define GC_PORTB_WIDE gc_lm_on
+`define GC_PORTB_USED (gc_lm_on || hlp_alpha_texture)
 `else
 `define GC_ALPHA_META fp_tex_offset
 `define GC_PORTB_WIDE 1'b0
+`define GC_PORTB_USED hlp_alpha_texture
 `endif
 `ifdef GC_TEX_UPLOAD_CMD
 // Command 0x67, texture upload in the stream (SPEC 4.3).  1 + n words:
@@ -516,6 +537,9 @@ reg [25:0] palookup_base;
 // texture to the SAME byte offset the app addresses it at.  Toggle only while
 // the GPU is idle (no in-flight tex fill) so the fill-response routing can't
 // switch domains mid-burst.  Held constant 0 when INCLUDE_TEX_MEM == 0.
+`ifdef INCLUDE_TEX_DITHER
+reg tex_dither_switch = 1'b0;
+`endif
 reg gpu_tex_mem_route;
 
 // Fast-texture upload state.  gpu_tex_mem_up_ptr is the running word pointer
@@ -579,6 +603,10 @@ wire [15:0] ring_rdptr_bytes = {2'b0, upload_rdptr, 2'b0};
 wire transluc_upload_busy;
 
 assign busy = dma_busy || transluc_upload_busy || !ring_empty || (state != S_IDLE)
+`ifdef INCLUDE_TRI_AHEAD
+            || (pix_state != S_IDLE)
+            || !fb_write_drain_complete        // pixels on their way to the render cache
+`endif
             || geometry_worker_busy
 `ifdef INCLUDE_HLP_FETCH
             || hlp_fetch_busy
@@ -755,6 +783,9 @@ always @(posedge clk) begin
                     // so the redirect mux always selects the SDRAM master).
                     if (INCLUDE_TEX_MEM != 0)
                         gpu_tex_mem_route <= reg_wdata[0];
+`ifdef INCLUDE_TEX_DITHER
+                    tex_dither_switch <= reg_wdata[1];
+`endif
                 end
                 4'd15: begin // GPU_TEX_MEM_UP_DATA: write data word, auto-inc ptr
                     // No-op when INCLUDE_TEX_MEM == 0 (no fast-tex controller).
@@ -841,7 +872,7 @@ end
 reg [3:0] profile_select;
 reg [31:0] profile_cycles [0:14];
 wire [14:0] profile_events = {
-    (m_wr_inflight != 0), dma_busy, (state == S_FRAG_PIPE),
+    (m_wr_inflight != 0), dma_busy, (`GPU_PIX_STATE == S_FRAG_PIPE),
     fp_pipe_shift_blocked,
     (GPU_WRITE_COMBINE && fbwq_req_valid && !wc_input_ready),
     (tex_req_valid && !tex_req_ready),
@@ -902,8 +933,25 @@ always @(*) begin
 `ifdef INCLUDE_HLP_FRAGMENT
 `ifdef GC_STATUS_BITS
                               // 18 texture upload command (0x67)   19 lightmap unit (0x66)
-`ifdef INCLUDE_SCREEN_TINT
+`ifdef INCLUDE_GEOM_SHORT
+                              // 24: marked clears of up to 20 lines x 511 rows
+                              // 23: vertices without s and t (0x6a, 0x6c) and their s and t (0x6b), 0x5b with
+                              // several triangles, 0x60 with one word, depth factor (0x50); 22: screen tint
+`ifdef INCLUDE_RC_LARGE_CLEAR
+`ifdef INCLUDE_TEX_PALETTE
+                              6'b0, 1'b1, 1'b1, 1'b1, 1'b1, 2'b0,   // 25: 8-bit texels with a palette (0x6d)
+`else
+                              7'b0, 1'b1, 1'b1, 1'b1, 2'b0,
+`endif
+`else
+                              8'b0, 1'b1, 1'b1, 2'b0,
+`endif
+`elsif INCLUDE_SCREEN_TINT
+`ifdef INCLUDE_RC_LARGE_CLEAR
+                              7'b0, 1'b1, 1'b0, 1'b1, 2'b0,
+`else
                               9'b0, 1'b1, 2'b0,   // 22 screen tint (0x60 control bit 6)
+`endif
 `elsif INCLUDE_GPU_FASTPATH
                               12'b0,
 `endif
@@ -1166,7 +1214,7 @@ wire        cmap_req_valid_b = cmap_pending_valid;
 wire [25:0] cmap_req_addr_b = cmap_pending_addr;
 wire [15:0] cmap_resp_data_b;
 wire [7:0]  cmap_rd_data = cmap_resp_data_b[7:0];
-wire        cmap_resp_pop_b = (state == S_FRAG_PIPE)
+wire        cmap_resp_pop_b = (`GPU_PIX_STATE == S_FRAG_PIPE)
                            && !(fp_pipe_shift_blocked || cmap_pipe_wait)
 `ifdef INCLUDE_HLP_FRAGMENT
                            && p2h1_valid && p2h1_flags[SPAN_COLORMAP];
@@ -1749,6 +1797,12 @@ localparam CMD_LOAD_VERT_LIT          = 8'h57;  // T4: transform+light one vert 
 localparam CMD_LOAD_GEOMETRY          = 8'h59;  // 1..3 packed vertices (worker: 1..32)
 localparam CMD_DRAW_GEOMETRY_TRI      = 8'h5B;  // indexed draw with explicit culling
 localparam CMD_LOAD_PROJECTED         = 8'h5C;  // worker output: slot/RGB, xy, zi, s, t, depth
+`ifdef INCLUDE_GEOM_SHORT
+`ifndef INCLUDE_VTX_THROUGH
+initial $fatal(1, "INCLUDE_GEOM_SHORT needs INCLUDE_VTX_THROUGH");
+`endif
+localparam CMD_LOAD_TEXCOORDS         = 8'h6B;  // s, t of the vertex slots from 0 on, up to 32 pairs
+`endif
 localparam SM64_GEOMETRY = `ifdef INCLUDE_GPU_SM64_GEOMETRY 1 `else 0 `endif;
 localparam CMD_LOAD_VERT_CLIP         = 8'h56;  // T3: park ONE pre-transformed clip-space
                                                 //   vert {x,y,w} in the cache (XF_CLIP_FEED,
@@ -1852,14 +1906,39 @@ reg sp_count_nz_r = 1'b0, sp_count_one_r = 1'b0;
 // sp_light_step is signed Q6.16, the per-pixel x delta.  Direct-affine
 // records set sp_light_step = 0 for flat lighting.
 reg signed [23:0] sp_light_q;
+`ifdef INCLUDE_ROW_FLOW
+wire signed [23:0] sp_light_step, sp_R_step, sp_B_step;     // these and sp_zc_step from pocket_row_flow
+`else
 reg signed [23:0] sp_light_step;
+`endif
+`ifdef INCLUDE_LIGHT_CLAMP
+// At the edge of a triangle the light can be a fraction of a step out of its
+// range. Below zero it wrapped to full light: single bright pixels on edges
+// whose light is 0 in a channel.
+function [5:0] light_clamp;
+    input [7:0] whole;      // signed
+    input [5:0] top;
+    light_clamp = whole[7] ? 6'd0 : |(whole[6:0] & {1'b1, ~top}) ? top : whole[5:0];
+endfunction
+wire [5:0]        sp_light = light_clamp(sp_light_q[23:16], 6'd63);
+`else
 wire [5:0]        sp_light = sp_light_q[21:16];
+`endif
 // Truecolor RGB Gouraud red/blue per-pixel accumulators (green = sp_light).
 // 5-bit channels read from [20:16].
+`ifdef INCLUDE_ROW_FLOW
+reg signed [23:0] sp_R_q, sp_B_q;
+`else
 reg signed [23:0] sp_R_q, sp_R_step;
 reg signed [23:0] sp_B_q, sp_B_step;
+`endif
+`ifdef INCLUDE_LIGHT_CLAMP
+wire [4:0]        sp_R = light_clamp(sp_R_q[23:16], 6'd31);
+wire [4:0]        sp_B = light_clamp(sp_B_q[23:16], 6'd31);
+`else
 wire [4:0]        sp_R = sp_R_q[20:16];
 wire [4:0]        sp_B = sp_B_q[20:16];
+`endif
 // Combiner D (additive) per-pixel accumulators — second per-vertex RGB triple
 // interpolated identically to R/light/B; consumed by rgb565_cd_finish.  Kept in
 // ALM (ramstyle logic) — the texel*C+D pipeline must not spill to M10K.
@@ -1888,6 +1967,11 @@ reg [3:0]  sp_colormap_id;
 wire signed [GPU_ADDR_W-1:0] sp_fb_stride = spanprod_fb_minor_step;
 reg [15:0] sp_tex_width;
 reg        sp_truecolor;       // sticky: this surface renders direct RGB565
+`ifdef INCLUDE_TEX_PALETTE
+reg        sp_tex_wide;        // 16 bits per texel
+reg        sp_tex_pal;         // 8 bits per texel, looked up in tex_palette
+reg [3:0]  sp_pal_base;        // first entry / 32
+`endif
 reg        sp_rgb;             // sticky: this surface modulates by per-vertex RGB (0x4E)
 reg        sp_blend;           // sticky: src-over alpha blend (OF_GPU_SPAN_BLEND)
 reg [7:0]  sp_const_alpha;     // sticky: per-surface src alpha (0x4A word 16)
@@ -1949,7 +2033,11 @@ reg signed [31:0] sp_z_value_step;
 // exactly as the former dedicated z pipe produced.
 reg [37:0] zc_s1;  reg [15:0] zc_s2;
 reg signed [31:0] sp_zc_la;      // lookahead: value + 2*step (mode-selected)
+`ifdef INCLUDE_ROW_FLOW
+wire signed [31:0] sp_zc_step;
+`else
 reg signed [31:0] sp_zc_step;    // per-pixel step for sp_zc_la (mode-selected)
+`endif
 reg [1:0]  g_zwarm;              // span-start fill counter (2 -> 0), direct-color builds only
 reg        sp_q29_z_enable;
 // Free-running registered copy of the z-step plane operand (timing: 99 of
@@ -2004,6 +2092,9 @@ reg [15:0] spanprod_tex_h_mask;
 reg [3:0]  spanprod_flags;
 reg [3:0]  spanprod_colormap_id;
 reg        spanprod_truecolor;   // staged direct-color flag (control word bit 7)
+`ifdef INCLUDE_TEX_PALETTE
+reg        spanprod_tex_pal;     // staged: 8-bit texels through the palette (control word bit 14)
+`endif
 reg        spanprod_blend;       // staged alpha-blend flag (control flag bit 1)
 reg [7:0]  spanprod_const_alpha; // staged per-surface src alpha (0x4A word 16)
 reg        spanprod_attr_persp;
@@ -2030,17 +2121,33 @@ reg        spanprod_z_test;
 // coincide with a consumed read (payload/derive states vs the S_SPANPROD
 // walk), and the staging had no reset before, so last-written-value
 // semantics are preserved exactly.
+`ifdef INCLUDE_TRI_AHEAD
+(* ramstyle = "M10K, no_rw_check" *) reg signed [31:0] spanprod_pl_origin [0:31];     // one half per triangle
+`else
 (* ramstyle = "M10K, no_rw_check" *) reg signed [31:0] spanprod_pl_origin [0:15];
+`endif
+`ifdef INCLUDE_TRI_AHEAD
+(* ramstyle = "M10K, no_rw_check" *) reg signed [31:0] spanprod_pl_du     [0:31];     // one half per triangle
+`else
 (* ramstyle = "M10K, no_rw_check" *) reg signed [31:0] spanprod_pl_du     [0:15];
+`endif
+`ifdef INCLUDE_TRI_AHEAD
+(* ramstyle = "M10K, no_rw_check" *) reg signed [31:0] spanprod_pl_dv     [0:31];     // one half per triangle
+`else
 (* ramstyle = "M10K, no_rw_check" *) reg signed [31:0] spanprod_pl_dv     [0:15];
+`endif
 // Walk-time pre-captures of (span_axis ? dv : du) for the two planes whose
 // walk slots run UNCONDITIONALLY on every parametric record (chain
 // 0 -> [5] -> 1 -> 2): loaded when launch slot 1/2 fires, consumed at EMIT.
 // Bit-exact vs the old EMIT-time staging-reg mux because the plane rows and
 // span_axis are only written in payload/derive states — never between a
 // record's walk and its EMIT (q29_zstep_op_r is the precedent).
+`ifdef INCLUDE_ROW_FLOW
+wire signed [31:0] spanprod_attr0_step_pre = 32'sd0, spanprod_attr1_step_pre = 32'sd0;     // pocket_row_flow reads them itself
+`else
 reg signed [31:0] spanprod_attr0_step_pre;
 reg signed [31:0] spanprod_attr1_step_pre;
+`endif
 // Flop mirrors for the CONDITIONALLY-walked planes' du/dv, written wherever
 // the corresponding array row is written.  Their EMIT reads (sp_zinv_step /
 // sp_z_value_step / sp_zc_step / sp_light_step / sp_R,B,Dr,Dg,Db_step) are
@@ -2132,7 +2239,17 @@ reg [3:0]  spanprod_sstep_zeroed;
 // already share the same address and select. Leave mixed loaders unchanged.
 localparam PACK_TRI_UV = !INCLUDE_PARAM_SPAN_LIST && !INCLUDE_PARAM_TRI
                       && !INCLUDE_COLUMN_LIST_EFF && !INCLUDE_COMPACT_SPAN;
+`ifdef INCLUDE_TRI_LEAN
+// {count, v, u}: the count uses the block's spare bits. A corner's x is Q12.4
+// in 16 bits, so 12 bits hold the first pixel, and a span has at most 4,095.
+`ifndef INCLUDE_ROW_FLOW
+(* ramstyle = "M10K, no_rw_check" *) reg [39:0] spanprod_uv [0:3];
+reg [39:0] spanprod_cur_rec;
+reg [3:0]  spanprod_cnt_nz;    // the stored count is not zero
+`endif
+`else
 (* ramstyle = "M10K, no_rw_check" *) reg [31:0] spanprod_uv [0:3];
+`endif
 `endif
 (* ramstyle = "M10K, no_rw_check" *) reg signed [15:0] spanprod_u [0:3];
 (* ramstyle = "M10K, no_rw_check" *) reg signed [15:0] spanprod_v [0:3];
@@ -2143,6 +2260,17 @@ localparam PACK_TRI_UV = !INCLUDE_PARAM_SPAN_LIST && !INCLUDE_PARAM_TRI
 `else
 (* ramstyle = "M10K, no_rw_check" *) reg [15:0] spanprod_count [0:3];
 `endif
+`ifdef INCLUDE_ROW_FLOW
+// The next row and the next segment of 16 pixels, from pocket_row_flow
+wire                     flow_row_valid, flow_rows_open, flow_flat, flow_seg_valid;
+wire        [11:0]       flow_count;
+wire [GPU_ADDR_W-1:0]    spanprod_fb_addr_r, spanprod_z_addr_r;
+wire signed [23:0]       spanprod_light_start_r, spanprod_R_start_r, spanprod_B_start_r;
+wire signed [31:0]       spanprod_depth_start_r;
+wire signed [31:0]       flow_s, flow_t, flow_sstep, flow_tstep, flow_scc, flow_tcc;
+wire signed [31:0]       spanprod_attr0_start_r = 32'sd0, spanprod_attr1_start_r = 32'sd0, spanprod_attr2_start_r = 32'sd0;
+wire signed [23:0]       spanprod_Dr_start_r = 24'sd0, spanprod_Dg_start_r = 24'sd0, spanprod_Db_start_r = 24'sd0;
+`else
 reg [GPU_ADDR_W-1:0] spanprod_fb_addr_r;
 reg [GPU_ADDR_W-1:0] spanprod_z_addr_r;
 reg signed [31:0] spanprod_attr0_start_r;
@@ -2152,6 +2280,7 @@ reg signed [23:0] spanprod_light_start_r;
 reg signed [23:0] spanprod_R_start_r, spanprod_B_start_r;
 reg signed [23:0] spanprod_Dr_start_r, spanprod_Dg_start_r, spanprod_Db_start_r;
 reg signed [31:0] spanprod_depth_start_r;
+`endif
 (* ramstyle = "M10K, no_rw_check" *) reg [GPU_ADDR_W-1:0] spanprod_direct_fb_addr [0:3];
 (* ramstyle = "M10K, no_rw_check" *) reg [GPU_ADDR_W-1:0] spanprod_direct_tex_addr [0:3];
 (* ramstyle = "M10K, no_rw_check" *) reg signed [31:0] spanprod_direct_s [0:3];
@@ -2160,8 +2289,14 @@ reg signed [31:0] spanprod_depth_start_r;
 (* ramstyle = "M10K, no_rw_check" *) reg signed [31:0] spanprod_direct_tstep [0:3];
 (* ramstyle = "MLAB, no_rw_check" *) reg [3:0]  spanprod_direct_colormap_id [0:3];
 (* ramstyle = "MLAB, no_rw_check" *) reg [5:0]  spanprod_direct_light [0:3];
+`ifdef INCLUDE_ROW_FLOW
+`elsif INCLUDE_TRI_LEAN
+wire signed [15:0] spanprod_cur_u = {{4{spanprod_cur_rec[11]}}, spanprod_cur_rec[11:0]};
+wire signed [15:0] spanprod_cur_v = spanprod_cur_rec[27:12];
+`else
 reg signed [15:0] spanprod_cur_u;
 reg signed [15:0] spanprod_cur_v;
+`endif
 wire [15:0] spanprod_cur_count;
 wire        spanprod_cur_nonzero;
 reg [GPU_ADDR_W-1:0] spanprod_cur_direct_fb_addr;
@@ -2304,6 +2439,9 @@ task load_param_span_list_payload_word;
                                               : 2'd0} + 16'd1;
                     spanprod_flags        <= span_flags_from_wire(data[27:20]);
                     spanprod_truecolor    <= INCLUDE_DIRECT_COLOR && data[27];
+`ifdef INCLUDE_TEX_PALETTE
+                    spanprod_tex_pal      <= 1'b0;   // compact 0x48 path: no palette
+`endif
                     spanprod_mirror_s     <= 1'b0;   // compact 0x48 path: no mirror
                     spanprod_mirror_t     <= 1'b0;
                     spanprod_cd_combine   <= 1'b0;   // compact 0x48 path: no combine
@@ -2375,8 +2513,17 @@ task load_param_span_list_payload_word;
 `else
                 6'd0:  spanprod_fb_base <= data[GPU_ADDR_W-1:0];
 `endif
+`ifdef INCLUDE_TRI_LEAN
+                // Rows 0 and 5 hold the address steps, the major one in du and the
+                // minor one in dv; the pixels' own step stays in a register, too.
+                6'd1:  begin spanprod_fb_major_step <= data[GPU_ADDR_W-1:0];
+                             store_pl_du(4'd0, {{(32-GPU_ADDR_W){data[GPU_ADDR_W-1]}}, data[GPU_ADDR_W-1:0]}); end
+                6'd2:  begin spanprod_fb_minor_step <= data[GPU_ADDR_W-1:0];
+                             store_pl_dv(4'd0, {{(32-GPU_ADDR_W){data[GPU_ADDR_W-1]}}, data[GPU_ADDR_W-1:0]}); end
+`else
                 6'd1:  spanprod_fb_major_step <= data[GPU_ADDR_W-1:0];
                 6'd2:  spanprod_fb_minor_step <= data[GPU_ADDR_W-1:0];
+`endif
                 6'd3:  spanprod_tex_addr <= data[GPU_ADDR_W-1:0];
                 6'd4:  begin spanprod_tex_width <= data[15:0];
                              spanprod_tex_width_nz <= (data[15:0] != 16'd0); end
@@ -2386,6 +2533,9 @@ task load_param_span_list_payload_word;
                     spanprod_direct_affine <= 1'b0;
                     spanprod_flags         <= span_flags_from_wire(data[7:0]);
                     spanprod_truecolor     <= INCLUDE_DIRECT_COLOR && data[7];
+`ifdef INCLUDE_TEX_PALETTE
+                    spanprod_tex_pal       <= INCLUDE_DIRECT_COLOR && data[7] && data[14];
+`endif
                     spanprod_blend         <= INCLUDE_DIRECT_COLOR && data[1];  // OF_GPU_SPAN_BLEND
                     spanprod_const_alpha   <= 8'd0;   // default; 17-word 0x4A overrides at w16
                     spanprod_colormap_id   <= data[11:8];
@@ -2406,7 +2556,9 @@ task load_param_span_list_payload_word;
                            ((data[23:20] == PARAM_RECORD_U16V16_COUNT16)
                             && (data[19:17] == 3'd0)
                             && !data[15]
+`ifndef INCLUDE_TEX_PALETTE
                             && !data[14]
+`endif
                             && (!data[13] || data[12])
                             && (!data[12] || GPU_ENABLE_PERSP)
                             && !data[27]
@@ -2445,7 +2597,14 @@ task load_param_span_list_payload_word;
                     store_pl_dv(4'd4, {{8{data[23]}}, data[23:0]});
                     spanprod_light_dv <= data[23:0];
                 end
-`ifdef INCLUDE_GPU_CLAMP_FLAGS_PIPE
+`ifdef INCLUDE_TRI_LEAN
+                // The upper halves are compared, the lower ones only count for the
+                // test against zero: one bit is enough.
+                6'd20: spanprod_clamp0_min <= {data[31:16], 15'd0, |data[15:0]};
+                6'd21: spanprod_clamp0_max <= {data[31:16], 15'd0, |data[15:0]};
+                6'd22: spanprod_clamp1_min <= {data[31:16], 15'd0, |data[15:0]};
+                6'd23: spanprod_clamp1_max <= {data[31:16], 15'd0, |data[15:0]};
+`elsif INCLUDE_GPU_CLAMP_FLAGS_PIPE
                 6'd20: spanprod_clamp0_min <= data;
                 6'd21: spanprod_clamp0_max <= data;
                 6'd22: spanprod_clamp1_min <= data;
@@ -2465,8 +2624,15 @@ task load_param_span_list_payload_word;
 `else
                 6'd26: spanprod_z_base <= data[GPU_ADDR_W-1:0];
 `endif
+`ifdef INCLUDE_TRI_LEAN
+                6'd27: begin spanprod_z_major_step <= data[GPU_ADDR_W-1:0];
+                             store_pl_du(4'd5, {{(32-GPU_ADDR_W){data[GPU_ADDR_W-1]}}, data[GPU_ADDR_W-1:0]}); end
+                6'd28: begin spanprod_z_minor_step <= data[GPU_ADDR_W-1:0];
+                             store_pl_dv(4'd5, {{(32-GPU_ADDR_W){data[GPU_ADDR_W-1]}}, data[GPU_ADDR_W-1:0]}); end
+`else
                 6'd27: spanprod_z_major_step <= data[GPU_ADDR_W-1:0];
                 6'd28: spanprod_z_minor_step <= data[GPU_ADDR_W-1:0];
+`endif
                 6'd29: begin
                     if (data[15:0] == 16'd0) begin
                         spanprod_record_count <= 3'd0;
@@ -2769,22 +2935,24 @@ reg span_la_chunk;
 initial $fatal(1, "INCLUDE_SPAN_EARLY needs INCLUDE_DERIVE_PIPELINE");
 `endif
 // The same steps also prepare a triangle's first span during its set-up.
-wire span_la_state = state==S_FRAG_PIPE || state==S_TRI_DERIVE;
+wire span_la_state = `GPU_PIX_STATE==S_FRAG_PIPE || state==S_TRI_DERIVE;
 wire span_la_select = span_la_state && span_la==LA_SELECT;
 wire span_la_setup = span_la_state && span_la==LA_SETUP;
 wire span_la_capture = span_la_state && span_la==LA_CAPTURE;
 `else
-wire span_la_select = state==S_FRAG_PIPE && span_la==LA_SELECT;
-wire span_la_setup = state==S_FRAG_PIPE && span_la==LA_SETUP;
-wire span_la_capture = state==S_FRAG_PIPE && span_la==LA_CAPTURE;
+wire span_la_select = `GPU_PIX_STATE==S_FRAG_PIPE && span_la==LA_SELECT;
+wire span_la_setup = `GPU_PIX_STATE==S_FRAG_PIPE && span_la==LA_SETUP;
+wire span_la_capture = `GPU_PIX_STATE==S_FRAG_PIPE && span_la==LA_CAPTURE;
 `endif
 wire span_la_owned = span_la!=LA_IDLE;
 // A live lookahead owner was armed only by the walker-qualified EMIT.
 // Command flags cannot change until it retires or reset clears span_la.
 wire span_la_eligible = spanprod_active && tex_route
   && !spanprod_direct_affine && (span_la_chunk || spanprod_idx<spanprod_last_idx)
+`ifndef INCLUDE_ZWO_LOOKAHEAD
   // Write-only depth can overtake old color when FB/Z aliases. Keep serial.
   && !(sp_z_write_enable && !sp_z_test_enable)
+`endif
 `ifdef INCLUDE_Z_PREFETCH
   && 1'b0 // Its EMIT reuses p3_z_addr and requires an empty old tail.
 `endif
@@ -2800,11 +2968,22 @@ wire spanprod_setup_phase = state==S_SPANPROD_SETUP || span_la_setup;
 wire spanprod_capture_phase = state==S_SPANPROD_CAPTURE || span_la_capture;
 wire spanprod_select = reset_n && !soft_reset
   && (state==S_SPANPROD_SELECT || span_la_select);
+`ifdef INCLUDE_ROW_FLOW
+wire spanprod_cur_s_zeroed = 1'b1, spanprod_cur_sstep_zeroed = 1'b1, spanprod_cur_cmap_valid = 1'b0;
+wire signed [31:0] spanprod_cur_s_raw = 32'sd0, spanprod_cur_sstep_raw = 32'sd0;
+wire [3:0] spanprod_cur_cmap_raw = 4'd0;
+assign spanprod_cur_count = {4'd0, flow_count};
+assign spanprod_cur_nonzero = 1'b1;     // the edge walker delivers no empty rows
+`else
 reg spanprod_cur_valid;
 reg spanprod_cur_count_valid;
 reg spanprod_cur_s_zeroed, spanprod_cur_sstep_zeroed;
 reg spanprod_cur_cmap_valid;
+`ifdef INCLUDE_TRI_LEAN
+wire [15:0] spanprod_cur_count_raw = {4'd0, spanprod_cur_rec[39:28]};
+`else
 reg [15:0] spanprod_cur_count_raw;
+`endif
 reg signed [31:0] spanprod_cur_s_raw, spanprod_cur_sstep_raw;
 reg [3:0] spanprod_cur_cmap_raw;
 always @(posedge clk) begin
@@ -2813,6 +2992,9 @@ always @(posedge clk) begin
     else if (spanprod_select)
         spanprod_cur_valid <= 1'b1;
     if (spanprod_select) begin
+`ifdef INCLUDE_TRI_LEAN
+        spanprod_cur_rec <= spanprod_uv[spanprod_read_idx];
+`else
 `ifdef OS30_PACK_UV
         if (PACK_TRI_UV)
             {spanprod_cur_v, spanprod_cur_u} <= spanprod_uv[spanprod_read_idx];
@@ -2824,6 +3006,7 @@ always @(posedge clk) begin
         end
 `endif
         spanprod_cur_count_raw <= spanprod_count[spanprod_read_idx];
+`endif
         spanprod_cur_count_valid <= spanprod_cnt_valid[spanprod_read_idx];
         if (INCLUDE_COMPACT_SPAN != 0) begin
             spanprod_cur_direct_fb_addr <= spanprod_direct_fb_addr[spanprod_read_idx];
@@ -2857,7 +3040,11 @@ always @(posedge clk)
     if (!reset_n || soft_reset)
         spanprod_cur_nonzero_r <= 1'b0;
     else if (spanprod_select)
+`ifdef INCLUDE_TRI_LEAN
+        spanprod_cur_nonzero_r <= spanprod_cnt_valid[spanprod_read_idx] && spanprod_cnt_nz[spanprod_read_idx];
+`else
         spanprod_cur_nonzero_r <= spanprod_cnt_valid[spanprod_read_idx] && (spanprod_count[spanprod_read_idx] != 16'd0);
+`endif
 assign spanprod_cur_nonzero = spanprod_cur_nonzero_r;
 `ifdef VERILATOR
 reg nz_known;   // a snapshot from a model without this register restores the counts but not the register
@@ -2868,6 +3055,7 @@ end
 `endif
 `else
 assign spanprod_cur_nonzero = (spanprod_cur_count != 16'd0);
+`endif
 `endif
 assign spanprod_cur_direct_s = spanprod_cur_s_zeroed ? 32'sd0 : spanprod_cur_s_raw;
 assign spanprod_cur_direct_sstep = spanprod_cur_sstep_zeroed ? 32'sd0 : spanprod_cur_sstep_raw;
@@ -2993,18 +3181,36 @@ endfunction
 // Prefetch the next walk slot into synchronous plane RAM outputs. SETUP
 // launches the framebuffer product; MUL_WAIT and CAPTURE advance the launch
 // pointer once per cycle. The origin pointer follows the capture schedule.
+`ifdef INCLUDE_TRI_AHEAD
+// Rows 0 and 5, the addresses' planes, belong to the surface: it only changes
+// when no pixel is left. The others lie in the half of their triangle.
+`define PL_ROW(row, half) {(half) && (row) != 4'd0 && (row) != 4'd5, row}
+`else
+`define PL_ROW(row, half) row
+`endif
+`ifdef INCLUDE_ROW_FLOW
+wire [3:0] spanprod_plane_launch_addr, spanprod_plane_origin_addr;
+`else
+`ifdef INCLUDE_TRI_LEAN
+// SELECT reads row 0, the framebuffer's steps, for the product launched in SETUP.
+wire [3:0] spanprod_plane_launch_addr = spanprod_select ? 4'd0 : spanprod_setup_phase
+    ? spanprod_next_calc(4'd0) : spanprod_next_calc(spanprod_launch_step);
+`else
 wire [3:0] spanprod_plane_launch_addr = spanprod_setup_phase
     ? spanprod_next_calc(4'd0) : spanprod_next_calc(spanprod_launch_step);
+`endif
 wire [3:0] spanprod_plane_origin_addr = spanprod_capture_phase
     ? spanprod_next_calc(spanprod_calc_step) : spanprod_calc_step;
+`endif
 reg signed [31:0] spanprod_plane_du, spanprod_plane_dv;
 reg signed [31:0] spanprod_plane_origin;
 always @(posedge clk) begin
-    spanprod_plane_du <= spanprod_pl_du[spanprod_plane_launch_addr];
-    spanprod_plane_dv <= spanprod_pl_dv[spanprod_plane_launch_addr];
-    spanprod_plane_origin <= spanprod_pl_origin[spanprod_plane_origin_addr];
+    spanprod_plane_du <= spanprod_pl_du[`PL_ROW(spanprod_plane_launch_addr, pl_bank)];
+    spanprod_plane_dv <= spanprod_pl_dv[`PL_ROW(spanprod_plane_launch_addr, pl_bank)];
+    spanprod_plane_origin <= spanprod_pl_origin[`PL_ROW(spanprod_plane_origin_addr, pl_bank)];
 end
 
+`ifndef INCLUDE_ROW_FLOW
 task spanprod_launch_step_mul;
     input [3:0] stepv;
     begin
@@ -3029,17 +3235,27 @@ task spanprod_launch_step_mul;
                 // unconditionally-walked planes (slots 1/2 fire exactly once
                 // per parametric record, strictly before that record's EMIT;
                 // the rows and span_axis are stable from here to EMIT).
+`ifdef INCLUDE_TRI_LEAN
+                // S_TRI_DERIVE has set all the steps along with the planes.
+`ifdef VERILATOR
+                if ((stepv == 4'd1 && spanprod_attr0_step_pre !== (spanprod_span_axis ? spanprod_plane_dv : spanprod_plane_du))
+                    || (stepv == 4'd2 && spanprod_attr1_step_pre !== (spanprod_span_axis ? spanprod_plane_dv : spanprod_plane_du)))
+                    $fatal(1, "INCLUDE_TRI_LEAN: step of s or t");
+`endif
+`else
                 if (stepv == 4'd1)
                     spanprod_attr0_step_pre <= spanprod_span_axis
                         ? spanprod_plane_dv : spanprod_plane_du;
                 if (stepv == 4'd2)
                     spanprod_attr1_step_pre <= spanprod_span_axis
                         ? spanprod_plane_dv : spanprod_plane_du;
+`endif
             end
         endcase
     end
 endtask
 
+`endif
 // S_SPANPROD_CAPTURE shared adder — every capture arm computes
 // origin + dsp_p + dsp2_p into a different register, differing only in
 // the origin operand and destination width (26-bit addr, 32-bit
@@ -3055,6 +3271,7 @@ endtask
 // where the old per-plane staging reg was written; the 24-bit planes'
 // rows hold the sign-extended value the old 24->32 function return
 // produced.
+`ifndef INCLUDE_ROW_FLOW
 `ifdef OS30_SPAN_ORIGIN_RAM
 // The origin RAM already follows the capture step for both normal
 // and lookahead spans. Its unused slots 0 and 5 hold the FB and Z bases.
@@ -3082,6 +3299,20 @@ always @(posedge clk) begin
         ? spanprod_cur_v : spanprod_cur_u;
     span_mul_v <= (span_mul_address && !spanprod_span_axis)
         ? spanprod_cur_u : spanprod_cur_v;
+`ifdef INCLUDE_TRI_LEAN
+    span_mul_du <= spanprod_plane_du;
+    span_mul_dv <= spanprod_plane_dv;
+`ifdef VERILATOR
+    if (span_mul_fb && spanprod_cur_nonzero && spanprod_active
+        && {spanprod_plane_du, spanprod_plane_dv} !== {{(32-GPU_ADDR_W){spanprod_fb_major_step[GPU_ADDR_W-1]}}, spanprod_fb_major_step,
+                                                       {(32-GPU_ADDR_W){spanprod_fb_minor_step[GPU_ADDR_W-1]}}, spanprod_fb_minor_step})
+        $fatal(1, "INCLUDE_TRI_LEAN: steps of the framebuffer");
+    if (!span_mul_fb && spanprod_launch_step == 4'd5
+        && {spanprod_plane_du, spanprod_plane_dv} !== {{(32-GPU_ADDR_W){spanprod_z_major_step[GPU_ADDR_W-1]}}, spanprod_z_major_step,
+                                                       {(32-GPU_ADDR_W){spanprod_z_minor_step[GPU_ADDR_W-1]}}, spanprod_z_minor_step})
+        $fatal(1, "INCLUDE_TRI_LEAN: steps of the depth buffer");
+`endif
+`else
     span_mul_du <= span_mul_fb
         ? {{(32-GPU_ADDR_W){spanprod_fb_major_step[GPU_ADDR_W-1]}}, spanprod_fb_major_step}
         : (spanprod_launch_step == 4'd5)
@@ -3092,6 +3323,7 @@ always @(posedge clk) begin
         : (spanprod_launch_step == 4'd5)
         ? {{(32-GPU_ADDR_W){spanprod_z_minor_step[GPU_ADDR_W-1]}}, spanprod_z_minor_step}
         : spanprod_plane_dv;
+`endif
     span_mul_pu <= span_mul_u * span_mul_du;
     span_mul_pv <= span_mul_v * span_mul_dv;
 end
@@ -3103,12 +3335,14 @@ wire signed [31:0] spanprod_capture_sum =
     + $signed(dsp_p[31:0]) + $signed(dsp2_p[31:0]);
 `endif
 
+`endif
 // Same-cycle rgb-mode select for the unified zc pipeline: this is the exact
 // value being written into sp_rgb at EMIT (NOT the stale sp_rgb register,
 // which still holds the previous surface's mode during the EMIT cycle).
 wire spanprod_rgb_mode_w = cmd_is_draw_vert_tri_rgb || cmd_is_draw_xform_tri_rgb
                         || cmd_is_draw_indexed_tri || cmd_is_draw_clip_tri;
 
+`ifndef INCLUDE_ROW_FLOW
 task spanprod_capture_step;
     begin
             case (spanprod_calc_step)
@@ -3139,6 +3373,7 @@ task spanprod_capture_step;
     end
 endtask
 
+`endif
 task spanprod_load_generated_span;
     begin
         sp_count       <= spanprod_cur_count;
@@ -3154,6 +3389,11 @@ task spanprod_load_generated_span;
         sp_truecolor   <= 1'b1;
 `else
         sp_truecolor   <= spanprod_truecolor;
+`endif
+`ifdef INCLUDE_TEX_PALETTE
+        sp_tex_wide    <= spanprod_truecolor && !spanprod_tex_pal;
+        sp_tex_pal     <= spanprod_tex_pal;
+        sp_pal_base    <= spanprod_colormap_id;
 `endif
         sp_blend       <= spanprod_blend;
         sp_const_alpha <= spanprod_const_alpha;
@@ -3191,9 +3431,11 @@ task spanprod_load_generated_span;
             sp_tex_addr    <= spanprod_cur_direct_tex_addr;
             sp_colormap_id <= spanprod_cur_direct_colormap_id;
             sp_light_q     <= {2'b00, spanprod_cur_direct_light, 16'b0};
+`ifndef INCLUDE_ROW_FLOW
             sp_light_step  <= 24'sd0;
             sp_R_q <= 24'sd0; sp_R_step <= 24'sd0;   // direct-affine never RGB
             sp_B_q <= 24'sd0; sp_B_step <= 24'sd0;
+`endif
             sp_Dr_q <= 24'sd0; sp_Dr_step <= 24'sd0; // direct-affine never combine
             sp_Dg_q <= 24'sd0; sp_Dg_step <= 24'sd0;
             sp_Db_q <= 24'sd0; sp_Db_step <= 24'sd0;
@@ -3203,7 +3445,9 @@ task spanprod_load_generated_span;
             sp_z_test_enable  <= 1'b0;
             sp_z_addr       <= {GPU_ADDR_W{1'b0}};
             sp_z_step       <= {GPU_ADDR_W{1'b0}};
+`ifndef INCLUDE_ROW_FLOW
             sp_zc_step      <= 32'sd0;
+`endif
             sp_zc_la <= 32'sd0; g_zwarm <= 2'd0;
             sp_q29_z_enable     <= 1'b0;
             sp_z_value      <= 32'sd0;
@@ -3216,7 +3460,9 @@ task spanprod_load_generated_span;
             sp_tZ          <= 32'sd0;
             sp_zinv        <= 32'sd0;
 
+`ifndef INCLUDE_ROW_FLOW
             sp_zinv_step   <= 32'sd0;
+`endif
             sp_zinv_step_zero <= 1'b1;
             sp_persp_q29_mode <= 1'b0;
             persp_active      <= 1'b0;
@@ -3231,6 +3477,20 @@ task spanprod_load_generated_span;
             sp_tex_addr    <= spanprod_tex_addr;
             sp_colormap_id <= spanprod_colormap_id;
             sp_light_q     <= spanprod_light_start_r;
+`ifdef INCLUDE_TRI_LEAN
+            // S_TRI_DERIVE has set the steps along the span.
+            sp_R_q    <= spanprod_R_start_r;
+            sp_B_q    <= spanprod_B_start_r;
+`ifdef VERILATOR
+`ifndef INCLUDE_ROW_FLOW
+            if ({sp_light_step, sp_R_step, sp_B_step, sp_zc_step, sp_zinv_step} !== (spanprod_span_axis
+                ? {spanprod_light_dv, spanprod_R_dv, spanprod_B_dv, spanprod_depth_dv, spanprod_attr2_dv}
+                : {spanprod_light_du, spanprod_R_du, spanprod_B_du, spanprod_depth_du, spanprod_attr2_du}))
+                $fatal(1, "INCLUDE_TRI_LEAN: steps along the span");
+`endif
+            if (!spanprod_rgb_mode_w) $fatal(1, "INCLUDE_TRI_LEAN: a triangle without colours");
+`endif
+`else
             sp_light_step  <= spanprod_span_axis
                             ? spanprod_light_dv : spanprod_light_du;
             // Truecolor RGB red/blue per-pixel accumulators (green = light).
@@ -3238,6 +3498,7 @@ task spanprod_load_generated_span;
             sp_R_step <= spanprod_span_axis ? spanprod_R_dv : spanprod_R_du;
             sp_B_q    <= spanprod_B_start_r;
             sp_B_step <= spanprod_span_axis ? spanprod_B_dv : spanprod_B_du;
+`endif
             // Combine D triple span accumulators (mirror R/light/B).
             sp_Dr_q    <= spanprod_Dr_start_r;
             sp_Dr_step <= spanprod_span_axis ? spanprod_Dr_dv : spanprod_Dr_du;
@@ -3261,9 +3522,11 @@ task spanprod_load_generated_span;
             sp_z_test_enable  <= INCLUDE_DEPTH && spanprod_z_test;
             sp_z_addr       <= spanprod_z_addr_r;
             sp_z_step       <= spanprod_z_minor_step;
+`ifndef INCLUDE_TRI_LEAN
             sp_zc_step  <= spanprod_rgb_mode_w
                          ? (spanprod_span_axis ? spanprod_depth_dv : spanprod_depth_du)
                          : (spanprod_span_axis ? spanprod_attr2_dv : spanprod_attr2_du);
+`endif
             // Prime the unified z_compress lookahead to the span start (depth
             // plane for rgb spans, attr2/zi otherwise — same-cycle sp_rgb value
             // selects); the 2-cycle warm (g_zwarm) advances it to the
@@ -3294,22 +3557,30 @@ task spanprod_load_generated_span;
             // Operand comes from the free-running q29_zstep_op_r capture
             // (see its declaration) — the EMIT cycle pays only the barrel
             // shift + saturate, not the span_axis mux in front of it.
+`ifdef INCLUDE_TRI_LEAN
+            sp_z_value_step <= sp_zinv_step;
+`else
             sp_z_value_step <= (EFF_Q29 && spanprod_use_q29
                                    && (spanprod_z_write || spanprod_z_test))
                                   ? q29_restore_z_saturating(
                                       q29_zstep_op_r,
                                       spanprod_q29_attr_shift)
                                   : (spanprod_span_axis ? spanprod_attr2_dv : spanprod_attr2_du);
+`endif
             // B4: attr0/attr1 step operands were pre-captured at their walk
             // slots (always visited, strictly before EMIT) — the wide
             // EMIT-cycle staging muxes are gone.
 
+`ifdef INCLUDE_TRI_LEAN
+            sp_zinv_step_zero <= (sp_zinv_step == 32'sd0);
+`else
             sp_zinv_step   <= spanprod_span_axis
                             ? spanprod_attr2_dv : spanprod_attr2_du;
             sp_zinv_step_zero <= ((spanprod_span_axis
                                   ? spanprod_attr2_dv : spanprod_attr2_du) == 32'sd0);
             sp_light_step  <= spanprod_span_axis
                             ? spanprod_light_dv : spanprod_light_du;
+`endif
             sp_persp_q29_mode <= spanprod_use_q29;
             if (GPU_ENABLE_PERSP && spanprod_attr_persp) begin
             sp_s           <= 32'sd0;
@@ -3387,7 +3658,11 @@ task spanprod_resume_generated_span;
         sp_z_addr <= spanprod_z_addr_r;
         sp_zc_la <= spanprod_rgb_mode_w ? spanprod_depth_start_r
                                        : spanprod_attr2_start_r;
-        g_zwarm <= (INCLUDE_DIRECT_COLOR != 0) ?
+        g_zwarm <= (INCLUDE_DIRECT_COLOR != 0)
+`ifdef INCLUDE_SPAN_QUICK
+                   && (sp_z_write_enable || sp_z_test_enable || (hlp_control[7] && hlp_control[6]))
+`endif
+                   ?
 `ifdef INCLUDE_HLP_FRAGMENT
                            2'd3
 `else
@@ -3781,6 +4056,9 @@ localparam S_GC_UPLOAD        = 6'd20; // 0x67: one data word through the upload
 `endif
 
 reg [5:0] state;
+`ifdef INCLUDE_TRI_AHEAD
+reg [5:0] pix_state;        // S_IDLE, S_FRAG_PIPE or S_FB_FLUSH
+`endif
 
 // Command decoding
 reg [7:0]  cmd_type;
@@ -3877,15 +4155,22 @@ wire       [15:0]  tri_rec_count;
 wire               tri_early      = state == S_TRI_DERIVE && dstate[3] && span_la == LA_IDLE;
 wire               tri_early_fill = tri_early && !tri_fill_idx[2];
 `endif
+`ifdef INCLUDE_TRI_AHEAD
+reg                walk_new, flow_new, pl_bank;     // see pocket_row_flow's instance
+`endif
+`ifdef INCLUDE_ROW_FLOW
+wire               tri_rec_ready;
+`else
 // Capture happens on the same edge the walker consumes the handshake.
 wire               tri_rec_ready = (state == S_TRI_FILL)
 `ifdef INCLUDE_SPAN_LOOKAHEAD
-                                 || (state == S_FRAG_PIPE && span_la == LA_FILL)
+                                 || (`GPU_PIX_STATE == S_FRAG_PIPE && span_la == LA_FILL)
 `endif
 `ifdef INCLUDE_SPAN_EARLY
                                  || tri_early_fill
 `endif
                                  ;
+`endif
 
 // The shared triangle rasterizer is present iff ANY triangle command is
 // included (0x49 param-tri, 0x4A/0x4B vertex-tri, or 0x4D records-tri).  When
@@ -3910,8 +4195,13 @@ if (INCLUDE_TRI_WALKER != 0) begin : g_tri_walker
         .v0_x     (tri_v0_x), .v0_y (tri_v0_y),
         .v1_x     (tri_v1_x), .v1_y (tri_v1_y),
         .v2_x     (tri_v2_x), .v2_y (tri_v2_y),
+`ifdef INCLUDE_TRI_LEAN
+        .clip_x0  (tri_state_clip_x0), .clip_x1 (tri_state_clip_x1),
+        .clip_y0  (tri_state_clip_y0), .clip_y1 (tri_state_clip_y1),
+`else
         .clip_x0  (tri_clip_x0), .clip_x1 (tri_clip_x1),
         .clip_y0  (tri_clip_y0), .clip_y1 (tri_clip_y1),
+`endif
         .busy     (tri_busy),
         .rec_valid(tri_rec_valid),
         .rec_u    (tri_rec_u),
@@ -4229,7 +4519,11 @@ wire [35:0] rdet_try  = {rdet_rem, rdet_dq[44]};
 // Both operands are unsigned. A 37-bit difference represents every possible
 // 36-bit trial minus 35-bit divisor; its high bit is the borrow/sign. Share
 // this carry chain instead of a separate comparator and subtractor.
+`ifdef INCLUDE_TRI_LEAN
+wire [36:0] rdet_difference = {1'b0, rdet_try} - {2'b0, dd_detabs};   // no reciprocals of 1/w here: one divisor
+`else
 wire [36:0] rdet_difference = {1'b0, rdet_try} - {2'b0, rdet_divisor};
+`endif
 wire        rdet_ge = !rdet_difference[36];
 wire [44:0] rdet_dq_next = {rdet_dq[43:0], rdet_ge};
 wire [34:0] rdet_next = rdet_ge ? rdet_difference[34:0] : rdet_try[34:0];
@@ -4610,7 +4904,11 @@ localparam XF_MAC_L=5'd0, XF_MAC_W=5'd1, XF_MAC_C=5'd2, XF_ROW_DONE=5'd3,
 // Six 32-bit planes, each containing all 32 slots.  The last plane's
 // upper 16 bits are unused.  192x32 fits one Cyclone V M10K (vs five for
 // 32x176); externally the cache still has the original 32 vertices.
+`ifdef INCLUDE_TRI_LEAN
+localparam VC_WORDS = (INCLUDE_VTX_CACHE != 0) ? 256 : 1;   // planes 6 and 7: see below
+`else
 localparam VC_WORDS = (INCLUDE_VTX_CACHE != 0) ? 192 : 1;
+`endif
 `ifdef INCLUDE_VTX_THROUGH
 generate if (!GEOMETRY_WORKER || INCLUDE_GPU_XFORM_MAC != 0 || INCLUDE_CLIP_TRI != 0) begin : vtx_through_config
     vtx_through_needs_the_geometry_worker_as_only_writer error();
@@ -4651,6 +4949,186 @@ always @(*) begin
         default: vcr_next = {3'd5, vc_i2};
     endcase
 end
+`endif
+`ifdef INCLUDE_TRI_LEAN
+// The corner values of the current triangle (s, t, 1/z, colour, depth) stay in
+// the vertex memory instead of registers. Planes 6 and 7 hold no vertices:
+//   {6, n}                      word n of a CPU triangle (0x4e) as it arrives
+//   {7, 0, attribute, corner}   0 s/z, 1 t/z, 2 1/z, ready for the set-up
+// Plane 5 keeps word 0 of a projected vertex as it is, its colour in [31:16].
+// One word per clock: the choice (rq_*), its address, the memory, tv_q. A word
+// chosen in clock n is in vc_q in clock n + 3 and in tv_q in clock n + 4.
+// vs_cnt is 0 in the second clock of S_TRI_DERIVE:
+//    0 to 11   s, 1/z, 1/z, t of the three corners are chosen
+//    4 to 14   s * 1/z, 1/z * 65536, 1/z * t launched; bits 47 to 16 of each
+//              product are written in the clocks 6 to 16
+//   16 to 26   these are chosen; 20 to 30 times 2^n launched, written in 22
+//              to 32. 2^n brings the largest of the nine up to bit 28 in a
+//              projected triangle; the words of a CPU triangle stay
+//   28 on      the set-up's pipeline chooses, from clock 30 at the earliest
+generate if (!GEOMETRY_WORKER || INCLUDE_GPU_XFORM_MAC != 0 || INCLUDE_CLIP_TRI != 0 || INCLUDE_PARAM_TRI != 0
+             || INCLUDE_PARAM_TRI_RECS != 0 || INCLUDE_PARAM_SPAN_LIST != 0 || INCLUDE_COMPACT_SPAN != 0
+             || INCLUDE_COLUMN_LIST_EFF || EFF_COMBINE || EFF_Q29) begin : tri_lean_config
+    tri_lean_needs_projected_and_CPU_triangles_with_colours_only error();
+end endgenerate
+`ifndef INCLUDE_DERIVE_PIPELINE
+    tri_lean_needs_INCLUDE_DERIVE_PIPELINE error();
+`endif
+`ifndef INCLUDE_TRI_EARLY
+    tri_lean_needs_INCLUDE_TRI_EARLY error();
+`endif
+`ifndef INCLUDE_VTX_THROUGH
+    tri_lean_needs_INCLUDE_VTX_THROUGH error();
+`endif
+`ifndef INCLUDE_PERSP_PAIR
+    tri_lean_needs_INCLUDE_PERSP_PAIR error();
+`endif
+`ifndef INCLUDE_PIPE_LEAN
+    tri_lean_needs_INCLUDE_PIPE_LEAN error();
+`endif
+`ifndef GC_NO_VERT_TRI_CI
+    tri_lean_needs_GC_NO_VERT_TRI_CI error();
+`endif
+`ifndef INCLUDE_SPAN_DEDICATED_MULT
+    tri_lean_needs_INCLUDE_SPAN_DEDICATED_MULT error();
+`endif
+`ifndef INCLUDE_GPU_CLAMP_FLAGS_PIPE
+    tri_lean_needs_INCLUDE_GPU_CLAMP_FLAGS_PIPE error();
+`endif
+`ifndef OS30_SPAN_ORIGIN_RAM
+    tri_lean_needs_OS30_SPAN_ORIGIN_RAM error();
+`endif
+`ifndef OS30_PACK_UV
+    tri_lean_needs_OS30_PACK_UV error();
+`endif
+`ifndef INCLUDE_ROW_FLOW
+`ifndef SPCOUNT_NZ_REG
+    tri_lean_needs_GS_SPCOUNT_REG_and_INCLUDE_SHORT_PATHS error();
+`endif
+`endif
+// One write port, collected in main_fsm like those of the plane memory.
+reg        vcw_we;
+reg [7:0]  vcw_wa;
+reg [31:0] vcw_wd;
+
+reg  [5:0] vs_cnt;
+reg        rq_raw;              // the word as it was loaded, not a product
+reg  [2:0] rq_attr;             // 0 s, 1 t, 2 1/z, 3 green, 4 red, 5 blue, 6 depth, 7 position
+reg  [1:0] rq_corner;
+reg  [2:0] dp_next;             // the attribute that the pipeline reads next
+reg  [1:0] tv_kind1, tv_kind;   // 0 the whole word, 1 green, 2 red, 3 blue
+reg        tv_high1, tv_high;   // the colour is in the upper half
+reg signed [31:0] tv_q;
+reg  [17:0] tv_bits;            // bits 30 to 13 of the products: 1 where any differs from its sign
+reg  [16:0] tv_scale;           // 2^n
+
+wire [1:0] rq_step = dp_on ? dp_slot[1:0] : ~rdet_cnt[1:0];
+wire [4:0] rq_slot = rq_corner[1] ? vc_i2 : rq_corner[0] ? vc_i1 : vc_i0;
+reg  [2:0] rq_plane;            // the plane of a projected vertex
+reg  [4:0] rq_word;             // the word of a CPU triangle
+always @(*) begin
+    case (rq_attr)
+        3'd0:    begin rq_plane = 3'd2; rq_word = 5'd3  + {3'd0, rq_corner}; end
+        3'd1:    begin rq_plane = 3'd3; rq_word = 5'd6  + {3'd0, rq_corner}; end
+        3'd2:    begin rq_plane = 3'd1; rq_word = 5'd9  + {3'd0, rq_corner}; end
+        3'd6:    begin rq_plane = 3'd4; rq_word = 5'd14 + {3'd0, rq_corner}; end
+        3'd7:    begin rq_plane = 3'd0; rq_word = 5'd14 + {3'd0, rq_corner}; end   // only for projected triangles
+        default: begin rq_plane = 3'd5; rq_word = {4'b0110, rq_corner[1]}; end     // 12: corners 0 and 1, 13: 2
+    endcase
+end
+wire [15:0] tv_rgb   = tv_high ? vc_q[31:16] : vc_q[15:0];
+wire [5:0]  tv_field = (tv_kind == 2'd1) ? tv_rgb[10:5] : {1'b0, tv_kind[0] ? tv_rgb[4:0] : tv_rgb[15:11]};
+// The lowest 1 is the highest differing bit: 30 to 28 together, 27, 26 ... 13, none.
+wire [16:0] tv_top = {1'b1, tv_bits[0], tv_bits[1], tv_bits[2], tv_bits[3], tv_bits[4], tv_bits[5], tv_bits[6],
+                      tv_bits[7], tv_bits[8], tv_bits[9], tv_bits[10], tv_bits[11], tv_bits[12], tv_bits[13],
+                      tv_bits[14], |tv_bits[17:15]};
+// The product that is ready belongs to the word chosen six clocks ago.
+wire [1:0] tv_wr_attr   = {vs_cnt[0], ~vs_cnt[1]};
+wire [1:0] tv_wr_corner = {~vs_cnt[3] ^ (vs_cnt[2] & vs_cnt[1]), vs_cnt[2] ^ vs_cnt[1]};
+wire       tv_wr_scaled = vs_cnt[5] | (vs_cnt[4] & (vs_cnt[3] | (vs_cnt[2] & vs_cnt[1])));   // from 22 on
+always @(posedge clk) begin
+    if (state != S_TRI_DERIVE || dstate == 6'd0) vs_cnt <= 6'd0;
+    else if (!(vs_cnt[5] && vs_cnt[0])) vs_cnt <= vs_cnt + 6'd1;            // stops at 33
+    if (dstate == 6'd0) dp_next <= 3'd0;
+    else if (dp_on && dp_slot == 3'd0) dp_next <= dp_next + 3'd1;
+
+    if (state != S_TRI_DERIVE) begin
+        // The positions of a projected triangle: S_EXECUTE and the first two clocks of S_VCREAD set their addresses.
+        rq_raw    <= 1'b1;
+        rq_attr   <= 3'd7;
+        rq_corner <= (state == S_EXECUTE) ? 2'd1 : (state == S_VCREAD) ? 2'd2 : 2'd0;
+    end else if (vs_cnt[5] || &vs_cnt[4:2]) begin
+        // For clock 5 (the one in front of the first), 0 and 1 of the pipeline: corner 0, 1 and 2 of the next
+        // attribute. For clock 4: corner 0 of the attribute whose plane is stored then.
+        rq_raw    <= 1'b0;
+        rq_attr   <= (dp_on && rq_step == 2'd0) ? dv_attr[2:0] : dp_next;
+        rq_corner <= !rq_step[1] ? dv_ord[0] : rq_step[0] ? dv_ord[2] : dv_ord[1];
+    end else begin
+        rq_raw    <= !vs_cnt[4];
+        rq_attr   <= {1'b0, (vs_cnt[0] ^ (vs_cnt[1] && !vs_cnt[4])) ? 2'd2 : {1'b0, vs_cnt[1]}};
+        rq_corner <= vs_cnt[3:2];
+    end
+    vc_raddr <= (!rq_raw && rq_attr < 3'd3) ? {4'b1110, rq_attr[1:0], rq_corner}
+              : cmd_is_draw_indexed_tri     ? {rq_plane, rq_slot} : {3'd6, rq_word};
+    tv_kind1 <= (rq_attr == 3'd3) ? 2'd1 : (rq_attr == 3'd4) ? 2'd2 : (rq_attr == 3'd5) ? 2'd3 : 2'd0;
+    tv_high1 <= cmd_is_draw_indexed_tri || rq_corner == 2'd1;
+    tv_kind  <= tv_kind1;
+    tv_high  <= tv_high1;
+    tv_q     <= (tv_kind == 2'd0) ? vc_q : {10'd0, tv_field, 16'd0};
+
+    tv_bits  <= (vs_cnt[5:3] == 3'd0 && !(vs_cnt[2] && vs_cnt[1])) ? 18'd0     // before clock 6
+              : tv_bits | (dsp_p[46:29] ^ {18{dsp_p[47]}});
+    if (vs_cnt[3:2] == 2'd0)      // 65536 for the first pass (tv_bits is 0), 2^n for the second
+        tv_scale <= (vs_cnt[4] && !cmd_is_draw_indexed_tri) ? 17'd1 : tv_top & (~tv_top + 17'd1);
+end
+`ifdef VERILATOR
+// Reference: all the words of a triangle, worked out in one go.
+reg signed [31:0] tl_ref [0:6][0:2];
+integer tl_c, tl_a, tl_n;
+reg signed [63:0] tl_p;
+reg signed [31:0] tl_z;
+reg [15:0] tl_rgb;
+reg [4:0]  tl_slot;
+reg        tl_go;
+always @(posedge clk) if (reset_n && state == S_TRI_DERIVE && dstate == 6'd1) begin
+    for (tl_c = 0; tl_c < 3; tl_c = tl_c + 1) begin
+        tl_slot = (tl_c == 0) ? vc_i0 : (tl_c == 1) ? vc_i1 : vc_i2;
+        tl_z = cmd_is_draw_indexed_tri ? vc_mem[{3'd1, tl_slot}] : vc_mem[{3'd6, 5'd9 + tl_c[4:0]}];
+        tl_p = $signed(cmd_is_draw_indexed_tri ? vc_mem[{3'd2, tl_slot}] : vc_mem[{3'd6, 5'd3 + tl_c[4:0]}]) * tl_z;
+        tl_ref[0][tl_c] = tl_p[47:16];
+        tl_p = $signed(cmd_is_draw_indexed_tri ? vc_mem[{3'd3, tl_slot}] : vc_mem[{3'd6, 5'd6 + tl_c[4:0]}]) * tl_z;
+        tl_ref[1][tl_c] = tl_p[47:16];
+        tl_ref[2][tl_c] = tl_z;
+        tl_rgb = cmd_is_draw_indexed_tri ? vc_mem[{3'd5, tl_slot}][31:16]
+               : (tl_c == 0) ? vc_mem[{3'd6, 5'd12}][15:0] : (tl_c == 1) ? vc_mem[{3'd6, 5'd12}][31:16]
+               : vc_mem[{3'd6, 5'd13}][15:0];
+        tl_ref[3][tl_c] = {10'd0, tl_rgb[10:5], 16'd0};
+        tl_ref[4][tl_c] = {11'd0, tl_rgb[15:11], 16'd0};
+        tl_ref[5][tl_c] = {11'd0, tl_rgb[4:0], 16'd0};
+        tl_ref[6][tl_c] = cmd_is_draw_indexed_tri ? vc_mem[{3'd4, tl_slot}] : vc_mem[{3'd6, 5'd14 + tl_c[4:0]}];
+    end
+    tl_go = cmd_is_draw_indexed_tri;
+    for (tl_n = 0; tl_n < 16 && tl_go; tl_n = tl_n + 1) begin
+        for (tl_a = 0; tl_a < 3; tl_a = tl_a + 1) for (tl_c = 0; tl_c < 3; tl_c = tl_c + 1)
+            if (tl_ref[tl_a][tl_c][31:28] != {4{tl_ref[tl_a][tl_c][31]}}) tl_go = 1'b0;
+        if (tl_go) for (tl_a = 0; tl_a < 3; tl_a = tl_a + 1) for (tl_c = 0; tl_c < 3; tl_c = tl_c + 1)
+            tl_ref[tl_a][tl_c] = tl_ref[tl_a][tl_c] << 1;
+    end
+end
+always @(posedge clk) if (reset_n && state == S_TRI_DERIVE && dp_on) begin
+    if (dp_slot == 3'd0 && dp_next < 3'd7
+        && {deriv_a0_q, tv_q} !== {tl_ref[dp_next][dv_ord[0]], tl_ref[dp_next][dv_ord[1]]})
+        $fatal(1, "INCLUDE_TRI_LEAN: attribute %0d, corners 0 and 1: %h %h", dp_next, deriv_a0_q, tv_q);
+    if (dp_slot == 3'd1 && dp_next != 3'd0
+        && {deriv_a0_q, tv_q} !== {tl_ref[dp_next - 3'd1][dv_ord[0]], tl_ref[dp_next - 3'd1][dv_ord[2]]})
+        $fatal(1, "INCLUDE_TRI_LEAN: attribute %0d, corners 0 and 2: %h %h", dp_next - 3'd1, deriv_a0_q, tv_q);
+    if (dp_slot == 3'd4 && dp_v2 && tv_q !== tl_ref[dv_attr[2:0]][dv_ord[0]])
+        $fatal(1, "INCLUDE_TRI_LEAN: attribute %0d, anchor: %h", dv_attr, tv_q);
+end
+always @(posedge clk) if (reset_n && tri_busy && {tri_clip_x0, tri_clip_x1, tri_clip_y0, tri_clip_y1}
+                          !== {tri_state_clip_x0, tri_state_clip_x1, tri_state_clip_y0, tri_state_clip_y1})
+    $fatal(1, "INCLUDE_TRI_LEAN: clip rectangle changed under the edge walker");
+`endif
 `endif
 reg        xf_to_cache;        // T3: this S_XFORM run writes the cache (0x53/0x57)
 reg [1:0]  xf_last_vtx;        // T3: last vert index (0 for load, 2 for tri)
@@ -4775,7 +5253,10 @@ reg [GPU_ADDR_W-1:0] p0a_fb_addr;
 reg signed [15:0] p0a_s_int;
 reg [GPU_ADDR_W-1:0] p0a_tex_base;
 (* preserve *) reg signed [15:0] p0a_t_y;
-(* preserve *) reg [15:0] p0a_tex_width;
+`ifndef INCLUDE_PIPE_LEAN
+(* preserve *)
+`endif
+reg [15:0] p0a_tex_width;
 `ifdef INCLUDE_GPU_CLAMP_PIPE
 reg [15:0] sp_s_min_mirrored, sp_s_max_mirrored;
 reg [15:0] sp_t_min_mirrored, sp_t_max_mirrored;
@@ -4957,7 +5438,15 @@ reg [15:0] cb_dst_r;
 `ifdef INCLUDE_HLP_BLEND_REGISTERS
 // Half-Life: retain independent DSP result registers for hits and misses.
 reg hlp_sum_slow;
-`ifdef OS30_CB_LATE_ONLY
+`ifdef INCLUDE_BLEND_AHEAD
+// A pixel whose destination was found while it waited in p2b brings its products along.
+reg [15:0] hlp_fast_sum_r, hlp_slow_sum_r;
+wire [15:0] cb_sr = hlp_sum_slow ? hlp_slow_sum_r : hlp_fast_sum_r;
+reg [15:0] hlp_fast_sum_g, hlp_slow_sum_g;
+wire [15:0] cb_sg = hlp_sum_slow ? hlp_slow_sum_g : hlp_fast_sum_g;
+reg [15:0] hlp_fast_sum_b, hlp_slow_sum_b;
+wire [15:0] cb_sb = hlp_sum_slow ? hlp_slow_sum_b : hlp_fast_sum_b;
+`elsif OS30_CB_LATE_ONLY
 // No blend reaches commit before CB_RESOLVE. Drop the parallel DSP
 // inputs and output mux for the unused P2 blend calculation.
 wire cb_use_slow = 1'b1;
@@ -5069,7 +5558,7 @@ reg zw_prefetch_armed;
 always @(posedge clk) begin
     if (!reset_n || soft_reset) zw_prefetch_armed <= 1'b0;
     else if (state == S_SPANPROD_EMIT) zw_prefetch_armed <= 1'b1;
-    else if (state != S_FRAG_PIPE || p0a_valid) zw_prefetch_armed <= 1'b0;
+    else if (`GPU_PIX_STATE != S_FRAG_PIPE || p0a_valid) zw_prefetch_armed <= 1'b0;
 end
 `endif
 reg zw_fill_active;
@@ -5089,6 +5578,16 @@ wire zw_fill_busy = ZW_EARLY_RESTART && zw_fill_active;
 // same-cycle (N) hit case is unchanged and remains covered by z_acc
 // priority, exactly as before (exactness rules 1-3 untouched).
 reg                    zw_snoop_pending;
+`ifdef INCLUDE_Z_TURN
+// The accumulator owns the window word it was loaded from: the window's copy becomes invalid one clock later, before the
+// word can move on to z_flush. So writes of depth words cannot hide behind a valid window word, and only a colour write into the
+// window's line still has to block hits for the clock of the snoop.
+reg                    zw_snoop_block;
+reg                    z_acc_took;       // the accumulator was loaded from the window at the last edge
+`define ZW_BLOCKED zw_snoop_block
+`else
+`define ZW_BLOCKED zw_snoop_pending
+`endif
 
 // ----------------------------------------------------------------
 // Truecolor-blend dst read window (4 words = 8 RGB565 pixels).
@@ -5214,7 +5713,11 @@ localparam FBWQ_DEPTH = 16;
 // The strobes use the spare bits of the address MLABs. The data memory has one
 // clocked read, so its own output register is m_wr_wdata.
 (* ramstyle = "MLAB, no_rw_check" *) reg [GPU_ADDR_W+3:0] fbwq_addr [0:FBWQ_DEPTH-1];
+`ifdef INCLUDE_WRITE_FLOW
+(* ramstyle = "M10K, no_rw_check" *) reg [35:0] fbwq_payload [0:FBWQ_DEPTH-1];     // {strobes, data}
+`else
 (* ramstyle = "M10K, no_rw_check" *) reg [31:0] fbwq_payload [0:FBWQ_DEPTH-1];
+`endif
 `else
 (* ramstyle = "MLAB, no_rw_check" *) reg [GPU_ADDR_W-1:0] fbwq_addr [0:FBWQ_DEPTH-1];
 (* ramstyle = "M10K, no_rw_check" *) reg [35:0] fbwq_payload [0:FBWQ_DEPTH-1];
@@ -5236,6 +5739,17 @@ reg [3:0]  fbwq_burst_remaining;
 // start consumes it.  See the AW-ahead comment block below.
 reg        fbwq_aw_ahead_valid;
 reg [3:0]  fbwq_aw_ahead_words;
+`ifdef INCLUDE_WRITE_FLOW
+// Addresses and words leave with their own pointers: the address of the next burst is announced (aw_ahead) while the last word of
+// the burst before is still on the channel, also for bursts of one word.
+reg [3:0]  fbwq_aw_ptr;            // first entry whose address was not announced yet
+reg [4:0]  fbwq_aw_left;           // entries from there on
+`define FBWQ_AW_PTR   fbwq_aw_ptr
+`define FBWQ_AW_LEFT  fbwq_aw_left
+`else
+`define FBWQ_AW_PTR   fbwq_rd_ptr
+`define FBWQ_AW_LEFT  fbwq_count
+`endif
 reg        fbwq_req_valid;
 reg [GPU_ADDR_W-1:0] fbwq_req_addr;
 // Combinational source code, assigned with blocking assignments below.
@@ -5276,8 +5790,12 @@ wire wc_z_read_miss = !(z_acc_valid && (z_acc_addr == (p3_z_addr & ~3)))
                            && zw_valid[p3_z_addr[ZW_LOW-1:2]]
                            && (zw_base == p3_z_addr[GPU_ADDR_W-1:ZW_LOW]));
 wire wc_flush = ((state == S_EXECUTE) && (cmd_is_fence || cmd_is_flip))
-             || ((state == S_IDLE) && ring_empty && !dma_pull_busy)
-             || ((state == S_FRAG_PIPE)
+             || ((state == S_IDLE) && ring_empty && !dma_pull_busy
+`ifdef INCLUDE_TRI_AHEAD
+                 && (pix_state == S_IDLE)
+`endif
+                )
+             || ((`GPU_PIX_STATE == S_FRAG_PIPE)
                  && ((fbss == FBSS_CB_REQ) || (fbss == FBSS_BLEND_REQ)
                      || ((fbss == FBSS_IDLE) && p3_valid
                          && !p3_discard && p3_z_test
@@ -5551,30 +6069,30 @@ assign memory_barrier_req = (state == S_EXECUTE)
 
 wire fbwq_output_idle = !m_wr_awvalid && !m_wr_wvalid;
 wire fbwq_drain_can_load = !m_wr_inflight_near_full && fbwq_output_idle;
-wire [3:0] fbwq_rd_ptr_1 = fbwq_rd_ptr + 4'd1;
-wire [3:0] fbwq_rd_ptr_2 = fbwq_rd_ptr + 4'd2;
-wire [3:0] fbwq_rd_ptr_3 = fbwq_rd_ptr + 4'd3;
-wire [3:0] fbwq_rd_ptr_4 = fbwq_rd_ptr + 4'd4;
-wire [3:0] fbwq_rd_ptr_5 = fbwq_rd_ptr + 4'd5;
-wire [3:0] fbwq_rd_ptr_6 = fbwq_rd_ptr + 4'd6;
-wire fbwq_burst2_ok = (fbwq_count >= 5'd2)
-                    && fbwq_link_next[fbwq_rd_ptr];
-wire fbwq_burst3_ok = (fbwq_count >= 5'd3)
+wire [3:0] fbwq_rd_ptr_1 = `FBWQ_AW_PTR + 4'd1;
+wire [3:0] fbwq_rd_ptr_2 = `FBWQ_AW_PTR + 4'd2;
+wire [3:0] fbwq_rd_ptr_3 = `FBWQ_AW_PTR + 4'd3;
+wire [3:0] fbwq_rd_ptr_4 = `FBWQ_AW_PTR + 4'd4;
+wire [3:0] fbwq_rd_ptr_5 = `FBWQ_AW_PTR + 4'd5;
+wire [3:0] fbwq_rd_ptr_6 = `FBWQ_AW_PTR + 4'd6;
+wire fbwq_burst2_ok = (`FBWQ_AW_LEFT >= 5'd2)
+                    && fbwq_link_next[`FBWQ_AW_PTR];
+wire fbwq_burst3_ok = (`FBWQ_AW_LEFT >= 5'd3)
                     && fbwq_burst2_ok
                     && fbwq_link_next[fbwq_rd_ptr_1];
-wire fbwq_burst4_ok = (fbwq_count >= 5'd4)
+wire fbwq_burst4_ok = (`FBWQ_AW_LEFT >= 5'd4)
                     && fbwq_burst3_ok
                     && fbwq_link_next[fbwq_rd_ptr_2];
-wire fbwq_burst5_ok = (fbwq_count >= 5'd5)
+wire fbwq_burst5_ok = (`FBWQ_AW_LEFT >= 5'd5)
                     && fbwq_burst4_ok
                     && fbwq_link_next[fbwq_rd_ptr_3];
-wire fbwq_burst6_ok = (fbwq_count >= 5'd6)
+wire fbwq_burst6_ok = (`FBWQ_AW_LEFT >= 5'd6)
                     && fbwq_burst5_ok
                     && fbwq_link_next[fbwq_rd_ptr_4];
-wire fbwq_burst7_ok = (fbwq_count >= 5'd7)
+wire fbwq_burst7_ok = (`FBWQ_AW_LEFT >= 5'd7)
                     && fbwq_burst6_ok
                     && fbwq_link_next[fbwq_rd_ptr_5];
-wire fbwq_burst8_ok = (fbwq_count >= 5'd8)
+wire fbwq_burst8_ok = (`FBWQ_AW_LEFT >= 5'd8)
                     && fbwq_burst7_ok
                     && fbwq_link_next[fbwq_rd_ptr_6];
 wire [3:0] fbwq_start_burst_words =
@@ -5620,13 +6138,24 @@ wire [3:0] fbwq_start_burst_words =
 // A chain is final at eight queued words, or at any broken link
 // between existing entries. Do not encode its length just to test finality.
 // The actual AWLEN/remaining encoder above is unchanged.
-wire fbwq_head_chain_final = (fbwq_count >= 5'd8)
-    || ((fbwq_count >= 5'd2) && !fbwq_link_next[fbwq_rd_ptr])
-    || ((fbwq_count >= 5'd3) && !fbwq_link_next[fbwq_rd_ptr_1])
-    || ((fbwq_count >= 5'd4) && !fbwq_link_next[fbwq_rd_ptr_2])
-    || ((fbwq_count >= 5'd5) && !fbwq_link_next[fbwq_rd_ptr_3])
-    || ((fbwq_count >= 5'd6) && !fbwq_link_next[fbwq_rd_ptr_4])
-    || ((fbwq_count >= 5'd7) && !fbwq_link_next[fbwq_rd_ptr_5]);
+wire fbwq_head_chain_final = (`FBWQ_AW_LEFT >= 5'd8)
+    || ((`FBWQ_AW_LEFT >= 5'd2) && !fbwq_link_next[`FBWQ_AW_PTR])
+    || ((`FBWQ_AW_LEFT >= 5'd3) && !fbwq_link_next[fbwq_rd_ptr_1])
+    || ((`FBWQ_AW_LEFT >= 5'd4) && !fbwq_link_next[fbwq_rd_ptr_2])
+    || ((`FBWQ_AW_LEFT >= 5'd5) && !fbwq_link_next[fbwq_rd_ptr_3])
+    || ((`FBWQ_AW_LEFT >= 5'd6) && !fbwq_link_next[fbwq_rd_ptr_4])
+    || ((`FBWQ_AW_LEFT >= 5'd7) && !fbwq_link_next[fbwq_rd_ptr_5]);
+`ifdef INCLUDE_WRITE_FLOW
+wire fbwq_gather_prefix = GPU_WRITE_GATHER && !fbwq_head_chain_final
+                        && (wc_draining || wc_output_valid || fbwq_stage_valid);
+wire fbwq_w_free = !m_wr_wvalid || m_wr_wready;
+wire fbwq_continue_now  = fbwq_w_free && (fbwq_burst_remaining != 4'd0);
+wire fbwq_w_chain_start = fbwq_w_free && (fbwq_burst_remaining == 4'd0) && fbwq_aw_ahead_valid;
+wire fbwq_start_now = 1'b0;
+wire fbwq_aw_ahead_issue = (fbwq_aw_left != 5'd0) && (!m_wr_awvalid || m_wr_awready) && !m_wr_inflight_near_full
+                        && (!fbwq_aw_ahead_valid || fbwq_w_chain_start)
+                        && (fbwq_head_chain_final || (!m_wr_wvalid && !fbwq_aw_ahead_valid && !fbwq_gather_prefix));
+`else
 wire fbwq_aw_ahead_issue = m_wr_wvalid && (fbwq_burst_remaining == 4'd0)
                         && !fbwq_aw_ahead_valid
                         && !m_wr_awvalid && !m_wr_inflight_near_full
@@ -5648,11 +6177,16 @@ wire fbwq_gather_prefix = GPU_WRITE_GATHER && !fbwq_head_chain_final
 wire fbwq_start_now = !fbwq_empty && fbwq_drain_can_load
                     && !fbwq_aw_ahead_valid && !fbwq_gather_prefix;
 wire fbwq_continue_now = m_wr_wvalid && m_wr_wready && (fbwq_burst_remaining != 4'd0);
+`endif
 wire fbwq_pop_now = fbwq_start_now || fbwq_continue_now || fbwq_w_chain_start;
 wire [4:0] fbwq_pop_count = fbwq_pop_now ? 5'd1 : 5'd0;
 `ifdef INCLUDE_LEAN_QUEUES
-wire [GPU_ADDR_W+3:0] fbwq_head = fbwq_addr[fbwq_rd_ptr];     // {strobes, address}
+wire [GPU_ADDR_W+3:0] fbwq_head = fbwq_addr[`FBWQ_AW_PTR];     // {strobes, address}
+`ifdef INCLUDE_WRITE_FLOW
+always @(posedge clk) if (fbwq_pop_now) {m_wr_wstrb, m_wr_wdata} <= fbwq_payload[fbwq_rd_ptr];
+`else
 always @(posedge clk) if (fbwq_pop_now) m_wr_wdata <= fbwq_payload[fbwq_rd_ptr];
+`endif
 `endif
 // Push side keys on the REGISTERED count only.  The old `|| fbwq_pop_now`
 // term dragged m_wr_awready/m_wr_wready — the SDRAM arbiter's combinational
@@ -6041,6 +6575,26 @@ wire [31:0] cbw_p3_latest_w = cbw_p3_acc_same_w
 wire [15:0] cbw_p3_latest_half_w = p3_fb_addr[1] ? cbw_p3_latest_w[31:16]
                                                               : cbw_p3_latest_w[15:0];
 `endif
+`ifdef INCLUDE_BLEND_AHEAD
+// Blend ahead: the pixel in p2b looks for its destination in every clock in which the pipe stands still, so the look of the
+// last such clock counts. The accumulator goes over the window as at p3. An older pixel for the same halfword that is still
+// in p3 has not reached the accumulator: then there is no hit, and the pixel takes the way through CB_REQ. All other older
+// pixels are in the accumulator or were pushed, and a push invalidates the window's word (the clock of the snoop is blocked).
+reg  cbw_wr_last;      // the window memory was written at the last edge: not read in the clock after it
+always @(posedge clk) cbw_wr_last <= (fbss == FBSS_CB_FILLR) && blend_rvalid;
+wire [1:0]  ba_idx  = (CBW_LG == 2) ? p2b_fb_addr[3:2] : (CBW_LG == 1) ? {1'b0, p2b_fb_addr[2]} : 2'd0;
+wire [31:0] ba_word = cbw_word[ba_idx];
+wire        ba_acc  = fb_acc_valid && p2b_is_acc_w;
+wire [15:0] ba_win_half  = p2b_fb_addr[1] ? ba_word[31:16] : ba_word[15:0];
+wire [15:0] ba_acc_half  = p2b_fb_addr[1] ? fb_acc_data[31:16] : fb_acc_data[15:0];
+wire [1:0]  ba_acc_mask  = p2b_fb_addr[1] ? fb_acc_mask[3:2] : fb_acc_mask[1:0];
+wire [15:0] ba_dst = {(ba_acc && ba_acc_mask[1]) ? ba_acc_half[15:8] : ba_win_half[15:8],
+                      (ba_acc && ba_acc_mask[0]) ? ba_acc_half[7:0]  : ba_win_half[7:0]};
+wire ba_in_window = (CBW_WORDS > 1) && cbw_valid[ba_idx] && (cbw_base == p2b_fb_addr[GPU_ADDR_W-1:CBW_LOW])
+                 && !cbw_snoop_pending && !cbw_wr_last;
+wire ba_hit = (ba_in_window || (ba_acc && (&ba_acc_mask)))
+           && !(p3_valid && p2b_is_p3_w && p2b_fb_addr[1] == p3_fb_addr[1]);
+`endif
 // A commit "lands" this cycle for staleness purposes whenever the IDLE arm
 // can merge/load p3's lanes.  Queue-gated cross-word commits that PARK
 // instead never coincide with a shift edge (fb_write_buffer_stall blocks
@@ -6177,11 +6731,42 @@ wire fp_pipe_stall = fp_pipe_shift_blocked || cmap_pipe_wait;
 // 2 bytes, so the byte offset is the texel offset << 1.
 wire [GPU_ADDR_W-1:0] fp_tex_offset = tx_mul_q[GPU_ADDR_W-1:0]
                              + {{(GPU_ADDR_W-16){p0_s_int[15]}}, p0_s_int};
-wire [GPU_ADDR_W-1:0] fp_tex_addr_full = p0_tex_base
-                             + (sp_truecolor ? (fp_tex_offset << 1) : fp_tex_offset);
+`ifdef INCLUDE_TEX_PALETTE
+`define TEXEL_WIDE sp_tex_wide
+`else
+`define TEXEL_WIDE sp_truecolor
+`endif
+`ifdef INCLUDE_TRI_LEAN
+// The surface itself: S_FRAG_PIPE ends with an empty pipe, before the next command loads.
+`define P0_TEX_BASE spanprod_tex_addr
+`define P0A_TEX_WIDTH {spanprod_tex_width[15:1], spanprod_tex_width[0] | !spanprod_tex_width_nz}
+`elsif INCLUDE_PIPE_LEAN
+`define P0_TEX_BASE sp_tex_addr
+`define P0A_TEX_WIDTH sp_tex_width
+`else
+`define P0_TEX_BASE p0_tex_base
+`define P0A_TEX_WIDTH p0a_tex_width
+`endif
+`ifdef INCLUDE_TRI_LEAN
+`define SP_Z_STEP spanprod_z_minor_step
+`else
+`define SP_Z_STEP sp_z_step
+`endif
+wire [GPU_ADDR_W-1:0] fp_tex_addr_full = `P0_TEX_BASE
+                             + (`TEXEL_WIDE ? (fp_tex_offset << 1) : fp_tex_offset);
 
 // Queue complete fragment metadata with each address and response. Span globals
 // remain stable until these queues drain, including the compact record handoff.
+`ifdef INCLUDE_TEX_PALETTE
+// 0x6D, palette load.  The command processor leaves S_FRAG_PIPE only when the queues are empty: no lookup is on its way here.
+reg pal_cmd;             // predecoded like hlp_cmd_depth_bias
+reg [7:0] pal_first;     // the pair of entries written next
+wire pal_load = state == S_PAY_DATA && pal_cmd;
+always @(posedge clk) begin
+    pal_cmd <= cmd_type == 8'h6d;
+    if (pal_load) pal_first <= pay_idx == 6'd0 ? ring_rd_data[7:0] : pal_first + 8'd1;
+end
+`endif
 localparam TEX_META_W = 2*GPU_ADDR_W + 58
 `ifdef INCLUDE_HLP_ALPHA
     + GPU_ADDR_W
@@ -6194,11 +6779,50 @@ wire [TEX_META_W-1:0] p0_tex_meta = {
     p0_light, p0_R, p0_B,
     p0_Dr, p0_Dg, p0_Db, p0_colormap_id, p0_flags, p0_fb_addr,
     p0_z_test, p0_z_write, p0_z_addr, p0_z_value};
+`ifdef INCLUDE_PIPE_LEAN
+// Address and depth of a fragment go into a memory of their own as it leaves the span source, and stay there until it enters
+// p2b: place_q always belongs to the oldest fragment that has not (the one in p2h3, if that stage is occupied). The seven stage
+// copies of these fields then have no reader and disappear. At most 1 (p0a) + 24 (queues) + 5 (p1 to p2h3) entries are in use.
+// What belongs to the whole surface (texture base and width, flags, depth modes) is not carried along at all: the pipe is
+// empty before a new surface is installed.
+// Simulation keeps the stages and compares them with every fragment (see S_FRAG_PIPE).
+`ifndef INCLUDE_HLP_ALPHA
+initial $fatal(1, "INCLUDE_PIPE_LEAN needs INCLUDE_HLP_ALPHA");
+`endif
+`ifndef INCLUDE_HLP_FRAGMENT
+initial $fatal(1, "INCLUDE_PIPE_LEAN needs INCLUDE_HLP_FRAGMENT");
+`endif
+`ifndef INCLUDE_TEX_QUEUE_DEEP
+initial $fatal(1, "INCLUDE_PIPE_LEAN needs INCLUDE_TEX_QUEUE_DEEP");
+`endif
+`ifndef OS30_CB_LATE_ONLY
+initial $fatal(1, "INCLUDE_PIPE_LEAN needs OS30_CB_LATE_ONLY: a blend probe at p2 would need the address there");
+`endif
+`ifndef OS30_Z_SAMPLE
+initial $fatal(1, "INCLUDE_PIPE_LEAN needs OS30_Z_SAMPLE");
+`endif
+localparam PLACE_W = 2*GPU_ADDR_W + 16;
+(* ramstyle = "M10K, no_rw_check" *) reg [PLACE_W-1:0] place_mem [0:31];
+reg [PLACE_W-1:0] place_q;
+reg [4:0] place_wr = 5'd0;      // the entry behind the last fragment
+reg [4:0] place_rd;
+wire [4:0] place_next = place_rd + {4'd0, `GPU_PIX_STATE == S_FRAG_PIPE && !fp_pipe_stall && p2h3_valid};
+always @(posedge clk) begin
+    place_q <= place_mem[place_next];
+    if (!reset_n || soft_reset) place_rd <= place_wr; else place_rd <= place_next;
+end
+wire [GPU_ADDR_W-1:0] place_fb_addr, place_z_addr;
+wire [15:0] place_z_value;
+assign {place_fb_addr, place_z_addr, place_z_value} = place_q;
+`define P2H3_Z_ADDR place_z_addr
+`else
+`define P2H3_Z_ADDR p2h3_z_addr
+`endif
 wire stream_launch;
 wire stream_pending;
 wire stream_result_valid;
 wire [TEX_META_W+15:0] stream_result;
-wire stream_result_pop = GPU_STREAM_PIPE && (state == S_FRAG_PIPE)
+wire stream_result_pop = GPU_STREAM_PIPE && (`GPU_PIX_STATE == S_FRAG_PIPE)
                       && stream_result_valid && (!p1_valid || !fp_pipe_stall);
 generate if (GPU_STREAM_PIPE) begin : tex_stream
 `ifdef INCLUDE_TEX_QUEUE_RAM
@@ -6253,10 +6877,31 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
 `endif
     reg lookup_pending;
     reg lookup_wide;
-    wire req_push = (state == S_FRAG_PIPE) && p0_valid;
+    wire req_push = (`GPU_PIX_STATE == S_FRAG_PIPE) && p0_valid;
     wire req_pop = tex_req_valid && tex_req_ready;
+`ifdef INCLUDE_TEX_PALETTE
+    // 8-bit texels take one clock more: the answer of the cache addresses the palette, its colour enters the result queue.
+    // All fragments in the queues belong to one surface, so both kinds never meet.
+    (* ramstyle = "M10K, no_rw_check" *) reg [31:0] tex_palette [0:255];
+    reg  [31:0] pal_pair;
+    reg         pal_odd, pal_push;
+    wire        lookup_done = lookup_pending && tex_resp_valid;
+    wire [8:0]  pal_entry = {sp_pal_base, 5'd0} | {1'b0, tex_resp_data[7:0]};
+    always @(posedge clk) begin
+        if (pal_load && pay_idx != 6'd0) tex_palette[pal_first] <= ring_rd_data;
+        pal_pair <= tex_palette[pal_entry[8:1]];
+        pal_odd  <= pal_entry[0];
+        pal_push <= lookup_done && sp_tex_pal && reset_n && !soft_reset;
+    end
+    wire res_push = (lookup_done && !sp_tex_pal) || pal_push;
+    wire [15:0] res_data = sp_tex_pal ? (pal_odd ? pal_pair[31:16] : pal_pair[15:0])
+                         : lookup_wide ? tex_resp_data : {8'd0, tex_resp_data[7:0]};
+`define TEX_LOOKUP_DONE lookup_done
+`else
     wire res_push = lookup_pending && tex_resp_valid;
     wire [15:0] res_data = lookup_wide ? tex_resp_data : {8'd0, tex_resp_data[7:0]};
+`define TEX_LOOKUP_DONE res_push
+`endif
     // Prefetch the head used after this edge. A same-address write forwards
     // the newly enqueued word, including the first push into an empty queue.
 `ifdef INCLUDE_GPU_FASTPATH
@@ -6270,10 +6915,39 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
 `endif
     reg [REQ_W-1:0] req_raw, req_forward;
     reg [15:0] res_raw, res_forward;
+`ifdef INCLUDE_PIPE_LEAN
+    // For p1: the offset for port B and the colours. The offset is kept as a signed number of 24 bits,
+    // so an alpha plane or a lightmap atlas may have up to 8 MB.
+    localparam EARLY_W = 24 + 36, REST_W = 2*GPU_ADDR_W + 22;
+    (* ramstyle = "M10K, no_rw_check" *) reg [EARLY_W-1:0] early_mem [0:(1<<TQ_M)-1];
+    reg [EARLY_W-1:0] early_raw;
+    always @(posedge clk) begin
+        if (req_push) early_mem[meta_wr] <= p0_tex_meta[TEX_META_W-3 -: EARLY_W];
+        early_raw <= early_mem[meta_next];
+    end
+`ifdef VERILATOR
+    reg [REST_W+GPU_ADDR_W-1:0] rest_mem [0:(1<<TQ_M)-1], rest_raw;
+    always @(posedge clk) begin
+        if (req_push) rest_mem[meta_wr] <= {p0_tex_meta[TEX_META_W-1 -: GPU_ADDR_W], p0_tex_meta[REST_W-1:0]};
+        rest_raw <= rest_mem[meta_next];
+        if (reset_n && !soft_reset && stream_result_pop) begin
+            if (`GC_PORTB_USED && rest_raw[REST_W+GPU_ADDR_W-1 -: GPU_ADDR_W] !== {{2{early_raw[EARLY_W-1]}}, early_raw[EARLY_W-1 -: 24]})
+                $fatal(1, "INCLUDE_PIPE_LEAN: alpha plane or lightmap atlas larger than 8 MB");
+            if (((rest_raw[REST_W-1 -: 4] ^ sp_flags) & 4'b0011) != 4'd0)
+                $fatal(1, "INCLUDE_PIPE_LEAN: flags changed under a fragment");
+        end
+    end
+    wire [TEX_META_W-1:0] meta_raw = {{2{early_raw[EARLY_W-1]}}, early_raw, rest_raw[REST_W-1:0]};
+`else
+    wire [TEX_META_W-1:0] meta_raw = {{2{early_raw[EARLY_W-1]}}, early_raw, {REST_W{1'b0}}};
+`endif
+`else
     reg [TEX_META_W-1:0] meta_raw;
+`endif
     reg req_forward_valid, res_forward_valid;
     // Single-vertex projection releases three coordinate M10Ks. Reuse them
     // for this wide FIFO; the read/write schedule and queue depth stay identical.
+`ifndef INCLUDE_PIPE_LEAN
     if (META_IN_MLAB) begin : meta_mlab
 `ifdef INCLUDE_GPU_FASTPATH
         (* ramstyle = "MLAB, no_rw_check" *) reg [TEX_META_W-1:0] metas [0:(1<<TQ_M)-1];
@@ -6295,10 +6969,11 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
             meta_raw <= metas[meta_next];
         end
     end
+`endif
     always @(posedge clk) begin
         req_raw <= requests[req_next];
         res_raw <= results[res_next];
-        req_forward <= {fp_tex_addr_full, sp_truecolor};
+        req_forward <= {fp_tex_addr_full, `TEXEL_WIDE};
         res_forward <= res_data;
         req_forward_valid <= req_push && (req_wr == req_next);
         res_forward_valid <= res_push && (res_wr == res_next);
@@ -6306,7 +6981,7 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
     wire [REQ_W-1:0] req_head = req_forward_valid ? req_forward : req_raw;
     assign stream_result = {meta_raw, res_forward_valid ? res_forward : res_raw};
 
-    assign stream_launch = (state == S_FRAG_PIPE) && p0a_valid
+    assign stream_launch = (`GPU_PIX_STATE == S_FRAG_PIPE) && p0a_valid
 `ifdef INCLUDE_GPU_FASTPATH
                         && !req_reserved[TQ_Q];
 `else
@@ -6314,7 +6989,7 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
 `endif
     assign stream_pending = (req_reserved != 0) || (res_reserved != 0);
     assign stream_result_valid = (res_count != 0);
-    assign tex_req_valid = (state == S_FRAG_PIPE) && (req_count != 0)
+    assign tex_req_valid = (`GPU_PIX_STATE == S_FRAG_PIPE) && (req_count != 0)
 `ifdef INCLUDE_GPU_FASTPATH
                         && !res_reserved[TQ_R]
 `else
@@ -6323,16 +6998,16 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
                         && (!lookup_pending || tex_resp_valid);
 `ifdef INCLUDE_SHORT_PATHS2
 `ifdef INCLUDE_GPU_FASTPATH
-    assign tex_req_avail = (state == S_FRAG_PIPE) && (req_count != 0) && !res_reserved[TQ_R];
+    assign tex_req_avail = (`GPU_PIX_STATE == S_FRAG_PIPE) && (req_count != 0) && !res_reserved[TQ_R];
 `else
-    assign tex_req_avail = (state == S_FRAG_PIPE) && (req_count != 0) && (res_reserved < 3'd4);
+    assign tex_req_avail = (`GPU_PIX_STATE == S_FRAG_PIPE) && (req_count != 0) && (res_reserved < 3'd4);
 `endif
 `endif
     assign {tex_req_addr, tex_req_wide} = req_head;
 
     always @(posedge clk) begin
         if (req_push) begin
-            requests[req_wr] <= {fp_tex_addr_full, sp_truecolor};
+            requests[req_wr] <= {fp_tex_addr_full, `TEXEL_WIDE};
         end
         if (res_push)
             results[res_wr] <= res_data;
@@ -6362,7 +7037,7 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
                 req_rd <= req_rd + 1'b1;
                 lookup_wide <= tex_req_wide;
                 lookup_pending <= 1;
-            end else if (res_push) lookup_pending <= 0;
+            end else if (`TEX_LOOKUP_DONE) lookup_pending <= 0;
             if (res_push) res_wr <= res_wr + 1'b1;
             if (stream_result_pop) begin
                 res_rd <= res_rd + 1'b1;
@@ -6380,21 +7055,21 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
     reg lookup_pending;
     reg [TEX_META_W-1:0] lookup_meta;
     reg lookup_wide;
-    wire req_push = (state == S_FRAG_PIPE) && p0_valid;
+    wire req_push = (`GPU_PIX_STATE == S_FRAG_PIPE) && p0_valid;
     wire req_pop = tex_req_valid && tex_req_ready;
     wire res_push = lookup_pending && tex_resp_valid;
     wire [REQ_W-1:0] req_head = requests[req_rd];
 
-    assign stream_launch = (state == S_FRAG_PIPE) && p0a_valid
+    assign stream_launch = (`GPU_PIX_STATE == S_FRAG_PIPE) && p0a_valid
                         && (req_reserved < 3'd4);
     assign stream_pending = (req_reserved != 0) || (res_reserved != 0);
     assign stream_result_valid = (res_count != 0);
     assign stream_result = results[res_rd];
-    assign tex_req_valid = (state == S_FRAG_PIPE) && (req_count != 0)
+    assign tex_req_valid = (`GPU_PIX_STATE == S_FRAG_PIPE) && (req_count != 0)
                         && (res_reserved < 3'd4)
                         && (!lookup_pending || tex_resp_valid);
 `ifdef INCLUDE_SHORT_PATHS2
-    assign tex_req_avail = (state == S_FRAG_PIPE) && (req_count != 0) && (res_reserved < 3'd4);
+    assign tex_req_avail = (`GPU_PIX_STATE == S_FRAG_PIPE) && (req_count != 0) && (res_reserved < 3'd4);
 `endif
     assign {tex_req_addr, tex_req_wide} = req_head[REQ_W-1:TEX_META_W];
 
@@ -6431,7 +7106,7 @@ end else begin : tex_single
     assign stream_pending = 1'b0;
     assign stream_result_valid = 1'b0;
     assign stream_result = 0;
-    assign tex_req_valid = (state == S_FRAG_PIPE) && p0_valid && !p1_valid;
+    assign tex_req_valid = (`GPU_PIX_STATE == S_FRAG_PIPE) && p0_valid && !p1_valid;
 `ifdef INCLUDE_SHORT_PATHS2
     assign tex_req_avail = tex_req_valid;
 `endif
@@ -6485,7 +7160,11 @@ reg signed [31:0] sp_tZ;        // t/z, 16.16 signed
 reg signed [31:0] sp_zinv;      // 1/z, 16.16 or high-precision param q28
 wire signed [31:0] sp_sZstep = spanprod_attr0_step_pre;    // d(s/z)/dx, per-pixel
 wire signed [31:0] sp_tZstep = spanprod_attr1_step_pre;    // d(t/z)/dx, per-pixel
+`ifdef INCLUDE_ROW_FLOW
+wire signed [31:0] sp_zinv_step = 32'sd0;
+`else
 reg signed [31:0] sp_zinv_step; // d(1/z)/dx, per-pixel
+`endif
 reg               sp_zinv_step_zero;
 // Perspective correction runs as affine sub-segments.  The PSS setup path
 // takes about one segment's worth of cycles, so 16 pixels keeps slot B ready
@@ -6675,9 +7354,9 @@ generate if (GPU_PSS_RECIP_CACHE && INCLUDE_PARAM_SPAN_Q29) begin : pss_recip_ca
     reg initializing;
     reg [64:0] entry_r;
     reg valid_r;
-    wire lookup = state == S_FRAG_PIPE && persp_active
+    wire lookup = `GPU_PIX_STATE == S_FRAG_PIPE && persp_active
                && persp_pss == PSS_CLZ && pss_use_q29;
-    wire fill = state == S_FRAG_PIPE && persp_active
+    wire fill = `GPU_PIX_STATE == S_FRAG_PIPE && persp_active
              && persp_pss == PSS_NR_CAPTURE && pss_use_q29;
 
     // Lookup overlaps the existing CLZ stage. A miss follows the original
@@ -6896,7 +7575,11 @@ end
 
 // Stall the issue stage while slot A isn't ready (passes 1+2 still running).
 // Slot B not being ready is handled separately inside the source-snapshot gate.
+`ifdef INCLUDE_ROW_FLOW
+wire persp_issue_stall = 1'b0;      // persp_swap_pending holds the pixels until a segment is there
+`else
 wire persp_issue_stall = persp_active && !persp_seg_a_ready;
+`endif
 
 // A separate low-fanout qualification for the running perspective step.
 // Active non-final segments make the scalar tail condition true. The
@@ -6905,8 +7588,15 @@ wire persp_issue_stall = persp_active && !persp_seg_a_ready;
 (* keep = "true" *) wire span_step_advance_early =
        (!p0a_valid || (GPU_STREAM_PIPE ? stream_launch : !p0_valid))
     && `SP_COUNT_NZ && !persp_swap_pending
-    && persp_seg_a_ready && persp_active && (sp_seg_left != 4'd0)
+`ifndef INCLUDE_ROW_FLOW
+    && persp_seg_a_ready
+`endif
+    && persp_active && (sp_seg_left != 4'd0)
+`ifdef INCLUDE_Z_SOURCE_FLOW
+    && (!(sp_z_write_enable && !sp_z_test_enable) || z_src_room)
+`else
     && (!(sp_z_write_enable && !sp_z_test_enable) || !z_flush_valid)
+`endif
     && (g_zwarm == 2'd0);
 
 // Combinational zinv helpers. PSS_ADV captures the post-advance value
@@ -6993,6 +7683,10 @@ wire [9:0]  recip_top10_pipe = recip_norm_pipe[30:21];
 `ifdef INCLUDE_PERSP_PAIR
 // Free-running part of the perspective setup: whatever 1/z the unit holds
 // flows through these stages, one point per clock.
+`ifdef INCLUDE_ROW_FLOW
+wire [9:0] flow_table_addr;
+always @(posedge clk) recip_rd_data <= recip_lut[flow_table_addr];
+`else
 always @(posedge clk) begin
     persp_zinv_abs_r <= persp_zinv_abs_na;                     // |1/z|
     recip_norm_abs_r <= persp_zinv_abs_r;                      // leading zeros counted
@@ -7003,8 +7697,158 @@ always @(posedge clk) begin
     pss_prod_s_r     <= dsp_p;                                 // raw endpoint products
     pss_prod_t_r     <= dsp2_p;
 end
+`endif
 wire signed [63:0] pss_round_s = pss_prod_s_r + 64'sd32768;
 wire signed [63:0] pss_round_t = pss_prod_t_r + 64'sd32768;
+`endif
+
+`ifdef INCLUDE_ROW_FLOW
+// ----------------------------------------------------------------
+// Rows prepared ahead (pocket_row_flow)
+// ----------------------------------------------------------------
+// S_TRI_DERIVE stores the planes one after another and counts them in
+// dv_attr; from its clock 8 on the count belongs to the new triangle.
+wire flow_tail_empty;       // no pixel of an earlier row is under way
+// Textures from the SDRAM (tex_route 0) share its read port with the frame
+// buffer: rows do not follow one another without a gap there.
+wire flow_row_take = `GPU_PIX_STATE == S_FRAG_PIPE && src_done && flow_row_valid && (tex_route || flow_tail_empty);
+`ifdef INCLUDE_TRI_AHEAD
+// ----------------------------------------------------------------
+// The next triangle beside the pixels
+// ----------------------------------------------------------------
+// The command processor goes on as soon as a triangle is set up. Triangles and
+// corners may come while pixels are drawn; every other command waits in
+// S_DECODE until the pixel stage is idle, so whatever the pixels depend on
+// stays the same. A triangle waits there for the end of the edge walk before.
+//
+// What a triangle needs passes on in two steps:
+//   edge walker   works for the next triangle from tri_start on (walk_new)
+//   row unit      changes over when the last pixel of the current triangle has
+//                 been issued and the next one's first row is there (flow_new);
+//                 so does the half of the plane memory it reads (pl_bank)
+// Both flags fall when the next triangle has become the current one: its planes
+// are stored and the pixel stage is still running, with the same material, or
+// idle and takes the material now.
+wire unit_rec_ready;
+wire flow_mine   = walk_new == flow_new;     // the walker works for the row unit's triangle
+assign tri_rec_ready = flow_mine && unit_rec_ready;
+wire flow_switch = state == S_TRI_DERIVE && dstate[3] && walk_new && !flow_new && tri_rec_valid
+                && !flow_rows_open && (pix_state != S_FRAG_PIPE || src_done);
+wire tri_nothing = state == S_TRI_DERIVE && dstate[3] && walk_new && !flow_new && tri_walker_done;
+wire tri_passes  = state == S_TRI_DERIVE && dstate == 6'd11 && flow_new && pix_state != S_FB_FLUSH;
+wire flow_over   = !flow_rows_open && !(flow_mine && !tri_walker_done) && !flow_switch;      // no more rows for the pixels
+always @(posedge clk) begin
+    if (tri_start) walk_new <= 1'b1;
+    if (flow_switch) begin
+        flow_new <= 1'b1;
+        pl_bank  <= !pl_bank;
+    end
+    if (tri_nothing || tri_passes) begin
+        walk_new <= 1'b0;
+        flow_new <= 1'b0;
+    end
+    if (!reset_n || soft_reset) begin
+        walk_new <= 1'b0; flow_new <= 1'b0; pl_bank <= 1'b0;
+    end
+end
+`else
+wire flow_over   = !flow_rows_open && tri_walker_done;
+`endif
+wire flow_seg_take = `GPU_PIX_STATE == S_FRAG_PIPE && persp_swap_pending && flow_seg_valid;
+// What the unit builds on
+`ifndef INCLUDE_TRI_LEAN
+    row_flow_needs_INCLUDE_TRI_LEAN error();
+`endif
+`ifndef INCLUDE_SPAN_QUICK
+    row_flow_needs_INCLUDE_SPAN_QUICK error();
+`endif
+`ifndef INCLUDE_ZWO_LOOKAHEAD
+    row_flow_needs_INCLUDE_ZWO_LOOKAHEAD error();
+`endif
+`ifndef GC_TRUECOLOR_ONLY
+    row_flow_needs_GC_TRUECOLOR_ONLY error();
+`endif
+`ifdef INCLUDE_TEX_DITHER
+// Dithered texture filter: offsets of s and t for the pixel at the head of the span source, in 1/32 texel, odd, -15 to 15.
+// Each 2 x 2 pixels take four offsets that lie apart in s and in t; TEX_DITHER_4X4 refines them over 4 x 4 pixels.
+wire [1:0] flow_line;
+reg  [1:0] sp_line;
+reg        tex_dither_3d, tex_dither_mag;
+always @(posedge clk) begin
+    // Not for rows at one depth without a depth buffer: text, menus and status bar.
+    if (flow_row_take) begin
+        sp_line       <= flow_line;
+        tex_dither_3d <= sp_z_test_enable || sp_z_write_enable || !flow_flat;
+`ifndef TEX_DITHER_FORCE
+        if (!tex_dither_switch) tex_dither_3d <= 1'b0;
+`endif
+    end
+`ifdef TEX_DITHER_MAG
+    // Only where a pixel is smaller than a texel (looking along the row, once per 16 pixels)
+    if (flow_seg_take) tex_dither_mag <= (flow_sstep[31:16] == {16{flow_sstep[31]}}) && (flow_tstep[31:16] == {16{flow_tstep[31]}});
+`endif
+end
+`ifdef TEX_DITHER_MAG
+wire tex_dither_on = tex_dither_3d && tex_dither_mag;
+`else
+wire tex_dither_on = tex_dither_3d;
+`endif
+wire [1:0] dither_x = sp_fb_addr[2:1];
+function [1:0] dither_quad;     // order of the pixels in a square: 0 2 / 3 1
+    input x, y;
+    dither_quad = {x ^ y, y};
+endfunction
+function [1:0] dither_apart;    // 0 1 2 3 -> 2 0 3 1
+    input [1:0] n;
+    dither_apart = {!n[0], n[1]};
+endfunction
+wire [1:0] dither_hi = dither_quad(dither_x[0], sp_line[0]);
+`ifdef TEX_DITHER_4X4
+wire [1:0] dither_lo = dither_quad(dither_x[1], sp_line[1]);
+wire [5:0] dither_s = {{2{!dither_hi[1]}}, dither_hi[0], dither_lo, 1'b1};
+wire [1:0] dither_th = dither_apart(dither_hi), dither_tl = dither_apart(dither_lo);
+wire [5:0] dither_t = {{2{!dither_th[1]}}, dither_th[0], dither_tl, 1'b1};
+`else
+wire [5:0] dither_s = {{2{!dither_hi[1]}}, dither_hi[0], 3'b100};
+wire [1:0] dither_th = dither_apart(dither_hi);
+wire [5:0] dither_t = {{2{!dither_th[1]}}, dither_th[0], 3'b100};
+`endif
+wire [20:0] dith_s_sum = {sp_s[31:11]} + (tex_dither_on ? {{15{dither_s[5]}}, dither_s} : 21'd0);
+wire [20:0] dith_t_sum = {sp_t[31:11]} + (tex_dither_on ? {{15{dither_t[5]}}, dither_t} : 21'd0);
+`define TEX_S_INT dith_s_sum[20:5]
+`define TEX_T_INT dith_t_sum[20:5]
+`endif
+pocket_row_flow #(.ADDR_W(GPU_ADDR_W)) row_flow (
+    .clk(clk),
+`ifdef INCLUDE_TRI_AHEAD
+    .clear(!reset_n || soft_reset || flow_switch || !(flow_new || pix_state == S_FRAG_PIPE)),
+`else
+    .clear(!reset_n || soft_reset || !(state == S_TRI_DERIVE || state == S_FRAG_PIPE)),
+`endif
+    .span_axis(spanprod_span_axis), .persp(GPU_ENABLE_PERSP && spanprod_attr_persp),
+`ifdef INCLUDE_TRI_AHEAD
+    .planes(flow_new ? dv_attr : 4'd15),
+    .rec_valid(flow_mine && tri_rec_valid), .rec_ready(unit_rec_ready),
+`else
+    .planes((state == S_TRI_DERIVE && !dstate[3]) ? 4'd0 : dv_attr),
+    .rec_valid(tri_rec_valid), .rec_ready(tri_rec_ready),
+`endif
+    .rec_u(tri_rec_u), .rec_v(tri_rec_v), .rec_count(tri_rec_count),
+    .step_addr(spanprod_plane_launch_addr), .origin_addr(spanprod_plane_origin_addr),
+    .plane_du(spanprod_plane_du), .plane_dv(spanprod_plane_dv), .plane_origin(spanprod_plane_origin),
+    .table_addr(flow_table_addr), .table_data(recip_rd_data),
+    .row_valid(flow_row_valid), .row_take(flow_row_take), .row_count(flow_count),
+    .row_fb(spanprod_fb_addr_r), .row_z(spanprod_z_addr_r),
+`ifdef INCLUDE_TEX_DITHER
+    .row_line(flow_line),
+`endif
+    .row_g(spanprod_light_start_r), .row_r(spanprod_R_start_r), .row_b(spanprod_B_start_r),
+    .row_depth(spanprod_depth_start_r), .rows_open(flow_rows_open),
+    .step_g(sp_light_step), .step_r(sp_R_step), .step_b(sp_B_step), .step_depth(sp_zc_step),
+    .flat(flow_flat), .seg_valid(flow_seg_valid), .seg_take(flow_seg_take),
+    .seg_s(flow_s), .seg_t(flow_t), .seg_sstep(flow_sstep), .seg_tstep(flow_tstep),
+    .seg_scc(flow_scc), .seg_tcc(flow_tcc)
+);
 `endif
 
 // FB write accumulator
@@ -7064,9 +7908,14 @@ wire [31:0] z_acc_data = {z_acc_hi, z_acc_lo};
 // ACC_EVAL's mid-block z_acc writes already rely on.
 // ----------------------------------------------------------------
 wire [GPU_ADDR_W-1:0] p2b_z_word_addr_w = p2b_z_addr & {{(GPU_ADDR_W-2){1'b1}}, 2'b00};
+`ifdef INCLUDE_Z_TURN
+reg  z_flush_valid;
+// Empty, or written in this clock: while the pipe moves, only a new colour word uses the write port.
+wire z_flush_free = !z_flush_valid || (!p3_needs_fb_flush && fb_write_can_issue);
+`endif
 wire p2b_zf_acc_hit = z_acc_valid && (z_acc_addr == p2b_z_word_addr_w);
 wire p2b_zf_zw_hit  = (GPU_Z_READ_WINDOW > 1)
-                    && !zw_snoop_pending
+                    && !`ZW_BLOCKED
                     && zw_valid[p2b_z_word_addr_w[ZW_LOW-1:2]]
                     && (zw_base == p2b_z_word_addr_w[GPU_ADDR_W-1:ZW_LOW]);
 // PRUNE GATE: with GPU_Z_READ_WINDOW==1 the zw arm is constant 0 so the
@@ -7077,6 +7926,10 @@ wire p2b_zf_zw_hit  = (GPU_Z_READ_WINDOW > 1)
 // into the sample, including fills while P2b is parked. The tag, valid
 // bits, snoop and accumulator still resolve live in P2b.
 (* preserve, dont_retime *) reg [31:0] p2b_zw_sample;
+`ifdef INCLUDE_Z_HALF_SAMPLE
+// The compare needs only one half of that word: choose it at P2h3, too.
+(* preserve, dont_retime *) reg [15:0] p2b_zw_half;
+`endif
 wire [31:0] p2b_zf_word = p2b_zf_acc_hit ? {z_acc_hi, z_acc_lo} : p2b_zw_sample;
 `else
 wire [31:0] p2b_zf_word = p2b_zf_acc_hit ? {z_acc_hi, z_acc_lo}
@@ -7091,7 +7944,13 @@ wire p2b_zf_fold = p2b_valid && p2b_z_test && !p2b_discard
 `endif
                  && !p2b_flags[SPAN_TRANSLUC]
                  && (p2b_zf_acc_hit
+`ifdef INCLUDE_Z_TURN
+                     || (p2b_zf_zw_hit && (!z_acc_valid || !p2b_z_write || z_flush_free)));
+// The next word of the window while the accumulator holds another one: that word moves to z_flush at the same edge.
+wire p2b_zf_turn = p2b_zf_fold && !p2b_zf_acc_hit && z_acc_valid && p2b_z_write;
+`else
                      || (p2b_zf_zw_hit && (!z_acc_valid || !p2b_z_write)));
+`endif
 `ifdef INCLUDE_Z_COMPARE_PARALLEL
 // Compare both resident sources while their address tags are checked.  The
 // tag selects one verdict instead of preceding a 16-bit depth comparator.
@@ -7128,7 +7987,11 @@ end
 wire p2b_zf_window_pass = 
 `ifdef INCLUDE_HLP_FRAGMENT
 `ifdef OS30_Z_SAMPLE
+`ifdef INCLUDE_Z_HALF_SAMPLE
+hlp_depth_pass(p2b_z_value, p2b_zw_half)
+`else
 hlp_depth_pass(p2b_z_value, fb_halfword_read(p2b_zw_sample, p2b_z_addr[1]))
+`endif
 `else
 hlp_depth_pass(p2b_z_value, p2b_zf_window_half)
 `endif
@@ -7155,7 +8018,9 @@ p2b_z_value >= p2b_zf_old_half
 `endif
 );
 `endif
+`ifndef INCLUDE_Z_TURN
 reg        z_flush_valid;
+`endif
 reg [GPU_ADDR_W-1:0] z_flush_addr;
 reg [31:0] z_flush_data;
 reg [3:0]  z_flush_strb;
@@ -7163,6 +8028,11 @@ reg        z_src_pending_valid;
 reg [GPU_ADDR_W-1:0] z_src_pending_addr;
 reg        z_src_pending_hi;
 reg [15:0] z_src_pending_half;
+`ifdef INCLUDE_Z_SOURCE_FLOW
+// The waiting half needs the flush register only if the accumulator holds another word.
+wire z_src_goes = !z_flush_valid || !z_acc_valid || z_acc_addr == z_src_pending_addr;
+wire z_src_room = !z_src_pending_valid || z_src_goes;
+`endif
 
 // Rect-clear state — for CMD_CLEAR_RECT.  cr_addr is the byte address
 // of the next byte to clear in the current row; cr_w_remaining counts
@@ -7194,13 +8064,27 @@ reg        cr_fast_end;      // all lines of the rectangle are counted
 assign cache_fc_start = (state == S_CLEAR_RECT) && cr_fast && (cr_y_remaining != 16'd0) && (cr_w_total != 16'd0);
 assign cache_fc_base  = cr_row_addr;
 assign cache_fc_value = cr_color;
+`ifdef INCLUDE_RC_LARGE_CLEAR
+assign cache_fc_run   = (state == S_CLEAR_RECT_WORD) && cr_fast && cr_fast_end;
+assign cache_fc_lines = cr_row_addr[19:6];
+`else
 assign cache_fc_run   = (state == S_CLEAR_RECT_WORD) && cr_fast && !cr_fast_end;
+`endif
+`ifdef INCLUDE_RC_LARGE_CLEAR
+// Whole lines without gaps, at most 20 lines in a row and 511 rows: 640x480 with 16 bits fits. The payload registers are
+// complete one clock before S_CLEAR_RECT at the latest. The clear itself changes them: the decision must hold until it is done.
+always @(posedge clk)
+    if (state != S_CLEAR_RECT && state != S_CLEAR_RECT_WORD)
+        cr_fast <= cr_lazy && (cr_addr[5:0] == 6'd0) && (cr_w_total[5:0] == 6'd0) && (cr_w_total[15:6] <= 10'd20)
+                && (cr_y_remaining[15:9] == 7'd0) && (cr_w_total == ((cr_stride != 16'd0) ? cr_stride : st_fb_stride));
+`else
 // Whole lines without gaps, at most 15 lines in a row and 255 rows. The payload registers are complete one clock
 // before S_CLEAR_RECT at the latest. The clear itself changes them: the decision must hold until it is done.
 always @(posedge clk)
     if (state != S_CLEAR_RECT && state != S_CLEAR_RECT_WORD)
         cr_fast <= cr_lazy && (cr_addr[5:0] == 6'd0) && (cr_w_total[5:0] == 6'd0) && (cr_w_total[15:10] == 6'd0)
                 && (cr_y_remaining[15:8] == 8'd0) && (cr_w_total == ((cr_stride != 16'd0) ? cr_stride : st_fb_stride));
+`endif
 `endif
 
 // (AXI4 write handshakes managed per-state, no global tracking)
@@ -7224,11 +8108,24 @@ task finish_fragment_stream_after_flush;
         z_acc_mask   <= 4'b0;
         z_flush_valid <= 1'b0;
         z_src_pending_valid <= 1'b0;
+`ifdef INCLUDE_TRI_AHEAD
+        // For S_DECODE, which may be ahead: the read windows end here.
+        zw_valid  <= 4'b0;
+        cbw_valid <= 4'b0;
+`endif
         if (spanprod_active)
             spanprod_active <= 1'b0;
-        state <= S_IDLE;
+        `GPU_PIX_STATE <= S_IDLE;
     end
 endtask
+
+`ifdef INCLUDE_ROW_FLOW
+assign flow_tail_empty = !stream_pending && !p0a_valid && !p0_valid && !p1_valid && !p2_valid
+`ifdef INCLUDE_HLP_FRAGMENT
+                      && !p2h1_valid && !p2h2_valid && !p2h3_valid
+`endif
+                      && !p2b_valid && !p3_valid && fbss == FBSS_IDLE && !zw_fill_busy && !blend_group_active;
+`endif
 
 // ================================================================
 // Main FSM body
@@ -7250,6 +8147,11 @@ always @(posedge clk) begin : main_fsm
     reg        z_src_pending_applied;
     reg        acc_drain_done;
 
+`ifdef INCLUDE_TRI_LEAN
+    vcw_we = 1'b0;
+    vcw_wa = 8'd0;
+    vcw_wd = 32'd0;
+`endif
     spanprod_pl_origin_we = 1'b0;
     spanprod_pl_origin_wa = 4'd0;
     spanprod_pl_origin_wd = 0;
@@ -7298,7 +8200,11 @@ always @(posedge clk) begin : main_fsm
     z_src_push_addr = {GPU_ADDR_W{1'b0}};
     z_src_push_hi = 1'b0;
     z_src_push_half = 16'd0;
+`ifdef INCLUDE_Z_SOURCE_FLOW
+    z_src_pending_consume = z_src_pending_valid && z_src_goes;
+`else
     z_src_pending_consume = z_src_pending_valid && !z_flush_valid;
+`endif
     z_src_pending_applied = 1'b0;
     acc_drain_done = 1'b0;
 
@@ -7311,11 +8217,17 @@ always @(posedge clk) begin : main_fsm
         span_la_chunk <= 1'b0;
 `endif
         state <= S_IDLE;
+`ifdef INCLUDE_TRI_AHEAD
+        pix_state <= S_IDLE;
+`endif
         ring_rdptr <= 0;
         ring_rd_addr <= 0;
         m_wr_awvalid <= 0;
         m_wr_wvalid <= 0;
         fbwq_rd_ptr <= 4'b0;
+`ifdef INCLUDE_WRITE_FLOW
+        fbwq_aw_ptr <= 4'b0; fbwq_aw_left <= 5'b0;
+`endif
         fbwq_wr_ptr <= 4'b0;
         fbwq_count  <= 5'b0;
 `ifdef INCLUDE_GPU_STALL_REGS
@@ -7476,6 +8388,9 @@ always @(posedge clk) begin : main_fsm
         zw_fill_active   <= 1'b0;
         zw_fill_killed   <= 0;
         zw_snoop_pending <= 1'b0;
+`ifdef INCLUDE_Z_TURN
+        zw_snoop_block <= 1'b0; z_acc_took <= 1'b0;
+`endif
         cbw_valid        <= 4'b0;
         cbw_base         <= {(GPU_ADDR_W-CBW_LOW){1'b0}};
         cbw_fill_beat    <= 2'd0;
@@ -7525,7 +8440,10 @@ always @(posedge clk) begin : main_fsm
         spanprod_cnt_valid    <= 4'b0000;
         spanprod_cmap_valid   <= 4'b0000;
         sp_sZ <= 0; sp_tZ <= 0; sp_zinv <= 0;
-          sp_zinv_step <= 0; sp_zinv_step_zero <= 1'b1;
+`ifndef INCLUDE_ROW_FLOW
+          sp_zinv_step <= 0;
+`endif
+          sp_zinv_step_zero <= 1'b1;
         persp_active <= 0;
         sp_seg_left <= 0;
         persp_seg_a_ready <= 0;
@@ -7606,11 +8524,17 @@ always @(posedge clk) begin : main_fsm
             span_la_chunk <= 1'b0;
 `endif
             state        <= S_IDLE;
+`ifdef INCLUDE_TRI_AHEAD
+            pix_state <= S_IDLE;
+`endif
             ring_rdptr   <= GEOMETRY_WORKER ? 12'd0 : ring_wrptr;
             ring_rd_addr <= GEOMETRY_WORKER ? 12'd0 : ring_wrptr;
             m_wr_awvalid <= 0;
             m_wr_wvalid  <= 0;
             fbwq_rd_ptr  <= 4'b0;
+`ifdef INCLUDE_WRITE_FLOW
+            fbwq_aw_ptr <= 4'b0; fbwq_aw_left <= 5'b0;
+`endif
             fbwq_wr_ptr  <= 4'b0;
             fbwq_count   <= 5'b0;
 `ifdef INCLUDE_GPU_STALL_REGS
@@ -7657,6 +8581,9 @@ always @(posedge clk) begin : main_fsm
             zw_fill_active <= 1'b0;
             zw_fill_killed <= 0;
             zw_snoop_pending <= 1'b0;
+`ifdef INCLUDE_Z_TURN
+            zw_snoop_block <= 1'b0; z_acc_took <= 1'b0;
+`endif
             cbw_valid     <= 4'b0;
             cbw_fill_beat <= 2'd0;
             cbw_snoop_pending <= 1'b0;
@@ -7698,11 +8625,17 @@ always @(posedge clk) begin : main_fsm
             span_la_chunk <= 1'b0;
 `endif
             state        <= S_IDLE;
+`ifdef INCLUDE_TRI_AHEAD
+            pix_state <= S_IDLE;
+`endif
             ring_rdptr   <= GEOMETRY_WORKER ? 12'd0 : ring_wrptr;
             ring_rd_addr <= GEOMETRY_WORKER ? 12'd0 : ring_wrptr;
             m_wr_awvalid <= 0;
             m_wr_wvalid  <= 0;
             fbwq_rd_ptr  <= 4'b0;
+`ifdef INCLUDE_WRITE_FLOW
+            fbwq_aw_ptr <= 4'b0; fbwq_aw_left <= 5'b0;
+`endif
             fbwq_wr_ptr  <= 4'b0;
             fbwq_count   <= 5'b0;
 `ifdef INCLUDE_GPU_STALL_REGS
@@ -7764,6 +8697,9 @@ always @(posedge clk) begin : main_fsm
             zw_fill_active <= 1'b0;
             zw_fill_killed <= 0;
             zw_snoop_pending <= 1'b0;
+`ifdef INCLUDE_Z_TURN
+            zw_snoop_block <= 1'b0; z_acc_took <= 1'b0;
+`endif
             cbw_valid     <= 4'b0;
             cbw_fill_beat <= 2'd0;
             cbw_snoop_pending <= 1'b0;
@@ -7812,6 +8748,9 @@ always @(posedge clk) begin : main_fsm
             // folded window-write can acquire it only when currently invalid.
             // Later readback/pending-source assignments retain their priority.
             if (!z_acc_valid) z_acc_addr <= p2b_z_word_addr_w;
+`ifdef INCLUDE_Z_TURN
+            z_acc_took <= 1'b0;
+`endif
 
             // Always-on housekeeping (runs every non-reset cycle).
             // The cache also accepts requests while an early record handoff
@@ -7848,15 +8787,16 @@ always @(posedge clk) begin : main_fsm
             dsp2_a <= 32'sd0;
 `endif
             dsp2_b <= 32'sd0;
-`ifdef INCLUDE_SHORT_PATHS2
+`ifdef INCLUDE_ROW_FLOW
+`elsif INCLUDE_SHORT_PATHS2
             // persp_pss is IDLE outside of S_FRAG_PIPE. In the one cycle after persp_active falls nothing launches with factor A alone.
             if (pss_dsp_a_write)
                 dsp_a <= pss_dsp_a_data;
 `ifdef VERILATOR
-            if (pss_dsp_a_write && state != S_FRAG_PIPE) $fatal(1, "MISMATCH pss outside of the fragment state");
+            if (pss_dsp_a_write && `GPU_PIX_STATE != S_FRAG_PIPE) $fatal(1, "MISMATCH pss outside of the fragment state");
 `endif
 `else
-            if (state == S_FRAG_PIPE && persp_active && pss_dsp_a_write)
+            if (`GPU_PIX_STATE == S_FRAG_PIPE && persp_active && pss_dsp_a_write)
                 dsp_a <= pss_dsp_a_data;
 `endif
             // m_wr inflight counter for CMD_FENCE / CMD_FLIP drain.
@@ -7919,7 +8859,7 @@ always @(posedge clk) begin : main_fsm
             // empty keeps the chain in place for the 1-2 cycles needed
             // to observe (and drain) the applied half.
             // --------------------------------------------------------
-            if ((state == S_FB_FLUSH)
+            if ((`GPU_PIX_STATE == S_FB_FLUSH)
                 || (state == S_SPANPROD_SETUP
                     && spanprod_active && !spanprod_cur_nonzero)) begin
                 if (z_flush_valid) begin
@@ -7952,13 +8892,14 @@ always @(posedge clk) begin : main_fsm
 `ifdef INCLUDE_SPAN_EARLY
         if(!span_la_state)begin
 `else
-        if(state!=S_FRAG_PIPE)begin
+        if(`GPU_PIX_STATE!=S_FRAG_PIPE)begin
 `endif
             span_la<=LA_IDLE;
             span_la_chunk<=1'b0;
         end
 `endif
 
+`ifndef INCLUDE_ROW_FLOW
         // Both span schedulers use the same staging registers and arithmetic.
         // One enable for each task avoids expressing identical wide register
         // writes under separate main-FSM and nested fragment-FSM priority cones.
@@ -7967,7 +8908,7 @@ always @(posedge clk) begin : main_fsm
 `ifdef INCLUDE_SPAN_EARLY
             || (span_la_state && (span_la == LA_WAIT || span_la == LA_CAPTURE))
 `else
-            || (state == S_FRAG_PIPE && (span_la == LA_WAIT || span_la == LA_CAPTURE))
+            || (`GPU_PIX_STATE == S_FRAG_PIPE && (span_la == LA_WAIT || span_la == LA_CAPTURE))
 `endif
 `endif
             ) begin
@@ -7977,6 +8918,7 @@ always @(posedge clk) begin : main_fsm
         if (spanprod_capture_phase)
             spanprod_capture_step;
 
+`endif
         case (state)
 
         // ============================================================
@@ -8007,7 +8949,16 @@ always @(posedge clk) begin : main_fsm
         // ============================================================
         // Decode — start reading payload words from BRAM
         // ============================================================
+`ifdef INCLUDE_TRI_AHEAD
+        S_DECODE: if (pix_state == S_IDLE || cmd_type == CMD_LOAD_PROJECTED || cmd_type == CMD_LOAD_TEXCOORDS
+                      || ((cmd_type == CMD_DRAW_INDEXED_TRI || cmd_type == CMD_DRAW_VERT_TRI_RGB) && tri_walker_done
+`ifdef INCLUDE_HLP_POLYGON_OFFSET
+                          && !hlp_offset_enabled     // the offset belongs to one triangle
+`endif
+                         )) begin
+`else
         S_DECODE: begin
+`endif
             geometry_cull <= 2'b00;
             // Pre-decode cmd_type into one-hot dispatch flags. The case
             // expression in S_EXECUTE used to compare cmd_type directly,
@@ -8019,8 +8970,10 @@ always @(posedge clk) begin : main_fsm
             // command boundary so CPU z-buffer/framebuffer writes between
             // commands (fence-synchronised) can never be shadowed by stale
             // window contents.  The blend dst window follows the same rule.
+`ifndef INCLUDE_TRI_AHEAD
             zw_valid  <= 4'b0;
             cbw_valid <= 4'b0;
+`endif
             cmd_is_fence          <= (cmd_type == CMD_FENCE);
             cmd_is_clear_rect     <= (cmd_type == CMD_CLEAR_RECT);
             cmd_is_set_fb         <= (cmd_type == CMD_SET_FB);
@@ -8275,9 +9228,19 @@ always @(posedge clk) begin : main_fsm
                     cmd_class <= (!GEOMETRY_WORKER && (INCLUDE_VTX_CACHE != 0) && (INCLUDE_XFORM_RGB != 0)
                                   && cmd_payload_words == 13'd8)
                                ? CMDCLS_LOAD_VERT_CLIP : CMDCLS_NONE;
+`ifdef INCLUDE_GEOM_SHORT
+                CMD_LOAD_PROJECTED:   // with s and t, or without
+                    cmd_class <= (GEOMETRY_WORKER && INCLUDE_VTX_CACHE
+                                  && (cmd_payload_words == 13'd6 || cmd_payload_words == 13'd4))
+                               ? CMDCLS_PROJECTED : CMDCLS_NONE;
+                CMD_LOAD_TEXCOORDS:
+                    cmd_class <= (GEOMETRY_WORKER && INCLUDE_VTX_CACHE && cmd_payload_words <= 13'd64)
+                               ? CMDCLS_PROJECTED : CMDCLS_NONE;
+`else
                 CMD_LOAD_PROJECTED:
                     cmd_class <= (GEOMETRY_WORKER && INCLUDE_VTX_CACHE && cmd_payload_words == 13'd6)
                                ? CMDCLS_PROJECTED : CMDCLS_NONE;
+`endif
                 CMD_DRAW_INDEXED_TRI:
                     cmd_class <= ((INCLUDE_VTX_CACHE != 0) && (INCLUDE_XFORM_RGB != 0)
                                   && cmd_payload_words == 13'd1)
@@ -8563,6 +9526,7 @@ always @(posedge clk) begin : main_fsm
                                  tri_v1_y <= ring_rd_data[31:16]; end
                     6'd2: begin tri_v2_x <= ring_rd_data[15:0];
                                  tri_v2_y <= ring_rd_data[31:16]; end
+`ifndef INCLUDE_TRI_LEAN
                     6'd3: dv_szi[0] <= ring_rd_data;
                     6'd4: dv_szi[1] <= ring_rd_data;
                     6'd5: dv_szi[2] <= ring_rd_data;
@@ -8599,8 +9563,15 @@ always @(posedge clk) begin : main_fsm
                     6'd18: begin vt_Drrow[2] <= ring_rd_data[15:11];
                                  vt_Dgrow[2] <= ring_rd_data[10:5];
                                  vt_Dbrow[2] <= ring_rd_data[4:0]; end
+`endif
                     default: ;
                 endcase
+`ifdef INCLUDE_TRI_LEAN
+                // All words also go to plane 6 of the vertex memory.
+                vcw_we = 1'b1;
+                vcw_wa = {3'd6, pay_idx[4:0]};
+                vcw_wd = ring_rd_data;
+`endif
             end
             CMDCLS_SET_OBJECT_STATE: begin
                 // 0x50: load the up-to-5x4 transform matrix (row-major) + proj
@@ -8760,12 +9731,39 @@ always @(posedge clk) begin : main_fsm
 `ifdef INCLUDE_VTX_THROUGH
                 // The payload is the cache entry: position, 1/z, s, t and depth
                 // are its planes 0 to 4, word 0 has the slot and plane 5.
+`ifdef INCLUDE_GEOM_SHORT
+                // 0x5c with four words leaves s and t alone: word 3 is the depth.
+                // 0x6b (bit 5 of the type) has nothing but s and t, slot by slot.
                 if (pay_idx == 6'd0) xf_load_slot <= ring_rd_data[4:0];
+`ifdef INCLUDE_TRI_LEAN
+                vcw_we = tri_state_valid;
+                vcw_wa = cmd_type[5] ? {2'b01, pay_idx[0], pay_idx[5:1]}
+                       : (pay_idx == 6'd0) ? {3'd5, ring_rd_data[4:0]}
+                       : {(pay_idx[1:0] == 2'd3 && !cmd_payload_words[1]) ? 3'd4 : pay_idx[2:0] - 3'd1, xf_load_slot};
+                vcw_wd = ring_rd_data;
+`else
+                if (tri_state_valid)
+                    vc_mem[cmd_type[5] ? {2'b01, pay_idx[0], pay_idx[5:1]}
+                           : (pay_idx == 6'd0) ? {3'd5, ring_rd_data[4:0]}
+                           : {(pay_idx[1:0] == 2'd3 && !cmd_payload_words[1]) ? 3'd4 : pay_idx[2:0] - 3'd1, xf_load_slot}]
+                        <= (pay_idx == 6'd0 && !cmd_type[5])
+                           ? {16'd0, ring_rd_data[20:16], ring_rd_data[26:21], ring_rd_data[31:27]}
+                           : ring_rd_data;
+`endif
+`else
+                if (pay_idx == 6'd0) xf_load_slot <= ring_rd_data[4:0];
+`ifdef INCLUDE_TRI_LEAN
+                vcw_we = tri_state_valid;
+                vcw_wa = (pay_idx == 6'd0) ? {3'd5, ring_rd_data[4:0]} : {pay_idx[2:0] - 3'd1, xf_load_slot};
+                vcw_wd = ring_rd_data;
+`else
                 if (tri_state_valid)
                     vc_mem[(pay_idx == 6'd0) ? {3'd5, ring_rd_data[4:0]}
                                              : {pay_idx[2:0] - 3'd1, xf_load_slot}]
                         <= (pay_idx == 6'd0) ? {16'd0, ring_rd_data[20:16], ring_rd_data[26:21], ring_rd_data[31:27]}
                                              : ring_rd_data;
+`endif
+`endif
 `else
                 case (pay_idx)
                     0: begin xf_load_slot <= ring_rd_data[4:0];
@@ -9104,6 +10102,7 @@ always @(posedge clk) begin : main_fsm
                     // record drain (S_TRI_FILL) until the four planes are staged.
                     spanprod_idx <= 2'd0;
                     spanprod_calc_step <= 3'd0;
+`ifndef INCLUDE_TRI_AHEAD
                     src_done <= 1'b0;
                     persp_active      <= 1'b0;
                     persp_first_done  <= 1'b0;
@@ -9112,6 +10111,7 @@ always @(posedge clk) begin : main_fsm
                     persp_pass        <= PSS_PASS_ANCHOR;
                     sp_seg_left       <= 4'd0;
                     spanprod_active <= 1'b1;
+`endif
                     tri_clip_x0 <= tri_state_clip_x0;
                     tri_clip_x1 <= tri_state_clip_x1;
                     tri_clip_y0 <= tri_state_clip_y0;
@@ -9230,7 +10230,9 @@ always @(posedge clk) begin : main_fsm
                 // in S_VCREAD, then launch the derive.  Issue the vert-0 read addr
                 // here; vc_q reflects it next cycle.
                 if ((INCLUDE_VTX_CACHE != 0) && tri_state_valid) begin
+`ifndef INCLUDE_TRI_LEAN
                     vc_raddr <= {3'd0, vc_i0};
+`endif
                     vcr_cnt  <= 5'd0;
                     state    <= S_VCREAD;
                 end else begin
@@ -9248,11 +10250,13 @@ always @(posedge clk) begin : main_fsm
         // Unified span producer — expand compact param records or direct
         // affine lane records into scalar spans for the fragment pipe.
         // ============================================================
+`ifndef INCLUDE_ROW_FLOW
 	        S_SPANPROD_SELECT: begin
 	            // Lane RAM outputs capture this SELECT edge.
 	            state <= S_SPANPROD_SETUP;
 	        end
 
+`endif
         // ============================================================
         // Triangle plane derivation (CMD_DRAW_VERT_TRI / 0x4B)
         // ============================================================
@@ -9332,8 +10336,10 @@ always @(posedge clk) begin : main_fsm
                     dd2y <= {sy2[15], sy2} - {sy0[15], sy0};
                     dd_x0 <= sx0;
                     dd_y0 <= sy0;
+`ifndef INCLUDE_TRI_LEAN
                     dsp_a  <= dv_szi[0]; dsp_b  <= vt_zi[0];
                     dsp2_a <= dv_tzi[0]; dsp2_b <= vt_zi[0];
+`endif
                     dstate <= 6'd4;
                 end
                 6'd4: begin   // launch the determinant's products
@@ -9346,11 +10352,14 @@ always @(posedge clk) begin : main_fsm
                     dsp_a  <= dv_szi[1]; dsp_b  <= vt_zi[1];
                     dsp2_a <= dv_tzi[1]; dsp2_b <= vt_zi[1];
 `endif
+`ifndef INCLUDE_TRI_LEAN
                     dv_szi[0] <= dsp_p[47:16]; dv_tzi[0] <= dsp2_p[47:16];
+`endif
                     dstate <= 6'd6;
                 end
                 6'd6: begin   // launch s2*zi2, t2*zi2; capture the determinant's products
-`ifdef INCLUDE_TRI_EARLY
+`ifdef INCLUDE_TRI_LEAN
+`elsif INCLUDE_TRI_EARLY
                     dsp_a  <= dv_szi[1]; dsp_b  <= vt_zi[1];   // corner 1 here, corner 2 in clock 13
                     dsp2_a <= dv_tzi[1]; dsp2_b <= vt_zi[1];
 `else
@@ -9381,7 +10390,8 @@ always @(posedge clk) begin : main_fsm
                     end
                 end
                 6'd8: begin   // capture k=2; start the divider and the normalizing
-`ifdef INCLUDE_TRI_EARLY
+`ifdef INCLUDE_TRI_LEAN
+`elsif INCLUDE_TRI_EARLY
                     dv_szi[1] <= dsp_p[47:16]; dv_tzi[1] <= dsp2_p[47:16];
 `else
                     dv_szi[2] <= dsp_p[47:16]; dv_tzi[2] <= dsp2_p[47:16];
@@ -9418,14 +10428,56 @@ always @(posedge clk) begin : main_fsm
                     end
                 end
                 6'd11: begin   // planes stored: collect the walker's records
-`ifndef INCLUDE_SPAN_EARLY
+`ifdef INCLUDE_TRI_AHEAD
+                    if (tri_passes) begin
+                        if (pix_state == S_IDLE) begin
+                            // The material is set, the pixels wait for the first row.
+                            spanprod_load_generated_span;
+                            sp_count           <= 16'd0;
+`ifdef INCLUDE_SP_COUNT_FLAGS
+                            sp_count_nz_r      <= 1'b0;
+                            sp_count_one_r     <= 1'b0;
+`endif
+                            g_zwarm            <= 2'd0;
+                            persp_active       <= 1'b0;
+                            persp_swap_pending <= 1'b0;
+                            src_done           <= 1'b1;
+                            pix_state          <= S_FRAG_PIPE;
+                        end
+                        state <= S_IDLE;
+                    end
+`elsif INCLUDE_ROW_FLOW
+                    // The material is set, the pixels wait for the first row.
+                    spanprod_load_generated_span;
+                    sp_count           <= 16'd0;
+`ifdef INCLUDE_SP_COUNT_FLAGS
+                    sp_count_nz_r      <= 1'b0;
+                    sp_count_one_r     <= 1'b0;
+`endif
+                    g_zwarm            <= 2'd0;
+                    persp_active       <= 1'b0;
+                    persp_swap_pending <= 1'b0;
+                    src_done           <= 1'b1;
+                    state              <= S_FRAG_PIPE;
+`elsif INCLUDE_SPAN_EARLY
+`else
                     tri_fill_idx <= 3'd0;
                     state <= S_TRI_FILL;
 `endif
                 end
                 default: ;     // 10: the pipeline empties
             endcase
-`ifdef INCLUDE_TRI_EARLY
+`ifdef INCLUDE_TRI_LEAN
+            // Products of the corners, first s * 1/z, 1/z and t * 1/z, then the same times 2^n. See the vertex memory.
+            if (!vs_cnt[5] && vs_cnt[3:2] != 2'd0 && (vs_cnt[4] || vs_cnt[1:0] != 2'd3)) begin
+                dsp_a <= tv_q;
+                dsp_b <= (!vs_cnt[4] && !vs_cnt[0]) ? vc_q : {15'd0, tv_scale};
+            end
+            vcw_we = 1'b1;     // other words of plane 7 may be overwritten at any time
+            vcw_wa = {4'b1110, tv_wr_attr, tv_wr_corner};
+            vcw_wd = tv_wr_scaled ? dsp_p[31:0] : dsp_p[47:16];
+            if (!(dp_on && dp_slot[2:1] == 2'd0)) deriv_a0_q <= tv_q;
+`elsif INCLUDE_TRI_EARLY
             // The rest of the vertex words arrive in clocks 4 to 18 (clock 4 is
             // the first one here). Corner 2 is complete in clock 13; its product
             // follows two clocks later, and normalizing begins one after that,
@@ -9462,6 +10514,7 @@ always @(posedge clk) begin : main_fsm
                             cmd_is_draw_xform_tri_rgb);
             end
 `endif
+`ifndef INCLUDE_TRI_LEAN
             // Normalizing takes at most 17 clocks, the divider at least 27 before the first capture.
             if (dp_norm) begin
                 if (norm_ready || norm_shift == 16) dp_norm <= 1'b0;
@@ -9478,7 +10531,11 @@ always @(posedge clk) begin : main_fsm
                     norm_shift <= norm_shift + 1'b1;
                 end
             end
+`endif
             if (dp_on) begin : dp_blk
+`ifdef INCLUDE_TRI_LEAN
+                reg signed [31:0] da_now;    // corner 1 or 2 minus corner 0
+`endif
                 reg signed [49:0] product_delta;
                 reg signed [53:0] num_now;
                 reg signed [32:0] qsigned;
@@ -9486,24 +10543,38 @@ always @(posedge clk) begin : main_fsm
                 product_delta = $signed(drv_prod_r[48:0]) - drv2_prod_r;
                 num_now = (dp_slot == 3'd5 || spanprod_subpix_y) ? $signed({product_delta, 4'b0}) : product_delta;
                 qsigned = dd_detsign ? -drv_q_fine : drv_q_fine;
+`ifdef INCLUDE_TRI_LEAN
+                org_now = tv_q - $signed(drv_prod_r[31:0]) - $signed(drv2_prod_r[31:0])
+                        + (dv_du >>> 1) + (dv_dv >>> 1);
+                da_now  = deriv_sat33({tv_q[31], tv_q} - {deriv_a0_q[31], deriv_a0_q});
+`else
                 org_now = a0_eff_r - $signed(drv_prod_r[31:0]) - $signed(drv2_prod_r[31:0])
                         + (dv_du >>> 1) + (dv_dv >>> 1);
+`endif
                 dp_slot <= (dp_slot == 3'd5) ? 3'd0 : dp_slot + 3'd1;
                 case (dp_slot)
                 3'd0: begin   // 0: capture; 6: num_dv * rdet
+`ifdef INCLUDE_TRI_LEAN
+                    da1_sat <= da_now;
+`else
                     deriv_a0_q <= deriv_a0;
                     deriv_a1_q <= deriv_a1;
                     deriv_a2_q <= deriv_a2;
                     dp_a0      <= deriv_a0_q;
                     dv_attr_onehot <= {dv_attr_onehot[8:0], 1'b0};
+`endif
                     dsp_a  <= deriv_sat32(num_now >>> DERIV_SPLIT);
                     dsp_b  <= rdet_operand;
                     dsp2_a <= {{(32-DERIV_SPLIT){1'b0}}, num_now[DERIV_SPLIT-1:0]};
                     dsp2_b <= rdet_operand;
                 end
                 3'd1: begin   // 1: differences; 7: du captured; 13: anchor products
+`ifdef INCLUDE_TRI_LEAN
+                    da2_sat <= da_now;
+`else
                     da1_sat <= deriv_sat33({deriv_a1_q[31], deriv_a1_q} - {deriv_a0_q[31], deriv_a0_q});
                     da2_sat <= deriv_sat33({deriv_a2_q[31], deriv_a2_q} - {deriv_a0_q[31], deriv_a0_q});
+`endif
                     dv_acc      <= dsp_p;
                     drv2_prod_r <= dsp2_p;
                     dsp_a  <= dv_du; dsp_b  <= {{16{dd_x0[15]}}, dd_x0};
@@ -9529,8 +10600,23 @@ always @(posedge clk) begin : main_fsm
                     drv2_prod_r <= dsp2_p;
                     drv_q_fine  <= deriv_clamp_for_sign(rdet_small ? (drv_qsum_r >>> 7) : (drv_qsum_r >>> 20));
                     dv_du       <= deriv_sat32(qsigned);
+`ifndef INCLUDE_TRI_LEAN
                     a0_eff_r    <= dp_a0;
+`endif
                     if (dp_v2) begin
+`ifdef INCLUDE_ROW_FLOW
+`elsif INCLUDE_TRI_LEAN
+                        // The steps along a span: the pixels of the previous triangle are through.
+                        case (dv_attr)
+                            4'd0:    spanprod_attr0_step_pre <= spanprod_span_axis ? dv_dv : dv_du;
+                            4'd1:    spanprod_attr1_step_pre <= spanprod_span_axis ? dv_dv : dv_du;
+                            4'd2:    sp_zinv_step  <= spanprod_span_axis ? dv_dv : dv_du;
+                            4'd3:    sp_light_step <= spanprod_span_axis ? dv_dv[23:0] : dv_du[23:0];
+                            4'd4:    sp_R_step     <= spanprod_span_axis ? dv_dv[23:0] : dv_du[23:0];
+                            4'd5:    sp_B_step     <= spanprod_span_axis ? dv_dv[23:0] : dv_du[23:0];
+                            default: sp_zc_step    <= spanprod_span_axis ? dv_dv : dv_du;
+                        endcase
+`endif
                         case (dv_attr)
                             3'd0: begin
                                 store_pl_origin(4'd1, org_now);
@@ -9621,6 +10707,21 @@ always @(posedge clk) begin : main_fsm
                 end
                 endcase
             end
+`ifdef INCLUDE_TRI_AHEAD
+            if (tri_nothing) begin
+                // Not a single pixel: the planes are not needed.
+                dp_on <= 1'b0; dp_norm <= 1'b0;
+                state <= S_IDLE;
+            end
+`elsif INCLUDE_ROW_FLOW
+            if (dstate[3] && tri_walker_done && !flow_rows_open) begin
+                // Not a single pixel: the planes are not needed.
+                dp_on <= 1'b0; dp_norm <= 1'b0;
+                src_done <= 1'b0;
+                spanprod_active <= 1'b0;
+                state <= S_FB_FLUSH;
+            end
+`endif
 `ifdef INCLUDE_SPAN_EARLY
             // The first span, prepared by the look-ahead's steps: SELECT, SETUP
             // (address product), then one plane per clock in the order in which
@@ -10585,7 +11686,9 @@ always @(posedge clk) begin : main_fsm
             // The corners' positions come first. Sorting, the determinant and
             // the divider begin with them; S_TRI_DERIVE stores the other words.
             if ((INCLUDE_VTX_CACHE != 0) && (INCLUDE_XFORM_RGB != 0)) begin
+`ifndef INCLUDE_TRI_LEAN
             vc_raddr <= vcr_next;
+`endif
             vcr_cnt  <= vcr_cnt + 5'd1;
             case (vcr_cnt)
                 5'd1: begin tri_v0_x <= vc_q[15:0]; tri_v0_y <= vc_q[31:16]; end
@@ -10594,6 +11697,7 @@ always @(posedge clk) begin : main_fsm
                     tri_v2_x <= vc_q[15:0]; tri_v2_y <= vc_q[31:16];
                     spanprod_idx       <= 2'd0;
                     spanprod_calc_step <= 3'd0;
+`ifndef INCLUDE_TRI_AHEAD
                     src_done           <= 1'b0;
                     persp_active       <= 1'b0;
                     persp_first_done   <= 1'b0;
@@ -10602,6 +11706,7 @@ always @(posedge clk) begin : main_fsm
                     persp_pass         <= PSS_PASS_ANCHOR;
                     sp_seg_left        <= 4'd0;
                     spanprod_active    <= 1'b1;
+`endif
                     tri_clip_x0 <= tri_state_clip_x0;
                     tri_clip_x1 <= tri_state_clip_x1;
                     tri_clip_y0 <= tri_state_clip_y0;
@@ -10743,6 +11848,7 @@ always @(posedge clk) begin : main_fsm
         end
 
 `endif
+`ifndef INCLUDE_ROW_FLOW
         // ============================================================
         // Triangle record fill — drain the edge walker's record stream
         // into the 4-entry chunk regs, then run the normal spanprod loop.
@@ -10911,7 +12017,9 @@ always @(posedge clk) begin : main_fsm
             span_la_chunk<=1'b0;
             if(cmd_is_tri_walker && spanprod_active && tex_route
               && !spanprod_direct_affine
+`ifndef INCLUDE_ZWO_LOOKAHEAD
               && !(spanprod_z_write && !spanprod_z_test)
+`endif
 `ifdef INCLUDE_Z_PREFETCH
               && 1'b0
 `endif
@@ -10935,6 +12043,7 @@ always @(posedge clk) begin : main_fsm
             state <= S_FRAG_PIPE;
         end
 
+`endif
         // ============================================================
         // SPAN pixel loop
 
@@ -10952,6 +12061,13 @@ always @(posedge clk) begin : main_fsm
         // p0 issue commits when the cache accepts the request this cycle
         // (combinational `tex_req_valid && tex_req_ready`). Source state
         // advances when p0a snapshots a source pixel.
+`ifdef INCLUDE_TRI_AHEAD
+        default: ;
+        endcase
+
+        // The pixel stage
+        case (pix_state)
+`endif
         S_FRAG_PIPE: begin : frag_pipe_blk
             reg scalar_span_last_issue;
             reg        p3_word_match;
@@ -11046,10 +12162,13 @@ always @(posedge clk) begin : main_fsm
                 && !src_done
                 && !persp_swap_pending
                 && !persp_issue_stall
+`ifndef INCLUDE_ROW_FLOW
                 && (!persp_active
                     || sp_seg_left != 4'd0
                     || persp_seg_b_ready
-                    || scalar_span_last_issue);
+                    || scalar_span_last_issue)
+`endif
+                ;
             source_pixel_available = scalar_source_pixel_available;
             source_z_write_only_active =
                 sp_z_write_enable && !sp_z_test_enable;
@@ -11073,9 +12192,13 @@ always @(posedge clk) begin : main_fsm
 `endif
                                                        // unified pipelined z_compress (depth for rgb, zi for truecolor)
                             : sp_z_value[16:1];            // palettized: linear (unchanged)
+`ifdef INCLUDE_Z_SOURCE_FLOW
+            source_z_stage_ready = z_src_room;
+`else
             source_z_stage_ready = !z_flush_valid
                                  && (!z_src_pending_valid
                                      || z_src_pending_consume);
+`endif
             source_z_ready = !source_z_write_only_active
                            || source_z_stage_ready;
             load_p0a = p0a_free_after && source_pixel_available && source_z_ready
@@ -11233,6 +12356,20 @@ always @(posedge clk) begin : main_fsm
                 // reads it from the registers — the same-word RAW forward.
                 // Mirrors ACC_EVAL: merge arm on an acc hit, from_read arm
                 // (full-word load, written half dirty) on a window serve.
+`ifdef INCLUDE_Z_TURN
+                if (p2b_zf_turn) begin
+                    // Whatever the verdict is; a failed pixel leaves the accumulator empty.
+                    z_flush_valid <= 1'b1;
+                    z_flush_addr  <= z_acc_addr;
+                    z_flush_data  <= z_acc_data;
+                    z_flush_strb  <= z_acc_mask;
+                    z_flush_set   = 1'b1;
+                    z_acc_addr    <= p2b_z_word_addr_w;
+                    z_acc_valid   <= 1'b0;
+                    z_acc_mask    <= 4'b0;
+                end
+                if (p2b_zf_fold && p2b_zf_pass && p2b_z_write && !p2b_zf_acc_hit) z_acc_took <= 1'b1;
+`endif
                 if (p2b_zf_fold && p2b_zf_pass && p2b_z_write) begin
                     if (p2b_zf_acc_hit) begin
                         if (p2b_z_addr[1]) begin
@@ -11331,12 +12468,21 @@ always @(posedge clk) begin : main_fsm
 `endif
         p2h3_color;
                 p2b_flags<=p2h3_flags;
+`ifdef INCLUDE_PIPE_LEAN
+                p2b_discard<=p2h3_discard;
+                p2b_fb_addr <= place_fb_addr;
+                p2b_z_addr  <= place_z_addr;
+                p2b_z_value <= place_z_value;
+                p2b_z_test  <= sp_z_test_enable;
+                p2b_z_write <= sp_z_test_enable && sp_z_write_enable;
+`else
                 p2b_fb_addr<=p2h3_fb_addr;
                 p2b_discard<=p2h3_discard;
                 p2b_z_test<=p2h3_z_test;
                 p2b_z_write<=p2h3_z_write;
                 p2b_z_addr<=p2h3_z_addr;
                 p2b_z_value<=p2h3_z_value;
+`endif
                 p2b_cb_dst<=p2h3_cb_dst;
                 p2b_cb_hit<=p2h3_cb_hit;
                 p2b_cb_stale<=p2h3_cb_stale || (p3_commit_land_w &&
@@ -11516,6 +12662,9 @@ always @(posedge clk) begin : main_fsm
                     gs_p1_sr <= {1'b0, stream_result[TEX_META_W+15-GPU_ADDR_W-6 -: 5]} + 6'd1;
                     gs_p1_sb <= {1'b0, stream_result[TEX_META_W+15-GPU_ADDR_W-11 -: 5]} + 6'd1;
 `endif
+`ifdef INCLUDE_PIPE_LEAN
+                    p1_flags <= sp_flags;
+`endif
                     // Re-apply the span_flags_from_wire chokepoints: synthesis
                     // cannot see a constant through the queue RAM, so without
                     // these the disabled blend/colormap consumers survive.
@@ -11563,7 +12712,7 @@ always @(posedge clk) begin : main_fsm
 `else
                 tx_mul_q     <= $signed(p0a_t_y)
 `endif
-                              * $signed({1'b0, p0a_tex_width});
+                              * $signed({1'b0, `P0A_TEX_WIDTH});
             end
 
             if (p0a_to_p0 && !load_p0a)
@@ -11594,6 +12743,22 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
 
                 g_zwarm <= g_zwarm - 2'd1;
             end
+`ifdef INCLUDE_PIPE_LEAN
+            place_mem[place_wr] <= {source_fb_addr, sp_z_addr, source_z_half};
+            if (load_p0a) place_wr <= place_wr + 5'd1;
+`ifdef VERILATOR
+            if (p2h3_valid && place_q !== {p2h3_fb_addr, p2h3_z_addr, p2h3_z_value}) $fatal(1, "INCLUDE_PIPE_LEAN: wrong place at p2h3");
+            if (p2h3_valid && {p2h3_z_test, p2h3_z_write} !== {sp_z_test_enable, sp_z_test_enable && sp_z_write_enable})
+                $fatal(1, "INCLUDE_PIPE_LEAN: depth mode changed under a fragment");
+            if ((p0a_valid && p0a_tex_width !== sp_tex_width) || (p0_valid && p0_tex_base !== sp_tex_addr))
+                $fatal(1, "INCLUDE_PIPE_LEAN: texture changed under a fragment");
+`ifdef INCLUDE_TRI_LEAN
+            if ((p0a_valid && p0a_tex_width !== `P0A_TEX_WIDTH) || (p0_valid && p0_tex_base !== `P0_TEX_BASE)
+                || (load_p0a && sp_z_step !== `SP_Z_STEP))
+                $fatal(1, "INCLUDE_TRI_LEAN: surface changed under a fragment");
+`endif
+`endif
+`endif
             if (load_p0a) begin
 `ifdef GC_LIGHTMAP_UNIT
                 gc_p0a_ls <= sp_s[31:16] + gc_lm_sadd;
@@ -11627,19 +12792,23 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
                 p0a_z_write   <= sp_z_test_enable && sp_z_write_enable;
                 p0a_z_addr    <= sp_z_addr;
                 p0a_z_value   <= source_z_half;
+`ifndef TEX_S_INT
+`define TEX_S_INT sp_s[31:16]
+`define TEX_T_INT sp_t[31:16]
+`endif
 `ifdef INCLUDE_GPU_CLAMP_PIPE
                 // Register the raw mirrored coordinate and clamp decisions
                 // in parallel.  Only a three-way selection precedes the row
                 // DSP.  Span limits stay fixed until p0a/p0 and the queues
                 // drain, including the early record handoff.
-                p0a_s_int <= mirror_idx(sp_s[31:16], sp_tex_w_mask,
+                p0a_s_int <= mirror_idx(`TEX_S_INT, sp_tex_w_mask,
                                         sp_tex_w_octave, sp_mirror_s);
-                p0a_t_y <= mirror_idx(sp_t[31:16], sp_tex_h_mask,
+                p0a_t_y <= mirror_idx(`TEX_T_INT, sp_tex_h_mask,
                                       sp_tex_h_octave, sp_mirror_t);
-                p0a_s_below <= sp_clamp_enable[0] && ($signed(sp_s[31:16]) < $signed(sp_s_clamp_min[31:16]));
-                p0a_s_above <= sp_clamp_enable[0] && ($signed(sp_s[31:16]) > $signed(sp_s_clamp_max[31:16]));
-                p0a_t_below <= sp_clamp_enable[1] && ($signed(sp_t[31:16]) < $signed(sp_t_clamp_min[31:16]));
-                p0a_t_above <= sp_clamp_enable[1] && ($signed(sp_t[31:16]) > $signed(sp_t_clamp_max[31:16]));
+                p0a_s_below <= sp_clamp_enable[0] && ($signed(`TEX_S_INT) < $signed(sp_s_clamp_min[31:16]));
+                p0a_s_above <= sp_clamp_enable[0] && ($signed(`TEX_S_INT) > $signed(sp_s_clamp_max[31:16]));
+                p0a_t_below <= sp_clamp_enable[1] && ($signed(`TEX_T_INT) < $signed(sp_t_clamp_min[31:16]));
+                p0a_t_above <= sp_clamp_enable[1] && ($signed(`TEX_T_INT) > $signed(sp_t_clamp_max[31:16]));
 `elsif INCLUDE_GPU_CLAMP_PARALLEL
                 p0a_s_int <= clamp_mirror_idx(sp_s[31:16], sp_s_clamp_min[31:16],
                     sp_s_clamp_max[31:16], sp_clamp_enable[0], sp_tex_w_mask,
@@ -11659,7 +12828,7 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
                     z_src_push_addr = source_z_word_addr;
                     z_src_push_hi   = source_z_hi;
                     z_src_push_half = source_z_half;
-                    sp_z_addr  <= sp_z_addr + sp_z_step;
+                    sp_z_addr  <= sp_z_addr + `SP_Z_STEP;
                     sp_z_value <= advance_z_value(sp_z_value, sp_z_value_step,
                                                    sp_q29_z_enable);
                     // pipelined z_compress: advance the unified lookahead + both
@@ -11678,7 +12847,7 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
 
                 end
                 else if (source_z_advance_active) begin
-                    sp_z_addr  <= sp_z_addr + sp_z_step;
+                    sp_z_addr  <= sp_z_addr + `SP_Z_STEP;
                     sp_z_value <= advance_z_value(sp_z_value, sp_z_value_step,
                                                    sp_q29_z_enable);
                     sp_zc_la <= sp_zc_la + sp_zc_step;
@@ -11755,9 +12924,32 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
             // pixel is accepted.  This keeps cache req_ready out of the
             // sp_sstep/sp_tstep update cone while only adding a bubble at the
             // 16-pixel perspective sub-segment boundary.
+`ifdef INCLUDE_ROW_FLOW
+            // Also at the start of a row, whose first segment may be late.
+            if (flow_seg_take) begin
+                sp_s                 <= flow_s;
+                sp_t                 <= flow_t;
+                sp_sstep             <= flow_sstep;
+                sp_tstep             <= flow_tstep;
+                sp_scc               <= flow_scc;
+                sp_tcc               <= flow_tcc;
+                sp_seg_left          <= PERSPECTIVE_SEG_LAST;
+                persp_swap_pending   <= 1'b0;
+            end
+`else
             if (persp_swap_pending) begin
+`ifdef INCLUDE_TRI_LEAN
+                // The segment begins at the anchor in front of the newest one.
+                sp_s                 <= persp_prev_anchor_s;
+                sp_t                 <= persp_prev_anchor_t;
+`ifdef VERILATOR
+                if ({persp_prev_anchor_s, persp_prev_anchor_t} !== {persp_pend_s, persp_pend_t})
+                    $fatal(1, "INCLUDE_TRI_LEAN: start of a segment");
+`endif
+`else
                 sp_s                 <= persp_pend_s;
                 sp_t                 <= persp_pend_t;
+`endif
                 sp_sstep             <= persp_pend_sstep;
                 sp_tstep             <= persp_pend_tstep;
                 sp_scc               <= persp_pend_scc;   // quadratic 2nd-diff (0 on affine)
@@ -11765,6 +12957,7 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
                 sp_seg_left          <= PERSPECTIVE_SEG_LAST;
                 persp_swap_pending   <= 1'b0;
             end
+`endif
 
             // ----------------------------------------------------------
             // FB sub-FSM — consumes p3 (drains pipeline tail)
@@ -11776,15 +12969,37 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
             // can never fire early.
             // Restart on the requested depth word while the remaining beats
             // fill in the background. Keep M0 until the entire burst drains.
+`ifdef INCLUDE_BLEND_AHEAD
+            if (fp_pipe_stall) begin
+                p2b_cb_dst   <= ba_dst;
+                p2b_cb_hit   <= ba_hit;
+                p2b_cb_stale <= 1'b0;
+            end
+`endif
 `ifdef OS30_Z_SAMPLE
             if (!fp_pipe_stall) begin
-                if (zw_fill_busy && blend_rvalid && zw_fill_beat == p2h3_z_addr[ZW_LOW-1:2])
+                if (zw_fill_busy && blend_rvalid && zw_fill_beat == `P2H3_Z_ADDR[ZW_LOW-1:2])
                     p2b_zw_sample <= blend_rdata;
                 else
-                    p2b_zw_sample <= zw_word[p2h3_z_addr[ZW_LOW-1:2]];
+                    p2b_zw_sample <= zw_word[`P2H3_Z_ADDR[ZW_LOW-1:2]];
             end else if (zw_fill_busy && blend_rvalid && zw_fill_beat == p2b_z_addr[ZW_LOW-1:2]) begin
                 p2b_zw_sample <= blend_rdata;
             end
+`ifdef INCLUDE_Z_HALF_SAMPLE
+            if (!fp_pipe_stall) begin
+                if (zw_fill_busy && blend_rvalid && zw_fill_beat == `P2H3_Z_ADDR[ZW_LOW-1:2])
+                    p2b_zw_half <= `P2H3_Z_ADDR[1] ? blend_rdata[31:16] : blend_rdata[15:0];
+                else
+                    p2b_zw_half <= fb_halfword_read(zw_word[`P2H3_Z_ADDR[ZW_LOW-1:2]], `P2H3_Z_ADDR[1]);
+            end else if (zw_fill_busy && blend_rvalid && zw_fill_beat == p2b_z_addr[ZW_LOW-1:2]) begin
+                p2b_zw_half <= p2b_z_addr[1] ? blend_rdata[31:16] : blend_rdata[15:0];
+            end
+`ifdef VERILATOR
+            if (p2b_valid && p2b_z_test && p2b_zf_zw_hit &&
+                p2b_zw_half !== fb_halfword_read(zw_word[p2b_z_addr[ZW_LOW-1:2]], p2b_z_addr[1]))
+                $fatal(1, "Stale depth-window half in P2b");
+`endif
+`endif
 `ifdef VERILATOR
             if (p2b_valid && p2b_z_test && p2b_zf_zw_hit &&
                 p2b_zw_sample !== zw_word[p2b_z_addr[ZW_LOW-1:2]])
@@ -11866,7 +13081,7 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
                                 // suppressed-snoop) cases retry from IDLE as
                                 // before.
                                 if ((GPU_Z_READ_WINDOW > 1)
-                                    && !zw_snoop_pending
+                                    && !`ZW_BLOCKED
                                     && zw_valid[p3_z_word_addr[ZW_LOW-1:2]]
                                     && (zw_base == p3_z_word_addr[GPU_ADDR_W-1:ZW_LOW])) begin
                                     ztest_cap_fire = 1'b1;
@@ -11885,7 +13100,7 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
                             fbss               <= FBSS_ZTEST_ACC_EVAL;
 `endif
                         end else if ((GPU_Z_READ_WINDOW > 1)
-                                  && !zw_snoop_pending
+                                  && !`ZW_BLOCKED
                                   && zw_valid[p3_z_word_addr[ZW_LOW-1:2]]
                                   && (zw_base == p3_z_word_addr[GPU_ADDR_W-1:ZW_LOW])) begin
                             // Z-window hit: serve the old word from the
@@ -12058,6 +13273,9 @@ p3_z_value >= ztest_acc_old_half
 ) begin
 		                        if (p3_z_write) begin
 		                            if (ztest_acc_from_read) begin
+`ifdef INCLUDE_Z_TURN
+		                                z_acc_took <= 1'b1;
+`endif
 		                                z_acc_valid <= 1'b1;
 		                                z_acc_addr  <= p3_z_word_addr;
 		                                if (p3_z_hi) begin
@@ -12369,6 +13587,7 @@ p3_z_value >= ztest_acc_old_half
                 ztest_acc_word      <= ztest_cap_word;
             end
 
+`ifndef INCLUDE_ROW_FLOW
             // ----------------------------------------------------------
             // PSS — perspective segment-setup sub-FSM
             // ----------------------------------------------------------
@@ -13197,6 +14416,7 @@ p3_z_value >= ztest_acc_old_half
                 endcase
             end
 
+`endif
             // ----------------------------------------------------------
             // Drain detection — when source done and pipe empty, flush the
             // framebuffer accumulators before accepting the next command.
@@ -13251,7 +14471,10 @@ p3_z_value >= ztest_acc_old_half
               default:;
             endcase
             if(span_la==LA_READY && span_la_eligible && src_done
-               && !p0a_valid && !p0_valid && !persp_active
+`ifndef INCLUDE_SPAN_QUICK
+               && !p0a_valid && !p0_valid
+`endif
+               && !persp_active
                && !persp_swap_pending && persp_pss==PSS_IDLE)begin
                 // FIFO order preserves all older texels/fragments. Material,
                 // masks, blend/depth modes and plane steps are identical in
@@ -13279,6 +14502,32 @@ p3_z_value >= ztest_acc_old_half
                 end
             end else
 `endif
+`ifdef INCLUDE_ROW_FLOW
+            // The next row. The material and all steps are those of the whole
+            // triangle; earlier rows' pixels stay in the pipe, in order.
+            if (flow_row_take) begin
+                sp_count           <= {4'd0, flow_count};
+`ifdef INCLUDE_SP_COUNT_FLAGS
+                sp_count_nz_r      <= 1'b1;
+                sp_count_one_r     <= flow_count == 12'd1;
+`endif
+                sp_fb_addr         <= spanprod_fb_addr_r;
+                sp_z_addr          <= spanprod_z_addr_r;
+                sp_light_q         <= spanprod_light_start_r;
+                sp_R_q             <= spanprod_R_start_r;
+                sp_B_q             <= spanprod_B_start_r;
+                sp_zc_la           <= spanprod_depth_start_r;
+                g_zwarm            <= (sp_z_write_enable || sp_z_test_enable || (hlp_control[7] && hlp_control[6])) ? 2'd3 : 2'd0;
+                sp_flags           <= {spanprod_flags[3], !flow_flat, spanprod_flags[1:0]};
+                persp_active       <= !flow_flat;
+                persp_swap_pending <= 1'b1;         // its first segment
+                src_done           <= 1'b0;
+            end else if (src_done && flow_over && flow_tail_empty) begin
+                src_done           <= 1'b0;
+                spanprod_active    <= 1'b0;
+                `GPU_PIX_STATE     <= S_FB_FLUSH;
+            end
+`else
 		            if (src_done && !stream_pending && !p0a_valid && !p0_valid && !p1_valid && !p2_valid
 `ifdef INCLUDE_HLP_FRAGMENT
 		                         && !p2h1_valid && !p2h2_valid && !p2h3_valid
@@ -13343,6 +14592,7 @@ p3_z_value >= ztest_acc_old_half
                 spanprod_idx <= spanprod_idx + 2'd1;
                 state <= S_SPANPROD_SELECT;
             end
+`endif
         end
 
         // ============================================================
@@ -13357,6 +14607,12 @@ p3_z_value >= ztest_acc_old_half
                 finish_fragment_stream_after_flush();
             end
         end
+`ifdef INCLUDE_TRI_AHEAD
+        default: ;
+        endcase
+
+        case (state)
+`endif
 
         // ============================================================
         // CMD_CLEAR_RECT — partial-rect FB clear (letterbox bars,
@@ -13381,6 +14637,9 @@ p3_z_value >= ztest_acc_old_half
                 state <= S_CLEAR_RECT_WORD;
 `ifdef INCLUDE_RC_FAST_CLEAR
             cr_fast_end <= 1'b0;
+`ifdef INCLUDE_RC_LARGE_CLEAR
+            if (cr_fast) cr_row_addr <= {GPU_ADDR_W{1'b0}};    // the cache takes the address now; next: the sum of the rows
+`endif
 `endif
         end
 
@@ -13404,6 +14663,20 @@ p3_z_value >= ztest_acc_old_half
             cr_strobe = ((4'b0001 << cr_bytes_this) - 4'b0001) << cr_lane;
 
 `ifdef INCLUDE_RC_FAST_CLEAR
+`ifdef INCLUDE_RC_LARGE_CLEAR
+            if (cr_fast) begin : cr_fast_rows
+                // Add up the bytes of the rows (cr_w_total is the row advance here, see cr_fast), then wait until the cache has
+                // written every bit. Same sum as in cr_row_advance_queued, so that both share the adder.
+                reg [15:0] cr_eff_stride;
+                cr_eff_stride = (cr_stride != 16'd0) ? cr_stride : st_fb_stride;
+                if (!cr_fast_end) begin
+                    cr_row_addr    <= cr_row_addr + {{(GPU_ADDR_W-16){1'b0}}, cr_eff_stride};
+                    cr_y_remaining <= cr_y_remaining - 16'd1;
+                    cr_fast_end    <= (cr_y_remaining == 16'd1);
+                end
+                if (cache_fc_done) state <= S_IDLE;
+            end else
+`else
             if (cr_fast) begin
                 // Count the lines for cache_fc_run, then wait until the cache has written every bit.
                 if (!cr_fast_end) begin
@@ -13415,6 +14688,7 @@ p3_z_value >= ztest_acc_old_half
                 end
                 if (cache_fc_done) state <= S_IDLE;
             end else
+`endif
 `endif
             if (fbwq_can_push) begin
                 fbwq_push_req  = 1'b1;
@@ -13471,7 +14745,11 @@ p3_z_value >= ztest_acc_old_half
             endcase
         end
 `endif
+`ifdef INCLUDE_TRI_AHEAD
+        default: ;
+`else
         default: state <= S_IDLE;
+`endif
         endcase
 
             if (z_src_pending_consume && !z_flush_set) begin
@@ -13555,7 +14833,8 @@ p3_z_value >= ztest_acc_old_half
                 m_wr_awvalid <= 1'b1;
                 m_wr_awlen   <= {4'b0, fbwq_start_burst_words - 4'd1};
                 m_wr_wvalid  <= 1'b1;
-`ifdef INCLUDE_LEAN_QUEUES
+`ifdef INCLUDE_WRITE_FLOW
+`elsif INCLUDE_LEAN_QUEUES
                 m_wr_wstrb <= fbwq_head[GPU_ADDR_W+:4];
 `else
                 {m_wr_wstrb,m_wr_wdata} <= fbwq_payload[fbwq_rd_ptr];
@@ -13565,7 +14844,8 @@ p3_z_value >= ztest_acc_old_half
                 fbwq_burst_remaining <= fbwq_start_burst_words - 4'd1;
             end else if (fbwq_continue_now) begin
                 m_wr_wvalid  <= 1'b1;
-`ifdef INCLUDE_LEAN_QUEUES
+`ifdef INCLUDE_WRITE_FLOW
+`elsif INCLUDE_LEAN_QUEUES
                 m_wr_wstrb <= fbwq_head[GPU_ADDR_W+:4];
 `else
                 {m_wr_wstrb,m_wr_wdata} <= fbwq_payload[fbwq_rd_ptr];
@@ -13577,7 +14857,8 @@ p3_z_value >= ztest_acc_old_half
                 // First W beat of the pre-announced (AW-ahead) burst —
                 // back-to-back with the previous burst's last beat.
                 m_wr_wvalid  <= 1'b1;
-`ifdef INCLUDE_LEAN_QUEUES
+`ifdef INCLUDE_WRITE_FLOW
+`elsif INCLUDE_LEAN_QUEUES
                 m_wr_wstrb <= fbwq_head[GPU_ADDR_W+:4];
 `else
                 {m_wr_wstrb,m_wr_wdata} <= fbwq_payload[fbwq_rd_ptr];
@@ -13599,7 +14880,14 @@ p3_z_value >= ztest_acc_old_half
                 m_wr_awlen   <= {4'b0, fbwq_start_burst_words - 4'd1};
                 fbwq_aw_ahead_valid <= 1'b1;
                 fbwq_aw_ahead_words <= fbwq_start_burst_words;
+`ifdef INCLUDE_WRITE_FLOW
+                fbwq_aw_ptr <= fbwq_aw_ptr + fbwq_start_burst_words;
+`endif
             end
+`ifdef INCLUDE_WRITE_FLOW
+            fbwq_aw_left <= fbwq_aw_left + ((fbwq_stage_drain_now || fbwq_swap_now) ? 5'd1 : 5'd0)
+                          - (fbwq_aw_ahead_issue ? {1'b0, fbwq_start_burst_words} : 5'd0);
+`endif
 
             if (fbwq_swap_now) begin
                 // Tail-1 link repair: req's chain-extending entry enters
@@ -13610,7 +14898,11 @@ p3_z_value >= ztest_acc_old_half
                 // predecessor — req's entry, the new tail.
 `ifdef INCLUDE_LEAN_QUEUES
                 fbwq_addr[fbwq_wr_ptr] <= {fbwq_req_strb,fbwq_req_addr};
+`ifdef INCLUDE_WRITE_FLOW
+                fbwq_payload[fbwq_wr_ptr] <= {fbwq_req_strb,fbwq_req_data};
+`else
                 fbwq_payload[fbwq_wr_ptr] <= fbwq_req_data;
+`endif
 `else
                 fbwq_addr[fbwq_wr_ptr] <= fbwq_req_addr;
                 fbwq_payload[fbwq_wr_ptr] <= {fbwq_req_strb,fbwq_req_data};
@@ -13625,7 +14917,11 @@ p3_z_value >= ztest_acc_old_half
             end else if (fbwq_stage_drain_now) begin
 `ifdef INCLUDE_LEAN_QUEUES
                 fbwq_addr[fbwq_wr_ptr] <= {fbwq_stage_strb,fbwq_stage_addr};
+`ifdef INCLUDE_WRITE_FLOW
+                fbwq_payload[fbwq_wr_ptr] <= {fbwq_stage_strb,fbwq_stage_data};
+`else
                 fbwq_payload[fbwq_wr_ptr] <= fbwq_stage_data;
+`endif
 `else
                 fbwq_addr[fbwq_wr_ptr] <= fbwq_stage_addr;
                 fbwq_payload[fbwq_wr_ptr] <= {fbwq_stage_strb,fbwq_stage_data};
@@ -13686,7 +14982,7 @@ p3_z_value >= ztest_acc_old_half
                 fbwq_req_valid <= 1'b1;
                 // Opaque raster writes benefit from reuse across columns.
                 // Clears and read-modify-write traffic drain then bypass.
-                fbwq_req_combine <= ((state == S_FRAG_PIPE) || (state == S_FB_FLUSH)
+                fbwq_req_combine <= ((`GPU_PIX_STATE == S_FRAG_PIPE) || (`GPU_PIX_STATE == S_FB_FLUSH)
                                      || (state == S_SPANPROD_SETUP))
                                  && (!sp_z_test_enable || GPU_WRITE_COMBINE_Z) && !sp_blend
                                  && !sp_flags[SPAN_TRANSLUC];
@@ -13730,6 +15026,11 @@ p3_z_value >= ztest_acc_old_half
             // and zw_base comparator sweep with the rest of the window.
             zw_snoop_pending <= (GPU_Z_READ_WINDOW > 1)
                               && fbwq_push_req && fbwq_can_push;
+`ifdef INCLUDE_Z_TURN
+            zw_snoop_block <= (GPU_Z_READ_WINDOW > 1) && fbwq_push_req && fbwq_can_push
+                              && fbwq_push_source == 2'd2 && fb_acc_addr[GPU_ADDR_W-1:ZW_LOW] == zw_base;
+            if (z_acc_took) zw_valid[z_acc_addr[ZW_LOW-1:2]] <= 1'b0;
+`endif
             if ((GPU_Z_READ_WINDOW > 1) && zw_snoop_pending
                 && (fbwq_req_addr[GPU_ADDR_W-1:ZW_LOW] == zw_base)) begin
                 zw_valid[fbwq_req_addr[ZW_LOW-1:2]] <= 1'b0;
@@ -13753,11 +15054,30 @@ p3_z_value >= ztest_acc_old_half
         end  // closes the housekeeping `begin` introduced for m_wr_inflight + gpu_swap_req auto-clear
     end
     if (spanprod_pl_origin_we)
-        spanprod_pl_origin[spanprod_pl_origin_wa] <= spanprod_pl_origin_wd;
+        spanprod_pl_origin[`PL_ROW(spanprod_pl_origin_wa, pl_bank ^ !flow_new)] <= spanprod_pl_origin_wd;
     if (spanprod_pl_du_we)
-        spanprod_pl_du[spanprod_pl_du_wa] <= spanprod_pl_du_wd;
+        spanprod_pl_du[`PL_ROW(spanprod_pl_du_wa, pl_bank ^ !flow_new)] <= spanprod_pl_du_wd;
     if (spanprod_pl_dv_we)
-        spanprod_pl_dv[spanprod_pl_dv_wa] <= spanprod_pl_dv_wd;
+        spanprod_pl_dv[`PL_ROW(spanprod_pl_dv_wa, pl_bank ^ !flow_new)] <= spanprod_pl_dv_wd;
+`ifdef INCLUDE_TRI_LEAN
+    // All three belong to one record of the edge walker.
+`ifndef INCLUDE_ROW_FLOW
+    if (spanprod_u_we) begin
+        spanprod_uv[spanprod_u_wa] <= {spanprod_count_wd[11:0], spanprod_v_wd, spanprod_u_wd[11:0]};
+        spanprod_cnt_nz[spanprod_u_wa] <= spanprod_count_wd != 16'd0;
+    end
+`endif
+    if (vcw_we)
+        vc_mem[vcw_wa] <= vcw_wd;
+`ifdef VERILATOR
+    if ({3{spanprod_u_we}} != {spanprod_u_we, spanprod_v_we, spanprod_count_we}
+        || (spanprod_u_we && (spanprod_u_wa != spanprod_v_wa || spanprod_u_wa != spanprod_count_wa)))
+        $fatal(1, "INCLUDE_TRI_LEAN: a record in parts");
+    if (spanprod_u_we && spanprod_count_wd != 16'd0
+        && (spanprod_count_wd[15:12] != 4'd0 || spanprod_u_wd[15:12] != {4{spanprod_u_wd[11]}}))
+        $fatal(1, "INCLUDE_TRI_LEAN: span u %h, count %h", spanprod_u_wd, spanprod_count_wd);
+`endif
+`else
 `ifdef OS30_PACK_UV
     if (PACK_TRI_UV) begin
         if (spanprod_u_we)
@@ -13773,6 +15093,7 @@ p3_z_value >= ztest_acc_old_half
 `endif
     if (spanprod_count_we)
         spanprod_count[spanprod_count_wa] <= spanprod_count_wd;
+`endif
     if (spanprod_direct_fb_addr_we)
         spanprod_direct_fb_addr[spanprod_direct_fb_addr_wa] <= spanprod_direct_fb_addr_wd;
     if (spanprod_direct_tex_addr_we)
@@ -13794,11 +15115,17 @@ p3_z_value >= ztest_acc_old_half
         span_la_chunk <= 1'b0;
 `endif
         state <= S_IDLE;
+`ifdef INCLUDE_TRI_AHEAD
+        pix_state <= S_IDLE;
+`endif
         ring_rdptr <= 0;
         ring_rd_addr <= 0;
         m_wr_awvalid <= 0;
         m_wr_wvalid <= 0;
         fbwq_rd_ptr <= 4'b0;
+`ifdef INCLUDE_WRITE_FLOW
+        fbwq_aw_ptr <= 4'b0; fbwq_aw_left <= 5'b0;
+`endif
         fbwq_wr_ptr <= 4'b0;
         fbwq_count  <= 5'b0;
 `ifdef INCLUDE_GPU_STALL_REGS
@@ -13886,6 +15213,9 @@ p3_z_value >= ztest_acc_old_half
         zw_fill_active   <= 1'b0;
         zw_fill_killed   <= 0;
         zw_snoop_pending <= 1'b0;
+`ifdef INCLUDE_Z_TURN
+        zw_snoop_block <= 1'b0; z_acc_took <= 1'b0;
+`endif
         cbw_valid        <= 4'b0;
         cbw_fill_beat    <= 2'd0;
         cbw_snoop_pending <= 1'b0;
@@ -13951,4 +15281,7 @@ endmodule
 
 `ifdef INCLUDE_HLP_FETCH
 `include "pocket_geometry_fetch.vh"
+`endif
+`ifdef INCLUDE_ROW_FLOW
+`include "pocket_row_flow.vh"
 `endif

@@ -44,7 +44,7 @@ always @(posedge clk) begin
             if(pay_idx==0)hlp_alpha_base<=ring_rd_data[25:0];
             if(pay_idx==1)hlp_alpha_ctl<=ring_rd_data[20:0];
         end
-        if(state==S_FRAG_PIPE && !fp_pipe_stall)begin
+        if(`GPU_PIX_STATE==S_FRAG_PIPE && !fp_pipe_stall)begin
             hlp_p2c_texalpha<=hlp_alpha_texture?cmap_rd_data:8'd255;
             hlp_p2d_alpha_product<=hlp_p2c_texalpha*hlp_control[15:8];
             hlp_p2e_alpha<=hlp_p2b_alpha;
@@ -93,7 +93,7 @@ always @(posedge clk) begin
         // Draw state settles before fragments enter the pipe.
         gc_lm_on<=gc_lm_enable && hlp_control[7] && !hlp_alpha_ctl[20];
     end
-    if(state==S_FRAG_PIPE && !fp_pipe_stall) begin
+    if(`GPU_PIX_STATE==S_FRAG_PIPE && !fp_pipe_stall) begin
         gc_p2c_lm<=cmap_resp_data_b;
         gc_p2d_r<=p2h2_color[15:11]*gc_p2c_lm[15:11];
         gc_p2d_g<=p2h2_color[10:5]*gc_p2c_lm[10:5];
