@@ -31,18 +31,23 @@ make package                 # SD-card tree in build/ (pocket) or release zip (m
 make sdk DEST=<sdk checkout> # copy headers and runtime into an SDK checkout
 ```
 
-The Pocket images of release 1.1.0 (CPU and GPU at 95 MHz, SDRAM at
-142.5 MHz) are built with:
+The Pocket images of release 1.1.1 are built with:
 
 ```bash
-make build VARIANT=os20 OS20_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_142=1
-make build VARIANT=os25 OS25_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_142=1
-make build VARIANT=os30 OS30_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_142=1
+make build VARIANT=os20 OS20_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_158=1            # ScummVM
+make build VARIANT=os20 OS20_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_158=1 BLIT2D=1   # Diablo
+make build VARIANT=os25 OS25_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_160=1
+make build VARIANT=os30 OS30_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_158=1 GPU_FLOW=1
 ```
 
-The SDRAM pins miss the calculated worst-case timing at 142.5 MHz. The clock
-phase comes from a 30 minute memory test on one Pocket, so other units may not
-run reliably at it. Without `SDRAM_142=1` the SDRAM runs at 95 MHz.
+os20 and os30 run at 95 MHz with the SDRAM at 158.3 MHz, os25 runs at 100 MHz
+with the SDRAM at 160 MHz. `SDRAM_142=1` in place of these options builds the
+95/142.5 MHz images of release 1.1.0.
+
+The SDRAM pins miss the calculated worst-case timing at all of these speeds.
+The clock phase comes from memory tests on one Pocket at 142.5 and 158.3 MHz;
+at 160 MHz it is the one measured at 158.3 MHz. Other units may not run
+reliably at them. Without the SDRAM option the SDRAM runs at 95 MHz.
 
 `make use-mister` or `make use-os30` sets a sticky default; `make` lists all
 goals.
