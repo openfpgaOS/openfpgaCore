@@ -17,6 +17,8 @@
 /* The machine: every look at the clock takes 1 us. */
 static struct {
     int noport, empty, noble, needs, bonded, connect_us, refuse_net;
+    int shy;                    /* no Wi-Fi: 1 while a controller is there, 2 ever */
+    int deaf_us;                /* the first look at the Wi-Fi takes this long */
     int slow;                   /* 130 ms between words until it was greeted */
 } cfg;
 static uint32_t now, due, rx, words, commands, held, tick_at, in_isr, ie = 8;
@@ -140,8 +142,9 @@ static uint32_t do_command(void)
     if (h.channel == CLP_CH_BLE) return ble(&h);
     switch (h.opcode) {
     case CLP_NET_STATUS:
+        if (cfg.shy == 2 || (cfg.shy && (connected || scanning))) { r[14] = 201; answer(&h, 0, r, 60); return 0; }
         if (++status_asked > 3) { r[0] = CLP_NET_STATUS_FLAG_CONNECTED; r[2] = 0xC0A80105; r[3] = 0xC0A80101; }
-        answer(&h, 0, r, 60); return 0;
+        answer(&h, 0, r, 60); return status_asked == 1 ? (uint32_t)cfg.deaf_us : 0;
     case CLP_NET_OPEN: case CLP_NET_BIND:
         if (cfg.refuse_net) { refuse(&h, CLP_STATUS_BUSY); return 0; }
         r[0] = 70 + net_socks++; answer(&h, 0, r, 4); return 2000;
@@ -304,6 +307,26 @@ int main(void)
     traffic(s, 10000000, 200, &n, &back, &worst, &pw, 16667);
     CHECK(n > 570 && back + 2 >= n && worst < 40000 && pw < 40000);
     printf("  %u of %u packets back, worst %u us; a button takes %u us at worst\n", back, n, worst, pw);
+    scene("no Wi-Fi while a controller is there"); cfg.shy = 1;
+    chislink_start(); CHECK(wait_pad(5000000)); run(20000000); CHECK(connects == 1);
+    { uint32_t t0 = now; while (chislink_wifi(1, &w) != OF_WIFI_ON && now - t0 < 60000000) run(5000);
+      CHECK(w.state == OF_WIFI_ON); printf("  Wi-Fi on after %u ms", (now - t0) / 1000);
+      CHECK(wait_pad(5000000)); printf(", controller back after %u ms\n", (now - t0) / 1000); CHECK(connects == 2 && now - t0 < 12000000); }
+    cfg.shy = 0; s = chislink_udp_open(0); CHECK(s > 0);
+    traffic(s, 5000000, 60, &n, &back, &worst, &pw, 16667); CHECK(back + 2 >= n && pw < 40000);
+
+    scene("no Wi-Fi at all, and a controller"); cfg.shy = 2;
+    chislink_start(); CHECK(wait_pad(5000000));
+    { uint32_t t0 = now; while (now - t0 < 60000000) { chislink_wifi(1, &w); run(5000); }
+      CHECK(w.state == OF_WIFI_JOINING && w.error == 201 && w.pad && connects == 2 && w.losses == 0); }
+    run(3000000); cfg.shy = 0; CHECK(wait_wifi()); CHECK(chislink_pad_read(&p) && connects == 2);
+
+    scene("the ChisLink is deaf for 20 s while it joins"); cfg.deaf_us = 20000000;
+    chislink_start(); CHECK(wait_pad(5000000));
+    { uint32_t t0 = now; while (chislink_wifi(1, &w) != OF_WIFI_ON && now - t0 < 60000000) run(5000);
+      CHECK(w.state == OF_WIFI_ON && w.losses == 0); CHECK(wait_pad(8000000)); }
+
+    scene("both"); chislink_start(); CHECK(wait_wifi()); s = chislink_udp_open(0); CHECK(wait_pad(5000000));
     printf("- both, and interrupts off for 20 ms again and again\n");
     chislink_wifi(1, &w); n = w.losses; report[13] = 1; run(50000);
     for (int i = 0; i < 200; i++) { chislink_udp_send(s, 5, 5, b, 300); while (chislink_udp_recv(s, 0, 0, b, 1400) > 0) { }

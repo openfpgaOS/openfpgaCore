@@ -56,6 +56,9 @@ static inline void irq_restore(uint32_t was)
 #define WORD_US       100000    /* longest wait for a word */
 #define WORD_HELLO_US 250000    /* just switched on, it offers a GBA a program first, slowly */
 #define WORD_SLOW_US  12000000  /* the ChisLink connects, asks a name server, ... */
+#define WORD_JOIN_US  30000000  /* it may not listen while it joins the Wi-Fi */
+#define JOIN_US       6000000   /* the Wi-Fi may take this long beside the controller */
+#define HOLD_US       30000000  /* then the controller waits outside, at most this long */
 #define STALL_US      8000      /* a pause in a payload after which it is not trusted */
 #define RETRY_US      1000000   /* between two calls into nothing */
 #define EMPTY_GAP_US  4000      /* after "no packet there", look again no sooner */
@@ -129,6 +132,8 @@ static void command(int who, uint8_t channel, uint8_t opcode, const uint32_t *pa
     word_limit = who == REQUEST || (who == PAD && opcode != CLP_BLE_EVENT_NEXT &&
                                     opcode != CLP_BLE_CONN_INFO) ? WORD_SLOW_US :
                  who == HELLO ? WORD_HELLO_US : WORD_US;
+    if (who == REQUEST && opcode == CLP_NET_STATUS)
+        word_limit = WORD_JOIN_US;
     state = COMMAND;
     give(cmd_header[0]);
 }
@@ -250,6 +255,8 @@ static socket_t *looking;
 static volatile uint8_t wifi_wanted;
 static uint32_t wifi_at;        /* last status */
 static uint8_t wifi_asked;
+static volatile uint32_t join_seen, join_since;         /* an app waits for the Wi-Fi: last and first look */
+static volatile uint8_t joining;
 static uint32_t wifi_words[15];
 static volatile uint32_t wifi_ip, wifi_gateway, wifi_error;
 
@@ -286,6 +293,7 @@ static struct {
     uint8_t simple;             /* the older kind of pairing: the ChisLink does not remember
                                  * an Xbox controller then, so only the second try */
     uint8_t ready;              /* reports come */
+    uint8_t held;               /* 1: made room for the Wi-Fi, 2: did that in vain */
     uint8_t probe, tries;
     uint32_t conn;              /* the ChisLink's number for the connection */
     uint32_t from, end, value, since;
@@ -389,10 +397,24 @@ static void shun(const uint8_t *addr, uint32_t now)
     pad.shun[i].used = 1;
 }
 
+/* One radio for both: with a controller connected, the ChisLink may not get onto
+ * the Wi-Fi at all.  If an app waits for that too long, the controller has to
+ * go until the Wi-Fi is on. */
+static int join_needs_room(uint32_t now)
+{
+    if (!joining || wifi_ip || now - join_seen > 1000000u)
+        return 0;
+    return now - join_since > JOIN_US && now - join_since < JOIN_US + HOLD_US;
+}
+
+#define STEP_MAKE_ROOM 1        /* no line of a CMD or SLEEP */
+
 static void pad_restart(void)
 {
     pad.step = 0;
     pad.waiting = 0;
+    if (pad.held == 1)
+        pad.held = 0;
 }
 
 /* From switching the ChisLink on to the reports, one command after the other.
@@ -425,6 +447,20 @@ static int pad_step(uint32_t now)
         len = 0;
 
     switch (pad.step) {
+    case STEP_MAKE_ROOM:
+        pad.ready = 0;
+        pad_let_go();
+        CMD(CLP_BLE_SCAN_STOP, 0);
+        if (pad.conn) {
+            pad.cmd[0] = pad.conn;
+            CMD(CLP_BLE_DISCONNECT, 4);
+        }
+        pad.conn = 0;
+        while (join_needs_room(now))
+            SLEEP(100000);
+        pad.held = wifi_ip ? 0 : 2;
+        goto scan;
+
     case 0:
         /* The app before this one, or a link that was lost for a moment, may
          * have left a controller connected.  It does not advertise then. */
@@ -679,7 +715,14 @@ static int start_look(uint32_t now)
 
 static int start_pad(uint32_t now)
 {
-    if (!has_ble || (pad.waiting && (int32_t)(now - pad.due) < 0))
+    if (!has_ble)
+        return 0;
+    if (!pad.held && join_needs_room(now)) {
+        pad.held = 1;
+        pad.step = STEP_MAKE_ROOM;
+        pad.waiting = 0;
+    }
+    if (pad.waiting && (int32_t)(now - pad.due) < 0)
         return 0;
     pad.waiting = 0;
     return pad_step(now);
@@ -826,6 +869,8 @@ void chislink_start(void)
     out_tail = out_head;
     request.state = 0;
     wifi_wanted = 0;
+    joining = 0;
+    pad.held = 0;
     wifi_ip = 0;
     pad.ready = 0;
     pad_restart();
@@ -859,8 +904,18 @@ int chislink_wifi(int want, struct of_wifi_info *info)
     struct of_wifi_info i = { OF_WIFI_UNSUPPORTED, 0, 0, 0, 0, 0 };
 
     if (running) {
-        if (want)
+        if (want) {
+            uint32_t now = of_timer_get_us();
+
             wifi_wanted = 1;
+            if (!joining || wifi_ip || now - join_seen > 1000000u) {
+                join_since = now;               /* a new attempt */
+                if (pad.held == 2)
+                    pad.held = 0;
+            }
+            join_seen = now;
+            joining = !wifi_ip;
+        }
         chislink_tick();
         i.state = !online || !has_net ? OF_WIFI_NO_ADAPTER :
                   wifi_ip ? OF_WIFI_ON : wifi_wanted ? OF_WIFI_JOINING : OF_WIFI_OFF;
