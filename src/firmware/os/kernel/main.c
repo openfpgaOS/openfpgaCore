@@ -11,6 +11,7 @@
 
 #include "../hal/hal.h"
 #include "../hal/memtest.h"
+#include "../hal/chislink.h"
 #include "syscall.h"
 #include "loader.h"
 #include "caps_table.h"
@@ -796,6 +797,10 @@ void os_main(void) {
      * (MiSTer: DS ERR_TIMEOUT while the user sits in the OSD is retried
      * instead of failing the app's read).  See hal/file.h. */
     of_file_boot_complete();
+
+    /* A program that drives the ChisLink itself says so: [os] CHISLINK=0. */
+    if (of_config_get_bool("os", "CHISLINK", 1))
+        chislink_start();
 
     /* Execute the app */
     os_textguard_check("before elf_exec");

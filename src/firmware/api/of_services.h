@@ -33,6 +33,7 @@ extern "C" {
 
 /* Forward declare input state struct */
 struct of_input_state;
+struct of_wifi_info;
 
 /* Display timing snapshot shared by the SDK API and OS services table.
  * Times are sampled from the CPU cycle counter and converted to
@@ -341,8 +342,19 @@ struct of_services_table {
      * port (link_gba.v) has received, in interrupt context, and writes the
      * next one to TX_DATA. The port must be enabled by the app. NULL turns the
      * interrupt off; the app must do that before it exits or polls the port
-     * itself. */
+     * itself. The first call takes the port from the OS's own ChisLink driver
+     * until the app ends. */
     void      (*link_set_callback)(void (*cb)(uint32_t word));
+
+    /* ChisLink: use the functions in of_udp.h. */
+    int       (*wifi)(int want, struct of_wifi_info *out);
+    int       (*udp_open)(uint16_t port);
+    void      (*udp_close)(int sock);
+    int       (*udp_send)(int sock, uint32_t ip, uint16_t port,
+                          const void *data, uint32_t len);
+    int       (*udp_recv)(int sock, uint32_t *ip, uint16_t *port,
+                          void *data, uint32_t size);
+    int       (*resolve)(const char *name, uint32_t *ip);
 };
 
 /* Is an entry there?  The table only grows at its end, and `count` says how

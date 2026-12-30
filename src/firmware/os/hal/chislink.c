@@ -1,0 +1,1014 @@
+//------------------------------------------------------------------------------
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileType: SOURCE
+// SPDX-FileCopyrightText: (c) 2026, ThinkElastic <Think@Elastic.com>
+//------------------------------------------------------------------------------
+
+/*
+ * openfpgaOS ChisLink driver, see chislink.h.
+ *
+ * The ChisLink clocks the link, the core only answers: we give a word, and when
+ * it was exchanged for one of the ChisLink's (about 83 us later) the interrupt
+ * brings that.  A command is a header of 4 words and a payload.  Then we give
+ * NOPs until the response, header and payload, has come.  The ChisLink does one
+ * command at a time and stops the clock while it works on it.
+ *
+ * Four users share it.  next_command() picks one whenever the link is free:
+ * the controller (a sequence of steps, pad_step), packets to send, a request
+ * that an app waits for (request), and looking for packets.
+ */
+
+#include "chislink.h"
+
+#ifdef HOST_TEST
+#include "host_test.h"
+#else
+#include "regs.h"
+#include "timer.h"
+#include "../kernel/irq.h"
+/* Policy of the shared machine timer (kernel/syscall.c). */
+extern void of_os_timer_hold(void);
+static inline void link_give(uint32_t word)
+{
+    LINK_TX_DATA = word;
+}
+static inline uint32_t irq_off(void)
+{
+    uint32_t was;
+    __asm__ volatile("csrrci %0, mstatus, 0x8" : "=r"(was) :: "memory");
+    return was & 0x8u;
+}
+static inline void irq_restore(uint32_t was)
+{
+    if (was)
+        __asm__ volatile("csrrsi zero, mstatus, 0x8" ::: "memory");
+}
+#endif
+
+#include "chislink/proto.h"
+#include "of_input_types.h"
+
+#define LINK_CTRL_ENABLE    1u
+#define LINK_CTRL_RESET     2u
+#define LINK_STATUS_GBA     (1u << 8)   /* link_gba.v, not link_lite.v */
+
+/* Microseconds */
+#define WORD_US       100000    /* longest wait for a word */
+#define WORD_SLOW_US  12000000  /* the ChisLink connects, asks a name server, ... */
+#define STALL_US      8000      /* a pause in a payload after which it is not trusted */
+#define RETRY_US      1000000   /* between two calls into nothing */
+#define EMPTY_GAP_US  4000      /* after "no packet there", look again no sooner */
+#define ASKED_US      1000000   /* look for packets only if the app wanted some lately */
+#define PAD_GAP_US    4000      /* after "no report there" */
+#define SCAN_GAP_US   8000      /* after "no device heard" */
+#define PAD_OLD_US    300000    /* no word of the controller: let go of all buttons */
+#define PAIR_US       10000000
+#define SHUN_US       60000000  /* leave a device alone that would not pair */
+
+/* Instead of a CLP_STATUS_*: the link failed. */
+#define ST_LOST    (-1)         /* a wrong word, or one too late */
+#define ST_SILENT  (-2)         /* no word at all */
+
+static uint8_t running;         /* the port is ours */
+static uint8_t online;          /* the ChisLink answers */
+static uint8_t hello_tries;
+static uint8_t has_net, has_ble;
+static uint32_t lost_at;
+static uint32_t losses;
+
+/* ----------------------------------------------------------------- the link */
+
+static enum { IDLE, COMMAND, WAIT, HEADER, DATA } state;
+static uint32_t word_at;        /* when the last word was given */
+static uint32_t word_limit;
+static uint32_t cmd_header[4];
+static const uint32_t *cmd_next;
+static uint32_t cmd_left;       /* words of the header and payload, then of the response's */
+static uint32_t header_left;
+static uint32_t got;            /* words, or NOPs before the response */
+static uint32_t rsp_header[4];
+static uint32_t rsp_bytes;
+static uint32_t *rsp;           /* where the response goes */
+static uint32_t rsp_max;        /* words; more are dropped */
+static uint32_t rsp_limit;      /* bytes; more are an error */
+static uint16_t seq;
+static enum { NOBODY, HELLO, PAD, SEND, REQUEST, LOOK } user;
+
+static void done(int status);
+
+static void give(uint32_t word)
+{
+    word_at = of_timer_get_us();
+    link_give(word);
+}
+
+static void listen(void)
+{
+    give(clp_make_word(CLP_TYPE_NOP, CLP_CH_CONTROL, CLP_CTRL_NOP, 0));
+}
+
+static void command(int who, uint8_t channel, uint8_t opcode, const uint32_t *payload,
+                    uint32_t bytes, uint32_t *response, uint32_t max, uint32_t limit)
+{
+    if (!++seq)
+        seq = 1;
+    user = who;
+    cmd_header[0] = clp_make_word(CLP_TYPE_COMMAND, channel, opcode,
+                                  channel == CLP_CH_CONTROL ? CLP_VERSION : 0);
+    cmd_header[1] = bytes;
+    cmd_header[2] = clp_make_seq_flags(seq, CLP_FLAG_NEEDS_ACK);
+    cmd_header[3] = 0;
+    cmd_next = payload;
+    cmd_left = (bytes + 3) / 4;
+    header_left = 3;
+    rsp = response;
+    rsp_max = max;
+    rsp_limit = limit;
+    rsp_bytes = 0;
+    word_limit = who == REQUEST || (who == PAD && opcode != CLP_BLE_EVENT_NEXT &&
+                                    opcode != CLP_BLE_CONN_INFO) ? WORD_SLOW_US : WORD_US;
+    state = COMMAND;
+    give(cmd_header[0]);
+}
+
+/* One word came in, the ChisLink waits for the next one. */
+static void link_word(uint32_t word)
+{
+    uint8_t type = clp_word_type(word);
+
+    switch (state) {
+    case IDLE:
+        return;
+
+    case COMMAND:
+        if (header_left) {
+            give(cmd_header[4 - header_left--]);
+            return;
+        }
+        if (cmd_left) {
+            cmd_left--;
+            give(*cmd_next++);
+            return;
+        }
+        got = 0;
+        state = WAIT;
+        listen();
+        return;
+
+    case WAIT:
+        if (clp_word_version(word) != CLP_VERSION || type == CLP_TYPE_NOP) {
+            if (++got > 8)
+                break;
+            listen();
+            return;
+        }
+        if (type == CLP_TYPE_ACK && !((word ^ cmd_header[0]) & (CLP_WORD_CHANNEL_MASK | CLP_WORD_OPCODE_MASK))) {
+            done(clp_word_imm(word));
+            return;
+        }
+        if (type != CLP_TYPE_RESPONSE)
+            break;
+        rsp_header[0] = word;
+        got = 1;
+        state = HEADER;
+        listen();
+        return;
+
+    case HEADER:
+        rsp_header[got++] = word;
+        if (got < 4) {
+            listen();
+            return;
+        }
+        if (((rsp_header[0] ^ cmd_header[0]) & (CLP_WORD_CHANNEL_MASK | CLP_WORD_OPCODE_MASK)) ||
+            clp_seq_from_word(rsp_header[2]) != seq || rsp_header[1] > rsp_limit)
+            break;
+        rsp_bytes = rsp_header[1];
+        cmd_left = (rsp_bytes + 3) / 4;
+        got = 0;
+        if (!cmd_left) {
+            done(clp_word_imm(rsp_header[0]));
+            return;
+        }
+        state = DATA;
+        listen();
+        return;
+
+    case DATA:
+        /* Interrupts were off for long, during a file access for example.  The
+         * ChisLink may have gone on without us. */
+        if (of_timer_get_us() - word_at > STALL_US)
+            break;
+        if (got < rsp_max)
+            rsp[got] = word;
+        got++;
+        if (--cmd_left) {
+            listen();
+            return;
+        }
+        done(clp_word_imm(rsp_header[0]));
+        return;
+    }
+    done(ST_LOST);
+}
+
+/* --------------------------------------------------------------- the sockets */
+
+#define RING         8          /* packets, a power of two */
+#define PACKET_WORDS ((OF_UDP_MAX + 3) / 4)
+
+typedef struct {
+    uint32_t bytes;             /* with ip and port */
+    uint32_t words[2 + PACKET_WORDS];           /* ip, port, data */
+} packet_in_t;
+
+typedef struct {
+    uint32_t bytes;
+    uint32_t words[3 + PACKET_WORDS];           /* socket, ip, port, data */
+} packet_out_t;
+
+/* Heads and tails count up for ever.  The interrupt writes the head of "in" and
+ * the tail of "out", the app the others. */
+typedef struct {
+    uint32_t handle;            /* 0: free */
+    volatile uint32_t head, tail;
+    volatile uint32_t asked_at;
+    uint32_t empty_at;
+    volatile uint8_t asked, was_empty;
+    packet_in_t in[RING];
+} socket_t;
+
+static socket_t sockets[OF_UDP_SOCKETS];
+static packet_out_t out[RING];
+static volatile uint32_t out_head, out_tail;
+static uint32_t look_words[2];
+static uint32_t look_turn;
+static socket_t *looking;
+
+static volatile uint8_t wifi_wanted;
+static uint32_t wifi_at;        /* last status */
+static uint8_t wifi_asked;
+static uint32_t wifi_words[15];
+static volatile uint32_t wifi_ip, wifi_gateway, wifi_error;
+
+/* What an app waits for: open, close, name.  Also the Wi-Fi's status. */
+static struct {
+    volatile uint8_t state;     /* 0 free, 1 waits, 2 done */
+    uint8_t opcode, wifi;
+    uint32_t bytes;
+    uint32_t words[33];
+    volatile int status;
+    uint32_t answer, answer_bytes;
+} request;
+
+/* ------------------------------------------------------------ the controller */
+
+/* Input report of an Xbox Wireless Controller with Bluetooth LE (firmware 5.x),
+ * 16 bytes: 0 left x, 2 left y, 4 right x, 6 right y (0 to 65535, down is
+ * large), 8 left trigger, 10 right trigger (0 to 1023), 12 d-pad (0 none, 1 up,
+ * clockwise to 8), 13 A B - X Y - LB RB, 14 - - view menu xbox L3 R3 -,
+ * 15 share.  Buttons go by their letter: A is OF_BTN_A. */
+#define UUID_HID         0x1812u
+#define UUID_REPORT_MAP  0x2A4Bu
+#define UUID_REPORT      0x2A4Du
+#define UUID_CCCD        0x2902u
+#define UUID_NOTIFY_PROP 0x10u
+#define APPEARANCE_PAD   0x03C4u
+#define EVENT_WORDS      ((CLP_BLE_EVENT_HEADER_BYTES + CLP_BLE_SCAN_DATA_MAX_BYTES + 3) / 4)
+
+static struct {
+    int step;                   /* where pad_step goes on */
+    int status;                 /* of its last command */
+    uint32_t due;               /* not before */
+    uint8_t waiting;            /* due counts */
+    uint8_t secure;             /* the kind of pairing to try */
+    uint8_t ready;              /* reports come */
+    uint8_t probe, tries;
+    uint32_t conn;              /* the ChisLink's number for the connection */
+    uint32_t from, end, value, since;
+    uint32_t cmd[4];
+    uint32_t rsp[EVENT_WORDS];
+    uint8_t addr[8];
+    struct { uint8_t addr[6], used; uint32_t at; } shun[4];
+    uint8_t shun_next;
+    uint32_t heard_at;
+    uint32_t buttons, pressed, released;
+    int16_t axis[4];
+    uint16_t trigger[2];
+} pad;
+
+static void pad_decode(const uint8_t *d, uint32_t len)
+{
+    static const uint8_t dirs[9] = {
+        0, OF_BTN_UP, OF_BTN_UP | OF_BTN_RIGHT, OF_BTN_RIGHT, OF_BTN_RIGHT | OF_BTN_DOWN,
+        OF_BTN_DOWN, OF_BTN_DOWN | OF_BTN_LEFT, OF_BTN_LEFT, OF_BTN_LEFT | OF_BTN_UP };
+    static const uint16_t main_btn[8] = {
+        OF_BTN_A, OF_BTN_B, 0, OF_BTN_X, OF_BTN_Y, 0, OF_BTN_L1, OF_BTN_R1 };
+    static const uint16_t mid_btn[8] = {
+        0, 0, OF_BTN_SELECT, OF_BTN_START, 0, OF_BTN_L3, OF_BTN_R3, 0 };
+    uint32_t b;
+
+    if (len < 15 || d[12] > 8)
+        return;
+    b = dirs[d[12]];
+    for (int i = 0; i < 8; i++) {
+        if (d[13] >> i & 1)
+            b |= main_btn[i];
+        if (d[14] >> i & 1)
+            b |= mid_btn[i];
+    }
+    for (int i = 0; i < 4; i++)
+        pad.axis[i] = (int16_t)((d[2 * i] | d[2 * i + 1] << 8) - 32768);
+    for (int i = 0; i < 2; i++) {
+        uint32_t t = (d[8 + 2 * i] | (uint32_t)d[9 + 2 * i] << 8) & 1023u;
+        pad.trigger[i] = (uint16_t)(t << 5);
+        if (t >= 256)
+            b |= i ? OF_BTN_R2 : OF_BTN_L2;
+    }
+    pad.pressed |= b & ~pad.buttons;
+    pad.released |= pad.buttons & ~b;
+    pad.buttons = b;
+}
+
+static void pad_let_go(void)
+{
+    pad.released |= pad.buttons;
+    pad.buttons = 0;
+    for (int i = 0; i < 4; i++)
+        pad.axis[i] = 0;
+    pad.trigger[0] = pad.trigger[1] = 0;
+}
+
+/* Is this advertisement one of a game controller? */
+static int adv_is_pad(const uint8_t *d, uint32_t len)
+{
+    for (uint32_t i = 0; i + 1 < len && d[i]; i += d[i] + 1u) {
+        uint32_t n = d[i], type = d[i + 1];
+
+        if (i + 1 + n > len)
+            break;
+        if (type == 0x19 && n == 3 && (d[i + 2] | d[i + 3] << 8) == (int)APPEARANCE_PAD)
+            return 1;
+        if (type == 0x02 || type == 0x03)
+            for (uint32_t k = 2; k + 1 <= n; k += 2)
+                if ((d[i + k] | d[i + k + 1] << 8) == (int)UUID_HID)
+                    return 1;
+    }
+    return 0;
+}
+
+static int same_addr(const uint8_t *a, const uint8_t *b)
+{
+    for (int i = 0; i < 6; i++)
+        if (a[i] != b[i])
+            return 0;
+    return 1;
+}
+
+static int shunned(const uint8_t *addr, uint32_t now)
+{
+    for (int i = 0; i < 4; i++) {
+        if (pad.shun[i].used && now - pad.shun[i].at > SHUN_US)
+            pad.shun[i].used = 0;
+        if (pad.shun[i].used && same_addr(pad.shun[i].addr, addr))
+            return 1;
+    }
+    return 0;
+}
+
+static void shun(const uint8_t *addr, uint32_t now)
+{
+    int i = pad.shun_next++ & 3;
+
+    for (int k = 0; k < 6; k++)
+        pad.shun[i].addr[k] = addr[k];
+    pad.shun[i].at = now;
+    pad.shun[i].used = 1;
+}
+
+static void pad_restart(void)
+{
+    pad.step = 0;
+    pad.waiting = 0;
+}
+
+/* From switching the ChisLink on to the reports, one command after the other.
+ * CMD gives one, returns and goes on behind it when the answer is there, with
+ * pad.status and pad.rsp.  Returns 1 if there is a command on its way.  Local
+ * variables do not survive a CMD or SLEEP. */
+#define CMD(op, bytes) do { \
+        pad.step = __LINE__; \
+        command(PAD, CLP_CH_BLE, op, pad.cmd, bytes, pad.rsp, EVENT_WORDS, CLP_BLE_GATTS_VALUE_MAX_BYTES); \
+        return 1; \
+        case __LINE__:; \
+    } while (0)
+#define SLEEP(us) do { \
+        pad.step = __LINE__; \
+        pad.due = now + (us); \
+        pad.waiting = 1; \
+        return 0; \
+        case __LINE__:; \
+    } while (0)
+#define OK(bytes) (pad.status == CLP_STATUS_OK && rsp_bytes_pad >= (bytes))
+
+static uint32_t rsp_bytes_pad;
+
+static int pad_step(uint32_t now)
+{
+    const uint8_t *event = (const uint8_t *)pad.rsp;
+    uint32_t len = event[3];                    /* of the event's data */
+
+    if (CLP_BLE_EVENT_HEADER_BYTES + len > rsp_bytes_pad)
+        len = 0;
+
+    switch (pad.step) {
+    case 0:
+        /* The app before this one, or a link that was lost for a moment, may
+         * have left a controller connected.  It does not advertise then. */
+        for (pad.probe = 1; pad.probe <= 4; pad.probe++) {
+            pad.cmd[0] = pad.probe;
+            CMD(CLP_BLE_CONN_INFO, 4);
+            if (!OK(CLP_BLE_CONN_INFO_RESPONSE_BYTES) || !(pad.rsp[0] & CLP_BLE_CONN_FLAG_CONNECTED))
+                continue;
+            if (pad.ready && pad.conn == pad.probe)
+                goto reports;
+            pad.conn = pad.probe;
+            pad.addr[6] = event[24];
+            for (int i = 0; i < 6; i++)
+                pad.addr[i] = event[25 + i];
+            if (pad.rsp[0] & CLP_BLE_CONN_FLAG_ENCRYPTED)
+                goto describe;
+            goto give_up;
+        }
+
+    scan:
+        pad.ready = 0;
+        pad.conn = 0;
+        pad_let_go();
+        pad.cmd[0] = 3u | (CLP_BLE_SECURITY_BOND | (pad.secure ? CLP_BLE_SECURITY_SC : 0u)) << 8 |
+                     (CLP_BLE_SECURITY_KEY_DIST_ENC | CLP_BLE_SECURITY_KEY_DIST_ID) * 0x01010000u;
+        pad.cmd[1] = 0;                         /* no keyboard and no screen; remember it */
+        CMD(CLP_BLE_SECURITY_CONFIG, 8);
+        pad.cmd[0] = pad.cmd[1] = pad.cmd[2] = 0;       /* for ever, the usual rhythm */
+        pad.cmd[3] = CLP_BLE_SCAN_FLAG_ACTIVE;
+        CMD(CLP_BLE_SCAN_START, 16);
+        if (pad.status != CLP_STATUS_OK) {
+            SLEEP(RETRY_US);
+            goto scan;
+        }
+        for (;;) {
+            pad.cmd[0] = CLP_BLE_SCAN_DATA_MAX_BYTES;
+            CMD(CLP_BLE_EVENT_NEXT, 4);
+            if (!OK(CLP_BLE_EVENT_HEADER_BYTES) || event[0] == CLP_BLE_EVENT_NONE) {
+                SLEEP(SCAN_GAP_US);
+                continue;
+            }
+            if (event[0] == CLP_BLE_EVENT_SCAN_COMPLETE)
+                goto scan;
+            if (event[0] == CLP_BLE_EVENT_SCAN_RESULT &&
+                adv_is_pad(event + CLP_BLE_EVENT_HEADER_BYTES, len) && !shunned(event + 4, now))
+                break;
+        }
+        if (!same_addr(pad.addr, event + 4))
+            pad.tries = 0;
+        for (int i = 0; i < 6; i++)
+            pad.addr[i] = event[4 + i];
+        pad.addr[6] = event[2];
+        pad.addr[7] = 0;
+        CMD(CLP_BLE_SCAN_STOP, 0);
+        pad.cmd[0] = pad.addr[0] | pad.addr[1] << 8 | pad.addr[2] << 16 | (uint32_t)pad.addr[3] << 24;
+        pad.cmd[1] = pad.addr[4] | pad.addr[5] << 8 | pad.addr[6] << 16;
+        CMD(CLP_BLE_CONNECT, 8);
+        if (!OK(4) || !pad.rsp[0])
+            goto give_up;
+        pad.conn = pad.rsp[0];
+
+        /* Pair, or prove that we are the one it was paired with. */
+        pad.cmd[0] = pad.conn;
+        pad.cmd[1] = 3u | 1u << 8;
+        CMD(CLP_BLE_PAIR, 6);
+        if (pad.status != CLP_STATUS_OK)
+            goto give_up;
+        for (pad.since = now; ; ) {
+            pad.cmd[0] = CLP_BLE_SCAN_DATA_MAX_BYTES;
+            CMD(CLP_BLE_EVENT_NEXT, 4);
+            if (OK(CLP_BLE_EVENT_HEADER_BYTES) && event[0] != CLP_BLE_EVENT_NONE) {
+                if (event[0] == CLP_BLE_EVENT_DISCONNECT) {
+                    pad.conn = 0;
+                    goto give_up;
+                }
+                continue;
+            }
+            pad.cmd[0] = pad.conn;
+            CMD(CLP_BLE_CONN_INFO, 4);
+            if (OK(CLP_BLE_CONN_INFO_RESPONSE_BYTES) && (pad.rsp[0] & CLP_BLE_CONN_FLAG_ENCRYPTED))
+                break;
+            if (now - pad.since > PAIR_US)
+                goto give_up;
+            SLEEP(50000);
+        }
+
+    describe:
+        pad.cmd[0] = pad.conn;
+        pad.cmd[1] = 1u | 0xFFFFu << 16;
+        pad.cmd[2] = UUID_HID;
+        CMD(CLP_BLE_GATT_FIND_SERVICE, 12);
+        if (!OK(8) || !(pad.rsp[0] & 0xFFFFu))
+            goto give_up;
+        pad.from = pad.rsp[0] & 0xFFFFu;
+        pad.end = pad.rsp[0] >> 16;
+
+        /* It sends nothing before its description was read. */
+        pad.cmd[1] = pad.from | pad.end << 16;
+        pad.cmd[2] = UUID_REPORT_MAP;
+        CMD(CLP_BLE_GATT_FIND_CHR, 12);
+        if (!OK(12))
+            goto give_up;
+        pad.cmd[1] = pad.rsp[0] >> 16;
+        pad.cmd[2] = CLP_BLE_GATTS_VALUE_MAX_BYTES;
+        CMD(CLP_BLE_GATT_READ_LONG, 12);
+        if (pad.status != CLP_STATUS_OK)
+            goto give_up;
+
+        /* The first report that it sends by itself. */
+        for (;;) {
+            pad.cmd[1] = pad.from | pad.end << 16;
+            pad.cmd[2] = UUID_REPORT;
+            CMD(CLP_BLE_GATT_FIND_CHR, 12);
+            if (!OK(12) || !(pad.rsp[0] >> 16))
+                goto give_up;
+            pad.value = pad.rsp[0] >> 16;
+            pad.from = pad.value + 1;
+            if (pad.rsp[1] & UUID_NOTIFY_PROP)
+                break;
+            if (pad.from >= pad.end)
+                goto give_up;
+        }
+        pad.cmd[1] = pad.value;
+        pad.cmd[2] = 32;
+        CMD(CLP_BLE_GATT_READ, 12);
+        pad.cmd[1] = pad.value | pad.end << 16;
+        pad.cmd[2] = UUID_CCCD;
+        CMD(CLP_BLE_GATT_FIND_DESC, 12);
+        if (!OK(8) || !(pad.rsp[0] & 0xFFFFu))
+            goto give_up;
+        pad.cmd[1] = pad.rsp[0] & 0xFFFFu;
+        pad.cmd[2] = 1;                         /* notify */
+        CMD(CLP_BLE_GATT_WRITE, 10);
+        if (pad.status != CLP_STATUS_OK)
+            goto give_up;
+        pad.cmd[1] = pad.value;
+        pad.cmd[2] = CLP_BLE_NOTIFY_ENABLE;
+        CMD(CLP_BLE_GATT_NOTIFY, 12);
+        if (pad.status != CLP_STATUS_OK)
+            goto give_up;
+        pad.ready = 1;
+        pad.tries = 0;
+
+    reports:
+        pad.heard_at = now;
+        for (;;) {
+            pad.cmd[0] = CLP_BLE_SCAN_DATA_MAX_BYTES;
+            CMD(CLP_BLE_EVENT_NEXT, 4);
+            pad.heard_at = now;
+            if (!OK(CLP_BLE_EVENT_HEADER_BYTES) || event[0] == CLP_BLE_EVENT_NONE) {
+                SLEEP(PAD_GAP_US);
+                continue;
+            }
+            if (event[0] == CLP_BLE_EVENT_GATT_DATA && (event[4] | event[5] << 8) == (int)pad.value)
+                pad_decode(event + CLP_BLE_EVENT_HEADER_BYTES, len);
+            if (event[0] == CLP_BLE_EVENT_DISCONNECT)
+                goto scan;
+        }
+
+    give_up:
+        if (pad.conn) {
+            pad.cmd[0] = pad.conn;
+            CMD(CLP_BLE_DISCONNECT, 4);
+        }
+        /* Controllers differ in the kind of pairing they accept. */
+        pad.secure ^= 1;
+        if (++pad.tries >= 4) {
+            shun(pad.addr, now);
+            pad.tries = 0;
+        }
+        SLEEP(1000000);
+        goto scan;
+    }
+    pad_restart();
+    return 0;
+}
+
+int chislink_pad_read(chislink_pad_t *p)
+{
+    uint32_t irq = irq_off();
+    int there = running && pad.ready;
+
+    if (of_timer_get_us() - pad.heard_at > PAD_OLD_US)
+        pad_let_go();
+    p->buttons = pad.buttons;
+    p->pressed = pad.pressed;
+    p->released = pad.released;
+    pad.pressed = pad.released = 0;
+    p->lx = pad.axis[0];
+    p->ly = pad.axis[1];
+    p->rx = pad.axis[2];
+    p->ry = pad.axis[3];
+    p->lt = pad.trigger[0];
+    p->rt = pad.trigger[1];
+    irq_restore(irq);
+    return there || p->released;
+}
+
+/* ---------------------------------------------------------- whose turn it is */
+
+static int start_send(void)
+{
+    packet_out_t *o = &out[out_tail % RING];
+
+    if (out_head == out_tail)
+        return 0;
+    command(SEND, CLP_CH_NET, CLP_NET_SENDTO, o->words, o->bytes, 0, 0, 64);
+    return 1;
+}
+
+static int start_request(uint32_t now)
+{
+    if (request.state == 1) {
+        request.wifi = 0;
+        command(REQUEST, CLP_CH_NET, request.opcode, request.words, request.bytes,
+                &request.answer, 1, 64);
+        return 1;
+    }
+    /* Joins the Wi-Fi, and joins it again if it went away. */
+    if (wifi_wanted && has_net && (!wifi_asked || now - wifi_at > (wifi_ip ? 5000000u : 250000u))) {
+        request.wifi = 1;
+        wifi_asked = 1;
+        wifi_words[0] = CLP_NET_STATUS_CONNECT_IF_NEEDED;
+        command(REQUEST, CLP_CH_NET, CLP_NET_STATUS, wifi_words, 4, wifi_words, 15, 256);
+        return 1;
+    }
+    return 0;
+}
+
+static int start_look(uint32_t now)
+{
+    for (int i = 0; i < OF_UDP_SOCKETS; i++) {
+        socket_t *s = &sockets[look_turn++ % OF_UDP_SOCKETS];
+
+        if (s->handle && s->asked && now - s->asked_at < ASKED_US && s->head - s->tail < RING &&
+            !(s->was_empty && now - s->empty_at < EMPTY_GAP_US)) {
+            looking = s;
+            look_words[0] = s->handle;
+            look_words[1] = OF_UDP_MAX;
+            command(LOOK, CLP_CH_NET, CLP_NET_RECVFROM, look_words, 8,
+                    s->in[s->head % RING].words, 2 + PACKET_WORDS, 8 + OF_UDP_MAX);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int start_pad(uint32_t now)
+{
+    if (!has_ble || (pad.waiting && (int32_t)(now - pad.due) < 0))
+        return 0;
+    pad.waiting = 0;
+    return pad_step(now);
+}
+
+static void next_command(void)
+{
+    uint32_t now = of_timer_get_us();
+    int pad_last = user == PAD, sent_last = user == SEND;
+
+    user = NOBODY;
+    if (!online) {
+        if (hello_tries ? hello_tries < 8 : now - lost_at >= RETRY_US) {
+            hello_tries++;
+            LINK_CTRL = LINK_CTRL_RESET;
+            LINK_CTRL = LINK_CTRL_ENABLE;
+            command(HELLO, CLP_CH_CONTROL, CLP_CTRL_HELLO, 0, 0, pad.rsp, 4, 64);
+        } else if (hello_tries) {
+            hello_tries = 0;
+            lost_at = now;
+        }
+        return;
+    }
+    /* The controller first, but never twice in a row while others wait: finding
+     * out about a new one takes many slow commands. */
+    if (!pad_last && start_pad(now))
+        return;
+    /* An app that sends more than fits still wants to hear something. */
+    if (sent_last && start_look(now))
+        return;
+    if (start_send() || start_request(now) || start_look(now))
+        return;
+    if (pad_last)
+        start_pad(now);
+}
+
+/* The response is complete, or the link failed. */
+static void done(int status)
+{
+    state = IDLE;
+    if (status < 0 && online) {
+        /* Both sides may disagree about where a command starts. */
+        online = 0;
+        losses++;
+        hello_tries = 0;
+        lost_at = of_timer_get_us();
+        if (status != ST_SILENT)
+            lost_at -= RETRY_US;                /* it is there, so ask right away */
+        out_tail = out_head;
+        wifi_ip = 0;
+        wifi_asked = 0;
+        pad_restart();
+    }
+    switch (user) {
+    case HELLO:
+        if (status == CLP_STATUS_OK && rsp_bytes >= 16) {
+            online = 1;
+            hello_tries = 0;
+            has_net = (pad.rsp[0] & CLP_CAP_NET) != 0;
+            has_ble = (pad.rsp[0] & CLP_CAP_BLE) != 0;
+            of_os_timer_hold();
+        } else if (status == ST_SILENT) {
+            hello_tries = 0;
+            lost_at = of_timer_get_us();
+        }
+        break;
+    case PAD:
+        pad.status = status;
+        rsp_bytes_pad = rsp_bytes;
+        break;
+    case SEND:
+        if (status >= 0)
+            out_tail++;         /* sent or refused: as with UDP, nobody is told */
+        break;
+    case REQUEST:
+        if (request.wifi) {
+            wifi_at = of_timer_get_us();
+            if (status == CLP_STATUS_OK && rsp_bytes >= CLP_NET_STATUS_RESPONSE_BYTES) {
+                wifi_error = wifi_words[14];
+                wifi_gateway = wifi_words[3];
+                wifi_ip = wifi_words[0] & CLP_NET_STATUS_FLAG_CONNECTED ? wifi_words[2] : 0;
+            }
+        } else {
+            request.status = status;
+            request.answer_bytes = rsp_bytes;
+            request.state = 2;
+        }
+        break;
+    case LOOK:
+        if (status == CLP_STATUS_OK && rsp_bytes > 8) {
+            looking->in[looking->head % RING].bytes = rsp_bytes;
+            looking->head++;
+            looking->was_empty = 0;
+        } else {
+            looking->was_empty = 1;
+            looking->empty_at = of_timer_get_us();
+        }
+        break;
+    case NOBODY:
+        break;
+    }
+    next_command();
+}
+
+static void link_isr(uint32_t word)
+{
+    if (running)
+        link_word(word);
+}
+
+void chislink_tick(void)
+{
+    uint32_t irq;
+
+    if (!running)
+        return;
+    irq = irq_off();
+    if (state == IDLE) {
+        next_command();
+    } else {
+        uint32_t late = of_timer_get_us() - word_at;
+
+        /* An answered word is not late, only its interrupt is. */
+        if (late > word_limit && (!(LINK_STATUS & LINK_STATUS_RX_READY) || late > word_limit * 2))
+            done(ST_SILENT);
+    }
+    irq_restore(irq);
+}
+
+void chislink_start(void)
+{
+    uint32_t irq;
+
+    if (!(LINK_STATUS & LINK_STATUS_GBA))
+        return;
+    irq = irq_off();
+    state = IDLE;
+    user = NOBODY;
+    online = 0;
+    hello_tries = 0;
+    lost_at = of_timer_get_us() - RETRY_US;
+    for (int i = 0; i < OF_UDP_SOCKETS; i++)
+        sockets[i].handle = 0;
+    out_tail = out_head;
+    request.state = 0;
+    wifi_wanted = 0;
+    wifi_ip = 0;
+    pad.ready = 0;
+    pad_restart();
+    running = 1;
+    of_irq_register_link_rx(link_isr);
+    irq_restore(irq);
+    chislink_tick();
+}
+
+int chislink_stop(void)
+{
+    uint32_t irq;
+
+    if (!running)
+        return 0;
+    irq = irq_off();
+    running = 0;
+    online = 0;
+    state = IDLE;
+    pad_let_go();
+    pad.ready = 0;
+    of_irq_register_link_rx(0);         /* its settings are the next user's business */
+    irq_restore(irq);
+    return 1;
+}
+
+/* ------------------------------------------------------------- for the apps */
+
+int chislink_wifi(int want, struct of_wifi_info *info)
+{
+    struct of_wifi_info i = { OF_WIFI_UNSUPPORTED, 0, 0, 0, 0, 0 };
+
+    if (running) {
+        if (want)
+            wifi_wanted = 1;
+        chislink_tick();
+        i.state = !online || !has_net ? OF_WIFI_NO_ADAPTER :
+                  wifi_ip ? OF_WIFI_ON : wifi_wanted ? OF_WIFI_JOINING : OF_WIFI_OFF;
+        i.ip = wifi_ip;
+        i.gateway = wifi_ip ? wifi_gateway : 0;
+        i.error = wifi_error;
+        i.losses = losses;
+        i.pad = pad.ready;
+    }
+    if (info)
+        *info = i;
+    return i.state;
+}
+
+/* Hands the request to the interrupts and waits.  Returns CLP_STATUS_* or
+ * ST_*. */
+static int ask(uint8_t opcode, uint32_t bytes)
+{
+    uint32_t t0 = of_timer_get_us();
+
+    request.opcode = opcode;
+    request.bytes = bytes;
+    __asm__ volatile("" ::: "memory");
+    request.state = 1;
+    while (request.state != 2) {
+        chislink_tick();
+        /* Not before the command ends: its words are still in use. */
+        if (of_timer_get_us() - t0 > 5000000u && (user != REQUEST || request.wifi || state == IDLE)) {
+            uint32_t irq = irq_off();
+            int waits = request.state == 1 && user != REQUEST;
+
+            if (waits)
+                request.state = 0;
+            irq_restore(irq);
+            if (waits)
+                return ST_LOST;
+        }
+    }
+    request.state = 0;
+    return request.status;
+}
+
+static socket_t *socket_of(int sock)
+{
+    return running && sock >= 1 && sock <= OF_UDP_SOCKETS && sockets[sock - 1].handle ?
+           &sockets[sock - 1] : 0;
+}
+
+int chislink_udp_open(uint16_t port)
+{
+    if (!running || !wifi_ip)
+        return -1;
+    for (int i = 0; i < OF_UDP_SOCKETS; i++) {
+        socket_t *s = &sockets[i];
+
+        if (s->handle)
+            continue;
+        request.words[0] = 1;                   /* UDP */
+        request.words[1] = 0;
+        request.words[2] = port;
+        if (ask(port ? CLP_NET_BIND : CLP_NET_OPEN, 12) != CLP_STATUS_OK ||
+            request.answer_bytes < 4 || !request.answer)
+            return -1;
+        s->head = s->tail = 0;
+        s->asked = s->was_empty = 0;
+        __asm__ volatile("" ::: "memory");
+        s->handle = request.answer;
+        return i + 1;
+    }
+    return -1;
+}
+
+void chislink_udp_close(int sock)
+{
+    socket_t *s = socket_of(sock);
+    uint32_t t0 = of_timer_get_us();
+
+    if (!s)
+        return;
+    /* The last packets say goodbye. */
+    while (out_head != out_tail && of_timer_get_us() - t0 < 1000000u)
+        chislink_tick();
+    request.words[0] = s->handle;
+    s->handle = 0;
+    if (online)
+        ask(CLP_NET_CLOSE, 4);
+}
+
+int chislink_udp_send(int sock, uint32_t ip, uint16_t port, const void *data, uint32_t len)
+{
+    socket_t *s = socket_of(sock);
+    packet_out_t *o = &out[out_head % RING];
+
+    if (!s || !len || len > OF_UDP_MAX)
+        return -1;
+    if (!online || out_head - out_tail == RING)
+        return 0;
+    o->bytes = 12 + len;
+    o->words[0] = s->handle;
+    o->words[1] = ip;
+    o->words[2] = port;
+    o->words[2 + (len + 3) / 4] = 0;            /* the rest of the last word */
+    __builtin_memcpy(o->words + 3, data, len);
+    __asm__ volatile("" ::: "memory");
+    out_head++;
+    s->was_empty = 0;                           /* an answer may follow soon */
+    chislink_tick();
+    return (int)len;
+}
+
+int chislink_udp_recv(int sock, uint32_t *ip, uint16_t *port, void *data, uint32_t size)
+{
+    socket_t *s = socket_of(sock);
+    packet_in_t *in;
+    uint32_t len;
+
+    if (!s)
+        return -1;
+    s->asked_at = of_timer_get_us();
+    s->asked = 1;
+    if (s->head == s->tail) {
+        chislink_tick();
+        return 0;
+    }
+    in = &s->in[s->tail % RING];
+    len = in->bytes - 8;
+    if (len > size)
+        len = size;
+    if (ip)
+        *ip = in->words[0];
+    if (port)
+        *port = (uint16_t)in->words[1];
+    __builtin_memcpy(data, in->words + 2, len);
+    __asm__ volatile("" ::: "memory");
+    s->tail++;
+    return (int)len;
+}
+
+int chislink_resolve(const char *name, uint32_t *ip)
+{
+    char *to = (char *)(request.words + 1);
+    uint32_t n = 0;
+
+    if (!running || !wifi_ip || !name || !name[0])
+        return -1;
+    for (; name[n]; n++) {
+        if (n == sizeof(request.words) - 5)
+            return -1;
+        to[n] = name[n];
+    }
+    do
+        to[n++] = 0;
+    while (n & 3);
+    request.words[0] = 0;
+    if (ask(CLP_NET_RESOLVE, 4 + n) != CLP_STATUS_OK || request.answer_bytes < 4 || !request.answer)
+        return -1;
+    *ip = request.answer;
+    return 0;
+}

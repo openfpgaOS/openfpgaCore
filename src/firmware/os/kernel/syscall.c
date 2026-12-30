@@ -12,6 +12,7 @@
 #include "syscall.h"
 #include "irq.h"
 #include "../hal/hal.h"
+#include "../hal/chislink.h"
 #include "../os_string.h"
 #include "of_version.h"
 #include "iso9660_vfs.h"
@@ -55,17 +56,22 @@ static void (*sigalrm_handler)(int) = NULL;
 void (*timer_callback_ptr)(void) = NULL;  /* non-static: accessed by services_table.c */
 
 /* ---- Shared 100 MHz machine-timer policy --------------------------------
- * On a SW-audio-mixer build (of_mixer_use_sw, e.g. OS30 Pocket) the DAC FIFO
- * is fed ONLY by sw_mixer_pump() running inside timer_isr_callback, so the OS
- * must keep the machine timer firing at OS_TIMER_HZ (1 kHz) for the whole
- * session — independent of whatever rate, or none, an app requests.  An app's
- * requested callback / itimer rate is then recreated by dividing the 1 kHz
- * tick in software (timer_cb_div / sigalrm_div).  On a HW-mixer build both
- * dividers stay 1 and the HW timer takes the app's rate directly and is
- * disabled on clear (legacy behaviour, unchanged). */
+ * The OS itself needs the machine timer at OS_TIMER_HZ (1 kHz) for the whole
+ * session in two cases: on a SW-audio-mixer build (of_mixer_use_sw) the DAC
+ * FIFO is fed ONLY by sw_mixer_pump() running inside timer_isr_callback, and
+ * with a ChisLink on the link port (of_os_timer_hold) its driver needs it.
+ * The timer is then pinned: it never stops, whatever an app requests, and an
+ * app's callback / itimer rate is recreated from the tick by adding up
+ * (timer_cb_acc / sigalrm_acc), exact on average.  An app callback faster than
+ * 1 kHz makes the tick that fast.  Otherwise the HW timer takes the app's rate
+ * directly and is disabled on clear (legacy behaviour, unchanged). */
 #define OS_TIMER_HZ  1000u
-static uint32_t timer_cb_div = 1u, timer_cb_cnt = 0u;  /* divides timer_callback_ptr */
-static uint32_t sigalrm_div  = 1u, sigalrm_cnt  = 0u;  /* divides SIGALRM */
+static uint8_t  timer_held;                 /* of_os_timer_hold */
+static uint32_t timer_cb_hz, timer_cb_acc;
+static uint32_t sigalrm_cycles, sigalrm_acc;    /* 0: off */
+static uint32_t timer_tick_hz = OS_TIMER_HZ;    /* while pinned */
+
+#define TIMER_PINNED() (of_mixer_use_sw || timer_held)
 
 static inline uint32_t sys_irq_save_local(void)
 {
@@ -86,39 +92,42 @@ static inline void sys_irq_restore_local(uint32_t prev)
  * is present (of_mixer_use_sw==0), so the call is cheap on every build. */
 void sw_mixer_pump(void);
 
+/* Interrupts off.  Runs the pinned timer at the rate that is needed now. */
+static void timer_pin(void) {
+    timer_tick_hz = timer_callback_ptr && timer_cb_hz > OS_TIMER_HZ
+                  ? timer_cb_hz : OS_TIMER_HZ;
+    TIMER_PERIOD = CPU_FREQ_HZ / timer_tick_hz;
+    TIMER_CTRL = TIMER_CTRL_ENABLE;
+}
+
 /* Program the native timer callback (OF_TIMER / MIDI service path).
  *   cb==NULL      -> clear the callback
  *   self_divide!=0-> the consumer divides the tick itself (e.g. of_midi_pump
  *                    accumulates elapsed ms), so feed it the raw HW tick.
- * When of_mixer_use_sw the HW timer is pinned ON at 1 kHz (never disabled,
- * never slower) so the DAC pump keeps running; the app callback rate is
- * recreated by timer_cb_div.  Otherwise the HW timer takes the app rate
- * directly and is disabled on clear (legacy HW-mixer behaviour). */
+ * See the timer policy above for what happens while the timer is pinned. */
 void of_os_timer_set_callback(void (*cb)(void), uint32_t app_hz, int self_divide) {
     uint32_t irq = sys_irq_save_local();
-    if (cb) {
-        timer_callback_ptr = cb;
-        if (of_mixer_use_sw) {
-            TIMER_PERIOD = CPU_FREQ_HZ / OS_TIMER_HZ;
-            timer_cb_div = (self_divide || app_hz == 0u || app_hz >= OS_TIMER_HZ)
-                         ? 1u : (OS_TIMER_HZ / app_hz);
-        } else {
-            TIMER_PERIOD = CPU_FREQ_HZ / (app_hz ? app_hz : OS_TIMER_HZ);
-            timer_cb_div = 1u;
-        }
-        timer_cb_cnt = 0u;
+    timer_callback_ptr = cb;
+    timer_cb_hz = (self_divide || !app_hz) ? OS_TIMER_HZ : app_hz;
+    timer_cb_acc = 0u;
+    if (TIMER_PINNED()) {
+        timer_pin();
+    } else if (cb) {
+        TIMER_PERIOD = CPU_FREQ_HZ / (app_hz ? app_hz : OS_TIMER_HZ);
         TIMER_CTRL = TIMER_CTRL_ENABLE;
     } else {
-        timer_callback_ptr = NULL;
-        timer_cb_div = 1u;
-        timer_cb_cnt = 0u;
-        if (of_mixer_use_sw) {
-            /* Keep the SW DAC pump alive — only the app callback is cleared. */
-            TIMER_PERIOD = CPU_FREQ_HZ / OS_TIMER_HZ;
-            TIMER_CTRL = TIMER_CTRL_ENABLE;
-        } else {
-            TIMER_CTRL = 0;
-        }
+        TIMER_CTRL = 0;
+    }
+    sys_irq_restore_local(irq);
+}
+
+/* From now on the OS needs the tick.  Safe in an interrupt, and at any time:
+ * what an app has set up goes on at its rate. */
+void of_os_timer_hold(void) {
+    uint32_t irq = sys_irq_save_local();
+    if (!TIMER_PINNED()) {
+        timer_held = 1;
+        timer_pin();
     }
     sys_irq_restore_local(irq);
 }
@@ -130,9 +139,20 @@ void of_os_timer_boot_arm(void) {
     if (!of_mixer_use_sw)
         return;
     uint32_t irq = sys_irq_save_local();
-    TIMER_PERIOD = CPU_FREQ_HZ / OS_TIMER_HZ;
-    TIMER_CTRL = TIMER_CTRL_ENABLE;
+    timer_pin();
     sys_irq_restore_local(irq);
+}
+
+/* Is it the turn of something that wants to run each `interval`, when a tick of
+ * `tick` has passed?  Same unit for both. */
+static inline int timer_turn(uint32_t *acc, uint32_t tick, uint32_t interval) {
+    *acc += tick;
+    if (*acc < interval)
+        return 0;
+    *acc -= interval;
+    if (*acc >= interval)       /* faster than the tick: once per tick */
+        *acc = 0;
+    return 1;
 }
 
 /* Called from irq_handler() on machine timer interrupt */
@@ -156,17 +176,17 @@ void timer_isr_callback(void) {
     /* Async file-I/O watchdog + deferred bounce-copy pump (hal/file.h).
      * Two-branch no-op when no async transfer is pending. */
     of_file_async_tick();
-    /* App native callback, divided down from the 1 kHz tick when the SW mixer
-     * owns the timer (timer_cb_div==1 on HW-mixer builds => fires every tick,
-     * identical to the legacy path). */
-    if (timer_callback_ptr && ++timer_cb_cnt >= timer_cb_div) {
-        timer_cb_cnt = 0u;
+    chislink_tick();
+    /* App native callback and SIGALRM: at their own rates from the pinned
+     * tick, else on every tick. */
+    int pinned = TIMER_PINNED();
+    if (timer_callback_ptr &&
+        (!pinned || timer_turn(&timer_cb_acc, timer_cb_hz, timer_tick_hz)))
         timer_callback_ptr();
-    }
-    if (sigalrm_handler && ++sigalrm_cnt >= sigalrm_div) {
-        sigalrm_cnt = 0u;
+    if (sigalrm_handler &&
+        (!pinned || (sigalrm_cycles &&
+                     timer_turn(&sigalrm_acc, CPU_FREQ_HZ / timer_tick_hz, sigalrm_cycles))))
         sigalrm_handler(SIGALRM);
-    }
 }
 
 /* ======================================================================
@@ -2850,31 +2870,18 @@ static long linux_dispatch(long n, long a0, long a1, long a2,
                 cycles = (uint64_t)sec * CPU_FREQ_HZ
                        + (uint64_t)usec * (CPU_FREQ_HZ / 1000000);
             }
-            if (cycles == 0) {
-                sigalrm_div = 1u;
-                sigalrm_cnt = 0u;
-                if (of_mixer_use_sw) {
-                    /* Keep the SW DAC pump tick alive; just stop SIGALRM. */
-                    TIMER_PERIOD = CPU_FREQ_HZ / OS_TIMER_HZ;
-                    TIMER_CTRL = TIMER_CTRL_ENABLE;
-                } else {
-                    TIMER_CTRL = 0;  /* disarm */
-                }
-            } else if (of_mixer_use_sw) {
-                /* Pin the HW timer at 1 kHz for the DAC pump and divide that
-                 * tick down to the requested SIGALRM interval (ceil). */
-                uint64_t hw  = CPU_FREQ_HZ / OS_TIMER_HZ;       /* cycles / 1 ms */
-                uint32_t div = (uint32_t)((cycles + hw - 1) / hw);
-                sigalrm_div = div ? div : 1u;
-                sigalrm_cnt = 0u;
-                TIMER_PERIOD = (uint32_t)hw;
-                TIMER_CTRL = TIMER_CTRL_ENABLE;
+            uint32_t irq = sys_irq_save_local();
+            sigalrm_cycles = (uint32_t)(cycles > 0x7FFFFFFF ? 0x7FFFFFFF : cycles);
+            sigalrm_acc = 0u;
+            if (TIMER_PINNED()) {
+                timer_pin();
+            } else if (cycles == 0) {
+                TIMER_CTRL = 0;  /* disarm */
             } else {
-                sigalrm_div = 1u;
-                sigalrm_cnt = 0u;
                 TIMER_PERIOD = (uint32_t)(cycles > 0xFFFFFFFF ? 0xFFFFFFFF : cycles);
                 TIMER_CTRL = TIMER_CTRL_ENABLE;
             }
+            sys_irq_restore_local(irq);
         }
         return 0;
     }

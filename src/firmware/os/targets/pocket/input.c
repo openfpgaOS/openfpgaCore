@@ -20,6 +20,7 @@
 #include "timer.h"
 #include "analogizer.h"
 #include "hid_mouse.h"
+#include "chislink.h"
 
 /* Global state accessible via inline functions in input.h */
 of_input_state_t of_input_states[INPUT_MAX_PLAYERS];
@@ -267,6 +268,7 @@ void of_input_irq_service(void) {
 
 void of_input_vblank_service(void) {
     ps2_poll();
+    chislink_tick();
     if (snac_is_active())
         snac_poll_if_due(SNAC_INPUT_POLL_INTERVAL_US);
 }
@@ -276,6 +278,19 @@ static void fill_state_edges(int player, uint32_t keys, int16_t lx, int16_t ly,
                              int16_t rx, int16_t ry, uint32_t trig,
                              uint32_t extra_pressed,
                              uint32_t extra_released) {
+    /* A Bluetooth controller works along with what player 1 has already. */
+    chislink_pad_t bt;
+    if (player == 0 && chislink_pad_read(&bt)) {
+        keys |= bt.buttons;
+        extra_pressed |= bt.pressed;
+        extra_released |= bt.released & ~keys;
+        if (apply_deadzone(bt.lx)) lx = bt.lx;
+        if (apply_deadzone(bt.ly)) ly = bt.ly;
+        if (apply_deadzone(bt.rx)) rx = bt.rx;
+        if (apply_deadzone(bt.ry)) ry = bt.ry;
+        if (bt.lt > (trig & 0xFFFFu)) trig = (trig & 0xFFFF0000u) | bt.lt;
+        if (bt.rt > (trig >> 16))     trig = (trig & 0xFFFFu) | (uint32_t)bt.rt << 16;
+    }
     keys &= 0xFFFFu;
     of_input_states[player].buttons_pressed  =
         (keys & ~prev_buttons[player]) | (extra_pressed & 0xFFFFu);

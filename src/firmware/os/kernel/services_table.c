@@ -26,6 +26,7 @@
 #include "../hal/hal.h"
 #include "../hal/regs.h"
 #include "../hal/file.h"
+#include "../hal/chislink.h"
 
 /* ======================================================================
  * Wrappers for SDK/HAL signature mismatches
@@ -102,6 +103,7 @@ static void svc_video_set_vsync_callback(void (*cb)(void)) {
 
 /* The data slot interrupt changes the same mask register. */
 static void svc_link_set_callback(void (*cb)(uint32_t word)) {
+    chislink_stop();
     uint32_t irq = svc_irq_save_local();
     of_irq_register_link_rx(cb);
     svc_irq_restore_local(irq);
@@ -293,6 +295,14 @@ void services_table_init(void) {
     svc->mixer_publish_immutable_pcm = of_mixer_publish_immutable_pcm;
 
     svc->link_set_callback = svc_link_set_callback;
+
+    /* ChisLink */
+    svc->wifi      = chislink_wifi;
+    svc->udp_open  = chislink_udp_open;
+    svc->udp_close = chislink_udp_close;
+    svc->udp_send  = chislink_udp_send;
+    svc->udp_recv  = chislink_udp_recv;
+    svc->resolve   = chislink_resolve;
 }
 
 void services_table_set_smp_bank(const void *base, uint32_t size) {

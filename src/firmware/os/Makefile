@@ -133,6 +133,7 @@ HAL_SRCS = $(HAL_DIR)/hal.c \
            $(HAL_DIR)/sw_mixer.c \
            $(HAL_DIR)/net.c \
            $(HAL_DIR)/link.c \
+           $(HAL_DIR)/chislink.c \
            $(HAL_DIR)/codec.c \
            $(HAL_DIR)/lzw.c \
            $(HAL_DIR)/disk.c \
@@ -231,6 +232,11 @@ $(OBJS): | $(BLD)/.ccid
 
 # RAM size for MIF generation
 RAM_WORDS = 8192
+
+# Not with the others: the compiler sorts what it optimises together into parts
+# by size, and the code of the boot ROM that comes from C files of the OS moved
+# when this driver was among them.  A new ROM image would need new cores.
+$(BLD)/hal/chislink.o: OS_CFLAGS += -fno-lto
 
 # Default target (contract-check first: a plain `make` here must not
 # produce an os.bin that bypassed the fw/os contract tripwire)

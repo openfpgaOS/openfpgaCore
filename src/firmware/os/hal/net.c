@@ -17,6 +17,7 @@
 
 #include "net.h"
 #include "link.h"
+#include "chislink.h"
 #include "regs.h"
 #include "of_syscall_numbers.h"
 
@@ -26,8 +27,16 @@ static int net_state = OF_NET_DISCONNECTED;
 static uint8_t rx_buf[NET_RX_BUF_SIZE];
 static uint32_t rx_head;  /* bytes available in rx_buf */
 
+/* The app wants a cable to another console, so it is not a ChisLink. */
+static void net_take_link(void)
+{
+    if (chislink_stop())
+        of_link_init(LINK_MODE_SLAVE);
+}
+
 int of_net_host_start(void)
 {
+    net_take_link();
     net_state = OF_NET_HOSTING;
     rx_head = 0;
     return 0;
@@ -35,6 +44,7 @@ int of_net_host_start(void)
 
 int of_net_join(void)
 {
+    net_take_link();
     net_state = OF_NET_JOINED;
     rx_head = 0;
     return 0;

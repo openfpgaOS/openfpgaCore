@@ -446,11 +446,17 @@ void of_term_enable_uart_mirror(void) { uart_mirror_on = 1; }
  * so log lines printed just before a crash are not lost. */
 #define UART_RING_SIZE 1024u            /* power of two (index masks) */
 /* .rompin.data: of_term_uart_flush runs from the boot ROM, and the ROM may
- * hold addresses only of the pinned block at the start of os.bin (os.ld). */
-#define UART_RING_PIN __attribute__((section(".rompin.data.uart_ring")))
-static uint8_t uart_ring[UART_RING_SIZE] UART_RING_PIN = {0};
-static volatile uint32_t uart_ring_head UART_RING_PIN = 0;     /* producer write index */
-static volatile uint32_t uart_ring_tail UART_RING_PIN = 0;     /* consumer read index  */
+ * hold addresses only of the pinned block at the start of os.bin (os.ld).
+ * One struct: the compiler orders single variables as it likes, and the order
+ * is in the ROM's code. */
+static struct {
+    volatile uint32_t head;                 /* producer write index */
+    volatile uint32_t tail;                 /* consumer read index  */
+    uint8_t ring[UART_RING_SIZE];
+} uart __attribute__((section(".rompin.data.uart_ring"))) = {0};
+#define uart_ring_head uart.head
+#define uart_ring_tail uart.tail
+#define uart_ring      uart.ring
 
 /* Local IRQ mask helpers (mirror kernel/syscall.c): the ring's consumer
  * side runs in the timer ISR, so producer-side dequeue/push sections
