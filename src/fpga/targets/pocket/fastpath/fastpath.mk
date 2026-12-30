@@ -301,3 +301,19 @@ DEFS += INCLUDE_TEX_BILINEAR INCLUDE_OUT_DITHER
 CPU_TIMING_PATCH   := $(VEXII_DIR)/../os30-bilinear-timing.patch
 TIMING_CPU_OUT_SHA := $(BILINEAR_CPU_OUT_os30)
 endif
+# GBA-style link port, for a ChisLink: LINK_GBA=1 in addition to the options of the release images of os25 and os30, own image
+# and own seed. A trial: no program uses it yet, and HW_FEATURES does not announce it.
+#   make build VARIANT=os25 OS25_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_160=1 LINK_GBA=1
+#   make build VARIANT=os30 OS30_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_158=1 GPU_FLOW=1 BLEND_FLOW=1 ANALOGIZER_VGA=1 \
+#     DOCK_INPUT=1 ANALOGIZER_PS2=1 TEX_BILINEAR=1 LINK_GBA=1
+# Test: make link-gba in src/fpga/test.
+ifeq ($(LINK_GBA),1)
+ifeq ($(filter os25-160- os30-158-1,$(VARIANT)-$(SDRAM_FAST)-$(TEX_BILINEAR)),)
+$(error LINK_GBA=1 is made for os25 with SDRAM_160=1 and for os30 with TEX_BILINEAR=1)
+endif
+JOB         := $(JOB)-link
+BITSTREAM   := $(VARIANT)l
+SEED_FILE   := seeds/$(JOB).seed
+PROFILE_QSF += fastpath/link-gba.qsf
+DEFS += INCLUDE_LINK_GBA
+endif

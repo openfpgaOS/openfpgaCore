@@ -3659,6 +3659,27 @@ link_lite #(
     .link_sd_oe(link_sd_oe),
     .irq(link_irq)
 );
+`elsif INCLUDE_LINK_GBA
+// 32-bit words clocked by the peer, as on a GBA (LINK_GBA=1): SO, SI and SCK.
+// HW_FEATURES does not announce it; software finds it by STATUS bit 8.
+link_gba link0 (
+    .clk(clk_cpu),
+    .reset_n(reset_n_cpu_media),
+    .reg_wr(link_reg_wr),
+    .reg_rd(link_reg_rd),
+    .reg_addr(link_reg_addr),
+    .reg_wdata(link_reg_wdata),
+    .reg_rdata(link_reg_rdata),
+    .link_si_i(link_si_i),
+    .link_sck_i(link_sck_i),
+    .link_so_o(link_so_out),
+    .link_so_oe(link_so_oe),
+    .irq(link_irq)
+);
+assign link_sck_out = 1'b0;
+assign link_sck_oe = 1'b0;
+assign link_sd_out = 1'b0;
+assign link_sd_oe = 1'b0;
 `else
 assign link_reg_rdata = 32'b0;
 assign link_irq = 1'b0;

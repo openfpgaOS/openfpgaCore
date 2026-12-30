@@ -1001,6 +1001,11 @@ psx-pad: $(PSX_PAD_SRCS) tb_psx_pad_main.cpp
 	$(VERILATOR) $(VERILATOR_FLAGS_NOTRACE) --top-module tb_psx_pad --Mdir obj_dir_psx_pad $(PSX_PAD_SRCS) tb_psx_pad_main.cpp
 	./obj_dir_psx_pad/Vtb_psx_pad
 
+.PHONY: link-gba
+link-gba: tb_link_gba.v $(COMMON_DIR)/link_gba.v
+	$(VERILATOR) --binary --timing -Wno-fatal -Wno-WIDTHTRUNC --top-module tb_link_gba --Mdir obj_dir_link_gba tb_link_gba.v $(COMMON_DIR)/link_gba.v
+	./obj_dir_link_gba/Vtb_link_gba
+
 # --- GPU ---
 # Single GPU build. Triangles + perspective spans + pipelined fragment
 # processor are all unconditional in the hardware.

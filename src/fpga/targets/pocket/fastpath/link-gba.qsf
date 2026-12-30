@@ -1,0 +1,2 @@
+# The GBA-style link port of LINK_GBA=1 (os25 and os30).
+set_global_assignment -name VERILOG_FILE ../../common/link_gba.v
