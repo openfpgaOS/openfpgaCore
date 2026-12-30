@@ -94,6 +94,8 @@ LDFLAGS = -march=$(ARCH) -mabi=$(ABI)
 LDFLAGS += -T os.ld -nostdlib -nostartfiles
 LDFLAGS += -Wl,--gc-sections -Wl,--no-warn-rwx-segments
 LDFLAGS += -Wl,-Map=$(FW_TARGET).map
+# Keep the relocations in the ELF for tools/rom_pin_check.py (the binaries do not change).
+LDFLAGS += -Wl,--emit-relocs
 LDFLAGS += $(LTO_FLAGS)
 
 # Libraries
@@ -125,6 +127,7 @@ BOOT_SRCS_S = $(BOOT_DIR)/start.S
 # identical source.  No MIXER= flag is required.
 HAL_SRCS = $(HAL_DIR)/hal.c \
            $(HAL_DIR)/platform.c \
+           $(HAL_DIR)/fast_copy.c \
            $(HAL_DIR)/cache.c \
            $(HAL_DIR)/mixer.c \
            $(HAL_DIR)/sw_mixer.c \
@@ -145,7 +148,7 @@ CFLAGS    += -DOF_MIXER_FORCE_SW
 OS_CFLAGS += -DOF_MIXER_FORCE_SW
 endif
 
-HAL_SRCS_S = $(HAL_DIR)/fast_mem.S
+HAL_SRCS_S = $(HAL_DIR)/fast_mem.S $(HAL_DIR)/os_vec.S
 
 # Source files - HAL (target-specific)
 TARGET_SRCS = $(TARGET_DIR)/video.c \
@@ -186,6 +189,7 @@ KERNEL_SRCS = $(KERNEL_DIR)/main.c \
               $(KERNEL_DIR)/of_malloc.c \
               $(KERNEL_DIR)/irq.c \
               $(KERNEL_DIR)/bank_preload.c \
+              $(KERNEL_DIR)/rom_stable_probe.c \
               $(ISO9660_DIR)/lib9660.c \
               $(ISO9660_DIR)/iso9660_vfs.c
 
@@ -279,6 +283,10 @@ $(FW_TARGET).mif: $(FW_TARGET).elf
 	fi
 	@echo "END;" >> $@
 	@echo "Generated $@ with $$(hexdump -v -e '1/4 "%08X\n"' $(BLD)/boot.bin | wc -l) words of BRAM image"
+ifeq ($(TARGET),pocket)
+	@python3 ../../../tools/rom_pin_check.py $<
+	@python3 ../../../tools/boot_link_id.py patch $@ $$(python3 ../../../tools/boot_link_id.py id $(BLD)/boot.bin)
+endif
 
 # OS binary (loaded by bootloader via deferload).  Includes the
 # split-memory sections: .text stays in CRAM0, .osdata_rodata and
@@ -296,7 +304,12 @@ os.bin: contract-check $(BLD)/os.bin
 contract-check:
 	@bash ../../../tools/contract-check.sh
 
-$(BLD)/os.bin: $(FW_TARGET).elf
+# Link id: os.bin and the boot ROM image are one link and hold each other's
+# addresses.  The CRC32 of the ROM image (bld/<target>/boot.bin, made by the
+# .mif rule) goes into both; the boot ROM refuses an os.bin with another id.
+LINK_ID_ARG = $(if $(filter pocket,$(TARGET)),$$(python3 ../../../tools/boot_link_id.py id $(BLD)/boot.bin))
+
+$(BLD)/os.bin: $(FW_TARGET).elf $(FW_TARGET).mif
 	@mkdir -p $(BLD)
 	$(OBJCOPY) -O binary \
 		--only-section=.text \
@@ -306,7 +319,7 @@ $(BLD)/os.bin: $(FW_TARGET).elf
 		$$($(NM) $< | awk '$$3=="os_main"        {print $$1}') \
 		$$($(NM) $< | awk '$$3=="__os_bss_start" {print $$1}') \
 		$$($(NM) $< | awk '$$3=="__os_bss_end"   {print $$1}') \
-		$(BOOT_ABI)
+		$(BOOT_ABI) $(LINK_ID_ARG)
 	@echo "Generated $@ ($$(wc -c < $@) bytes)"
 
 # Disassembly
@@ -344,6 +357,11 @@ $(BLD)/$(TARGET_DIR)/%.o: $(TARGET_DIR)/%.c
 # syscall.c without LTO — LTO strips functions called only via
 # runtime-determined if-chains from the assembly trap handler.
 $(BLD)/$(KERNEL_DIR)/syscall.o: $(KERNEL_DIR)/syscall.c
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -flto -flto=%,$(OS_CFLAGS)) -c -o $@ $<
+
+# fast_copy.c without LTO — memcpy_unaligned is reached only from fast_mem.S.
+$(BLD)/$(HAL_DIR)/fast_copy.o: $(HAL_DIR)/fast_copy.c
 	@mkdir -p $(dir $@)
 	$(CC) $(filter-out -flto -flto=%,$(OS_CFLAGS)) -c -o $@ $<
 
@@ -396,7 +414,19 @@ mem: $(FW_TARGET).elf
 # tools/check_api_portability.sh for what it verifies. Catches
 # regressions in the API contract that would prevent a single SDK
 # app .elf from running on multiple targets.
+# The boot ROM image must not change when only the OS changes, or an os.bin
+# update would need new core images.  Build the OS twice into scratch
+# folders, the second time with extra code and data (kernel/rom_stable_probe.c),
+# and compare the ROM images.
+check-rom-stable:
+	@rm -rf bld/romcheck-a bld/romcheck-b
+	@$(MAKE) --no-print-directory TARGET=$(TARGET) BLD=bld/romcheck-a all > /dev/null
+	@$(MAKE) --no-print-directory TARGET=$(TARGET) BLD=bld/romcheck-b EXTRA_CFLAGS=-DROM_STABLE_PROBE all > /dev/null
+	@if cmp -s bld/romcheck-a/os.bin bld/romcheck-b/os.bin; then echo "check-rom-stable: the probe did not change os.bin"; exit 1; fi
+	@cmp bld/romcheck-a/boot.bin bld/romcheck-b/boot.bin && echo "check-rom-stable: PASS, boot ROM image is the same for both OS builds"
+	@rm -rf bld/romcheck-a bld/romcheck-b
+
 check-api:
 	@bash ../../../tools/check_api_portability.sh
 
-.PHONY: all clean rebuild install mem check-api
+.PHONY: all clean rebuild install mem check-api check-rom-stable

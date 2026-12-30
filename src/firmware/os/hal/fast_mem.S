@@ -14,11 +14,13 @@
  *   - Zicbom: cbo.clean/flush/inval
  *
  * Strategy:
- *   memset:          plain 16-word unrolled stores (store buffer
- *                    handles write-allocate pipelining)
+ *   memset:          bytes up to a word boundary, then plain 16-word
+ *                    unrolled stores (store buffer handles
+ *                    write-allocate pipelining)
  *   memcpy:          cbo.inval on dest (drop dirty, no writeback),
  *                    then load src + store dest (write-allocate is
  *                    cheap when we're writing the full line)
+ *                    Unaligned pointers: hal/fast_copy.c
  *   memmove fwd:     same as memcpy
  *   memmove bwd:     word-aligned backward copy
  */
@@ -47,7 +49,7 @@ memcpy:
     /* Check word alignment of both src and dest */
     or      t1, a0, a1
     andi    t1, t1, 3
-    bnez    t1, .Lcpy_byte
+    bnez    t1, .Lcpy_unaligned
 
     /* Need >= 64 bytes for 64B path */
     li      t1, 64
@@ -169,6 +171,15 @@ memcpy:
     addi    a2, a2, -4
     bgeu    a2, t1, .Lcpy_4_loop
 
+    /* Unaligned pointers.  Short copies go bytewise.  Longer ones go to
+     * memcpy_unaligned (hal/fast_copy.c), which aligns dest and comes back
+     * here for the word paths when src is then aligned too, or else builds
+     * each word from two source words.  It returns the original dest. */
+.Lcpy_unaligned:
+    li      t1, 16
+    bltu    a2, t1, .Lcpy_byte
+    tail    os_vec_memcpy_unaligned
+
     /* Byte fallback */
 .Lcpy_byte:
     beqz    a2, .Lcpy_done
@@ -202,10 +213,18 @@ memset:
     slli    t1, a1, 16
     or      a1, a1, t1
 
-    /* Check word alignment */
+    /* Bytewise up to the first word boundary (at most 3 bytes) */
     andi    t1, a0, 3
-    bnez    t1, .Lset_byte
+    beqz    t1, .Lset_aligned
+.Lset_head:
+    sb      a1, 0(a0)
+    addi    a0, a0, 1
+    addi    a2, a2, -1
+    beqz    a2, .Lset_done
+    andi    t1, a0, 3
+    bnez    t1, .Lset_head
 
+.Lset_aligned:
     li      t1, 64
     bltu    a2, t1, .Lset_32
 .Lset_64:

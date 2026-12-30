@@ -33,5 +33,8 @@ extracted.inc: $(SYSCALL_C) extract.sh
 test_mmap: test_mmap.c extracted.inc
 	$(CC) $(CFLAGS) -o $@ test_mmap.c
 
+replay: replay.c extracted.inc
+	$(CC) $(CFLAGS) -o $@ replay.c
+
 clean:
-	rm -f test_mmap extracted.inc extracted.inc.part1 extracted.inc.part2
+	rm -f test_mmap replay extracted.inc extracted.inc.part1 extracted.inc.part2

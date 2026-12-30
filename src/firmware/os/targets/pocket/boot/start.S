@@ -222,7 +222,7 @@ _irq_handler:
     /* Machine external interrupt (mcause = 0x8000000B)
      * No need to advance mepc — mret returns to interrupted insn */
     mv a0, sp
-    la t0, irq_handler
+    la t0, os_vec_irq        /* fixed slot in os.bin, see hal/os_vec.S */
     jalr ra, t0
     j _trap_restore
 
@@ -279,7 +279,7 @@ _ecall_handler:
     mv s2, sp
     lui sp, %hi(_runtime_stack_top)
     addi sp, sp, %lo(_runtime_stack_top)
-    la t0, syscall_dispatch
+    la t0, os_vec_ecall      /* fixed slot in os.bin, see hal/os_vec.S */
     jalr ra, t0
     mv sp, s2
     /* sbiret returned in a0/a1: a0 = error/value, a1 = SBI value */

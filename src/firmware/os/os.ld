@@ -96,6 +96,17 @@ SECTIONS {
         . = ALIGN(16);
         __osdata_lma        = LOADADDR(.osdata);
         __osdata_vma        = .;
+        /* Pinned block: the only part of the OS image the boot ROM may hold
+         * addresses of (hal/os_vec.S).  Its size depends on nothing but the
+         * few objects placed here, so an OS change elsewhere moves none of
+         * it, the ROM image stays the same and the core images stay valid.
+         * tools/rom_pin_check.py fails the build on any other ROM->OS address. */
+        __rompin_start      = .;
+        KEEP(*(.rompin.vec))
+        KEEP(*(.rompin.rodata*))
+        KEEP(*(.rompin.data*))
+        . = ALIGN(64);
+        __rompin_end        = .;
         __text_start        = .;
         KEEP(*(.text*))
         KEEP(*(.app_fasttext*))

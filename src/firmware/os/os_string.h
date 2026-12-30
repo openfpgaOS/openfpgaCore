@@ -5,8 +5,8 @@
 //------------------------------------------------------------------------------
 
 /*
- * openfpgaOS Minimal string functions
- * Used when musl libc is not available
+ * openfpgaOS string functions for OS files that do not include musl's
+ * string.h
  */
 
 #ifndef OFOS_STRING_H
@@ -15,30 +15,14 @@
 #include <stdint.h>
 #include <stddef.h>
 
-static inline void *memset(void *s, int c, size_t n) {
-    uint8_t *p = (uint8_t *)s;
-    while (n--) *p++ = (uint8_t)c;
-    return s;
-}
-
-static inline void *memcpy(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    while (n--) *d++ = *s++;
-    return dst;
-}
-
-static inline void *memmove(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        while (n--) *d++ = *s++;
-    } else {
-        d += n; s += n;
-        while (n--) *--d = *--s;
-    }
-    return dst;
-}
+/* memset, memcpy and memmove are the word-wise routines of hal/fast_mem.S.
+ * This header used to define them again as byte loops, and every file that
+ * included it got those instead: sys_mmap2 cleared a new heap one byte at a
+ * time (3.7 s at the start of Half-Life), and so did sys_brk, the loader's
+ * .bss clear and the copy out of the file cache on every read(). */
+void *memset(void *s, int c, size_t n);
+void *memcpy(void *dst, const void *src, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
 
 static inline int memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *pa = (const uint8_t *)a;
