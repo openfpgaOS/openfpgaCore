@@ -142,6 +142,8 @@ static uint32_t do_command(void)
     if (h.channel == CLP_CH_BLE) return ble(&h);
     switch (h.opcode) {
     case CLP_NET_STATUS:
+        if (cfg.shy != 2 && !(a[0] & CLP_NET_STATUS_CONNECT_IF_NEEDED) && status_asked < 4) { answer(&h, 0, r, 60); return 0; }
+        if ((a[0] & CLP_NET_STATUS_CONNECT_IF_NEEDED) && (connected || scanning)) { puts("Wi-Fi asked beside a controller"); exit(1); }
         if (cfg.shy == 2 || (cfg.shy && (connected || scanning))) { r[14] = 201; answer(&h, 0, r, 60); return 0; }
         if (++status_asked > 3) { r[0] = CLP_NET_STATUS_FLAG_CONNECTED; r[2] = 0xC0A80105; r[3] = 0xC0A80101; }
         answer(&h, 0, r, 60); return status_asked == 1 ? (uint32_t)cfg.deaf_us : 0;
@@ -319,7 +321,7 @@ int main(void)
     chislink_start(); CHECK(wait_pad(5000000));
     { uint32_t t0 = now; while (now - t0 < 60000000) { chislink_wifi(1, &w); run(5000); }
       CHECK(w.state == OF_WIFI_JOINING && w.error == 201 && w.pad && connects == 2 && w.losses == 0); }
-    run(3000000); cfg.shy = 0; CHECK(wait_wifi()); CHECK(chislink_pad_read(&p) && connects == 2);
+    run(3000000); cfg.shy = 0; CHECK(wait_wifi()); CHECK(wait_pad(5000000) && connects == 3);
 
     scene("the ChisLink is deaf for 20 s while it joins"); cfg.deaf_us = 20000000;
     chislink_start(); CHECK(wait_pad(5000000));

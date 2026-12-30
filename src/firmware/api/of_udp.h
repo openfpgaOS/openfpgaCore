@@ -14,8 +14,8 @@
  *   while (of_wifi(1, &w) == OF_WIFI_JOINING) ...      show something, wait
  *   if (w.state == OF_WIFI_ON) s = of_udp_open(0);
  *
- * If the Wi-Fi does not come on beside a Bluetooth controller, the OS lets go of
- * the controller for up to 30 s.  So give it a minute.
+ * The ChisLink cannot join the Wi-Fi beside a Bluetooth controller.  So the OS lets
+ * go of the controller until the Wi-Fi is on, for up to 45 s.  Give it a minute.
  *
  * Addresses are numbers in host order: 192.168.1.20 is 0xC0A80114.
  * Do not call these from an interrupt callback.
