@@ -388,7 +388,11 @@ assign dbg_io = {1'b0, (refresh_pending != 3'd0), state[5:0]};
     reg     [2:0]   cc_unused;
     reg     [1:0]   ba_unused, rd_bank;
     reg     [24:0]  idle_unused;
-    (* preserve *) reg st_req = 1'b0, ref_pre = 1'b0, oe_at = 1'b0, a_col_at = 1'b0, a_row_at = 1'b0, a10_at = 1'b0, ba_old_at = 1'b0, hi_at = 1'b0;
+    (* preserve *) reg st_req = 1'b0, ref_pre = 1'b0, oe_at = 1'b0, a_col_at = 1'b0, a_row_at = 1'b0, a10_at = 1'b0, ba_old_at = 1'b0, hi_at = 1'b0
+`ifdef INCLUDE_TIMING_158
+        , dqm_at = 1'b0
+`endif
+        ;
     reg             ref_ok = 1'b0, rd_len_end = 1'b0, rd_row_end = 1'b0;
     wire            boot_last = (delay_boot == BOOT_CYCLES-1);
 `ifdef INCLUDE_SDRAM_STATE_COPY
@@ -1657,7 +1661,12 @@ always @(posedge controller_clk) begin
     oe_at   <= (ns == ST_WRITE_HIT) || (ns == ST_WRITE_2) || (ns == ST_WRITE_3) ||
                ((state == ST_WRITE_1 || state == ST_WRITE_4_NR_ACT) && dc_oh[WAIT_RCD-1]);
     phy_dq_oe <= oe_at;
+`ifdef INCLUDE_TIMING_158
+    dqm_at  <= (ns == ST_WRITE_2) || (ns == ST_WRITE_3);     // the mask's own copy of the state: one gate in front of the pin register
+    phy_dqm <= dqm_at ? ~(hi_at ? wr_cur_strb[3:2] : wr_cur_strb[1:0]) : 2'b00;
+`else
     phy_dqm <= (state == ST_WRITE_2) ? ~wr_cur_strb[1:0] : (state == ST_WRITE_3) ? ~wr_cur_strb[3:2] : 2'b00;
+`endif
     // The mode register values wait in addr, so the pins need no path of their own for them.
     if (state == ST_BOOT_2) addr <= {2'b00, 13'b000000_011_0_001, 10'd0};
     if (state == ST_BOOT_3 && `SDRAM_WAITED(TIMING_AUTOREFRESH-1)) addr <= {2'b10, 13'b00000_010_00_000, 10'd0};

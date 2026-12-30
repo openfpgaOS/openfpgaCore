@@ -240,6 +240,10 @@ wire hlp_finish_wait=(fbss==FBSS_IDLE)&&p3_valid&&!p3_discard&&!p3_z_test
 // pixel holds the backend one more cycle.
 reg [47:0] hlp_finish_sums;
 reg hlp_finish_staged;
+`ifdef INCLUDE_BLEND_PREFINISH
+// Products of the pixel that waits in p2b go into the fast sum registers when p3 does not need them any more.
+wire hlp_pre_free=hlp_extended_blend&&(hlp_finish_staged||hlp_sum_slow);
+`endif
 wire [12:0] hlp_norm_r=hlp_blend_finish(hlp_finish_sums[47:32],1'b0,hlp_blend_mode);
 wire [12:0] hlp_norm_g=hlp_blend_finish(hlp_finish_sums[31:16],1'b1,hlp_blend_mode);
 wire [12:0] hlp_norm_b=hlp_blend_finish(hlp_finish_sums[15:0],1'b0,hlp_blend_mode);
@@ -249,6 +253,9 @@ always @(posedge clk)begin
     end else if(`GPU_PIX_STATE==S_FRAG_PIPE)begin
         if(!fp_pipe_stall||fbss==FBSS_CB_RESOLVE)begin
             hlp_finished_valid<=0;hlp_finish_staged<=0;
+`ifdef INCLUDE_BLEND_PREFINISH
+            if(!fp_pipe_stall&&hlp_pre_ok)begin hlp_finish_sums<={hlp_fast_sum_r,hlp_fast_sum_g,hlp_fast_sum_b};hlp_finish_staged<=1;end
+`endif
         end
         if(hlp_finish_wait)begin
             if(!hlp_finish_staged)begin

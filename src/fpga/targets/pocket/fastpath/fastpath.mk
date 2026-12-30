@@ -141,6 +141,7 @@ endif
 #   make build VARIANT=os20 OS20_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_158=1 BLIT2D=1
 #   make build VARIANT=os25 OS25_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_160=1
 #   make build VARIANT=os30 OS30_OPTIMIZED=1 AUDIO_BANK=1 QPROCS=4 FASTPATH=1 SDRAM_158=1 GPU_FLOW=1
+#   ... SDRAM_158=1 GPU_FLOW=1 BLEND_FLOW=1: the os30 image of Quake 2 1.1.1, faster see-through surfaces
 # As at 142.5 MHz the logic closes timing and the memory pins cannot be signed off on paper. Clock phase and read point at
 # 158.33 MHz (fastpath/sdram158.qsf) come from a 61 minute test on one Pocket without errors, where 33 of 48 phases passed.
 # 160 MHz uses the same setting, moved to the shorter clock; it was not measured on its own.
@@ -152,7 +153,12 @@ endif
 ifeq ($(filter os20-158 os25-160 os30-158-1,$(VARIANT)-$(SDRAM_FAST)$(if $(filter os30,$(VARIANT)),-$(GPU_FLOW))),)
 $(error SDRAM_158=1 is made for os20 and for os30 with GPU_FLOW=1, SDRAM_160=1 for os25)
 endif
-JOB         := $(VARIANT)$(if $(filter 1,$(BLIT2D)),-blit)-sdram$(SDRAM_FAST)
+ifeq ($(BLEND_FLOW),1)
+ifneq ($(VARIANT),os30)
+$(error BLEND_FLOW=1 is made for os30)
+endif
+endif
+JOB         := $(VARIANT)$(if $(filter 1,$(BLIT2D)),-blit)$(if $(filter 1,$(BLEND_FLOW)),-blend)-sdram$(SDRAM_FAST)
 BITSTREAM   := $(BITSTREAM:f=)x
 SEED_FILE   := seeds/$(JOB).seed
 PROFILE_QSF := $(filter-out fastpath/clocks.qsf,$(PROFILE_QSF)) fastpath/sdram$(SDRAM_FAST).qsf fastpath/sdram-capture.qsf
@@ -161,7 +167,16 @@ PROFILE_QSF := $(filter-out fastpath/clocks.qsf,$(PROFILE_QSF)) fastpath/sdram$(
 DEFS += INCLUDE_SDRAM_SHORT INCLUDE_SCAN_CALC_PIPE INCLUDE_SDRAM_SHORT2 INCLUDE_SDRAM_REF_WAIT INCLUDE_SDRAM_SHORT3
 ifeq ($(VARIANT),os30)
 PROFILE_QSF += fastpath/sdram142-area.qsf
-DEFS += INCLUDE_SDRAM_SHORT4 INCLUDE_RC_FIRST_LEN OS30_FIT_MARGIN_PS=300 OS30_FIT_HOLD_PS=60
+DEFS += INCLUDE_SDRAM_SHORT4 INCLUDE_RC_FIRST_LEN
+ifeq ($(BLEND_FLOW),1)
+# See-through surfaces in less time: the pixel underneath is looked up earlier, its line is read ahead into a second window, and
+# reading passes writes to other lines. Same picture. INCLUDE_TIMING_158 is timing only: copies of registers, two clocks more
+# per picture line for its address.
+DEFS += INCLUDE_BLEND_EARLY INCLUDE_BLEND_PASS INCLUDE_BLEND_PREFINISH INCLUDE_BLEND_RESTART INCLUDE_BLEND_READAHEAD
+DEFS += BLEND_NO_WAITLOOK INCLUDE_TIMING_158 OS30_FIT_MARGIN_PS=500 OS30_FIT_HOLD_PS=180
+else
+DEFS += OS30_FIT_MARGIN_PS=300 OS30_FIT_HOLD_PS=60
+endif
 # Texture filter: a program can have the texel position of a pixel moved by up to half a texel in a fixed 4x4 pattern, where a
 # texel covers more than one pixel (bit 1 of the texture route register, off after reset).
 DEFS += INCLUDE_TEX_DITHER TEX_DITHER_4X4 TEX_DITHER_MAG

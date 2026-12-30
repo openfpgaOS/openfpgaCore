@@ -1328,6 +1328,11 @@ module video_CRT_scanout_indexed_BRAM #(
     reg        calc_half;
 `endif
     reg        calc_ready;
+`ifdef INCLUDE_TIMING_158
+    reg [24:0] calc_product, calc_sum;
+    reg [1:0]  calc_step;
+    wire [24:0] calc_addr = calc_sum;
+`endif
     always @(posedge clk_sdram) begin
         calc_offset <= line_offset_for_stride(calc_line, calc_stride);
 `ifdef INCLUDE_SCAN_CALC_PIPE2
@@ -1335,6 +1340,12 @@ module video_CRT_scanout_indexed_BRAM #(
         calc_sum    <= calc_base + calc_offset;
         calc_half   <= state == ST_CALC && !calc_half && !calc_ready;
         calc_ready  <= calc_half;
+`elsif INCLUDE_TIMING_158
+        // The way from the multiplier and the addition get a clock each: two more per line
+        calc_product <= calc_offset;
+        calc_sum     <= calc_base + calc_product;
+        calc_step    <= state == ST_CALC && !calc_ready ? {calc_step[0], 1'b1} : 2'b00;
+        calc_ready   <= state == ST_CALC && !calc_ready && calc_step[1];
 `else
         calc_ready  <= state == ST_CALC && !calc_ready;
 `endif
@@ -1435,6 +1446,8 @@ module video_CRT_scanout_indexed_BRAM #(
                 ST_CALC: if (calc_ready) begin
 `ifdef INCLUDE_SCAN_CALC_PIPE2
                     burst_addr <= calc_sum;
+`elsif INCLUDE_TIMING_158
+                    burst_addr <= calc_addr;
 `else
                     burst_addr <= calc_base + calc_offset;
 `endif

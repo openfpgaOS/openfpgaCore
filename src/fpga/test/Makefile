@@ -1412,6 +1412,17 @@ gpu-flow-os30:
 	./obj_dir_gpu_fast_clear_flow_os30/V$(GPU_TOP) +flow_reset=100 +flow_seed=1 +gpu_rd_latency=13 +gpu_rd_beat_gap=2 +gpu_wr_latency=15
 	$(MAKE) gpu-acceptance-os30-optimized GPU_BLEND_OS30_DIR=obj_dir_gpu_flow_os30 VERILATOR="$(VERILATOR) $(addprefix +define+,$(GPU_FLOW_OS30_DEFS)) -CFLAGS -DGPU_TEST_LIGHT_CLAMP"
 
+# BLEND_FLOW=1: the same scenes with the faster see-through surfaces.
+GPU_BLEND_FLOW_OS30_DEFS = $(GPU_FLOW_OS30_DEFS) INCLUDE_BLEND_EARLY INCLUDE_BLEND_PASS INCLUDE_BLEND_PREFINISH INCLUDE_BLEND_RESTART \
+	INCLUDE_BLEND_READAHEAD BLEND_NO_WAITLOOK INCLUDE_TIMING_158
+.PHONY: gpu-blend-flow-os30
+gpu-blend-flow-os30:
+	$(MAKE) gpu-fast-clear-os30 GPU_FAST_CLEAR_OS30_DIR=obj_dir_gpu_fast_clear_blend_flow_os30 GPU_FAST_CLEAR_OS30_DEFS="$(GPU_BLEND_FLOW_OS30_DEFS)"
+	./obj_dir_gpu_fast_clear_blend_flow_os30/V$(GPU_TOP) +flow=60 +flow_seed=1
+	./obj_dir_gpu_fast_clear_blend_flow_os30/V$(GPU_TOP) +flow_ahead=120 +flow_seed=2 +flow_sum=2779b16bfd11762c +gpu_rd_latency=13 +gpu_rd_beat_gap=2 +gpu_wr_latency=15
+	./obj_dir_gpu_fast_clear_blend_flow_os30/V$(GPU_TOP) +flow_reset=100 +flow_seed=1 +gpu_rd_latency=13 +gpu_rd_beat_gap=2 +gpu_wr_latency=15
+	$(MAKE) gpu-acceptance-os30-optimized GPU_BLEND_OS30_DIR=obj_dir_gpu_blend_flow_os30 VERILATOR="$(VERILATOR) $(addprefix +define+,$(GPU_BLEND_FLOW_OS30_DEFS)) -CFLAGS -DGPU_TEST_LIGHT_CLAMP"
+
 # The CPU-ring bench disables span lists. Only the first group of the
 # Half-Life exclusions (0x4B and texture mirror) applies to this build.
 .PHONY: gpu-acceptance-os30-optimized
