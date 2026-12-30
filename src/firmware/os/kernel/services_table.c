@@ -100,6 +100,13 @@ static void svc_video_set_vsync_callback(void (*cb)(void)) {
     of_irq_register_vsync(cb);
 }
 
+/* The data slot interrupt changes the same mask register. */
+static void svc_link_set_callback(void (*cb)(uint32_t word)) {
+    uint32_t irq = svc_irq_save_local();
+    of_irq_register_link_rx(cb);
+    svc_irq_restore_local(irq);
+}
+
 /* File size by path: open, query, close */
 extern long sys_openat_svc(const char *path);
 extern void sys_close_svc(int fd);
@@ -284,6 +291,8 @@ void services_table_init(void) {
 
     svc->mixer_alloc_immutable_for_group_h = of_mixer_alloc_immutable_for_group_h;
     svc->mixer_publish_immutable_pcm = of_mixer_publish_immutable_pcm;
+
+    svc->link_set_callback = svc_link_set_callback;
 }
 
 void services_table_set_smp_bank(const void *base, uint32_t size) {

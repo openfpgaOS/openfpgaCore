@@ -336,6 +336,13 @@ struct of_services_table {
                    uint32_t sample_rate, int priority, int volume);
     const uint8_t *(*mixer_publish_immutable_pcm)(const uint8_t *pcm_s16,
                                                   uint32_t sample_count);
+
+    /* Link port, one word at a time (optional). cb gets every word that the
+     * port (link_gba.v) has received, in interrupt context, and writes the
+     * next one to TX_DATA. The port must be enabled by the app. NULL turns the
+     * interrupt off; the app must do that before it exits or polls the port
+     * itself. */
+    void      (*link_set_callback)(void (*cb)(uint32_t word));
 };
 
 /* Is an entry there?  The table only grows at its end, and `count` says how
