@@ -44,13 +44,14 @@ import zlib
 CRC_MAGIC = b"OFC1"   # read little-endian from SDRAM as 0x3143464F
 META_MAGIC = b"OSE2"  # read little-endian from SDRAM as 0x3245534F
 ABI_MAGIC = b"OABI"   # read little-endian from SDRAM as 0x4942414F
+LINK_MAGIC = b"OLNK"  # read little-endian from SDRAM as 0x4B4E4C4F
 
 
 def main():
-    if len(sys.argv) not in (2, 5, 6):
+    if len(sys.argv) not in (2, 5, 6, 7):
         sys.stderr.write(
             "usage: append_os_crc.py <os.bin> "
-            "[<entry> <bss_start> <bss_end> [<boot_abi>]]\n")
+            "[<entry> <bss_start> <bss_end> [<boot_abi> [<link_id>]]]\n")
         return 2
     path = sys.argv[1]
     data = open(path, "rb").read()
@@ -72,7 +73,7 @@ def main():
             return 2
         ose2 = (META_MAGIC + entry.to_bytes(4, "little")
                 + bss_lo.to_bytes(4, "little") + bss_hi.to_bytes(4, "little"))
-    if len(sys.argv) == 6:
+    if len(sys.argv) >= 6:
         boot_abi = int(sys.argv[5], 16) & 0xFFFFFFFF
         if boot_abi:
             # Boot-ABI block, placed BEFORE the OSE2 block so OSE2 stays
@@ -80,8 +81,17 @@ def main():
             # OSE2 keep reading it at the same offset, unchanged.
             oabi = ABI_MAGIC + boot_abi.to_bytes(4, "little")
 
-    # Tail order: [image bytes][OABI][OSE2][OFC1 crc]
-    meta = oabi + ose2
+    # Link id block (tools/boot_link_id.py): the CRC32 of the boot ROM image this
+    # os.bin was linked with.  BEFORE the OABI block, so both later blocks keep
+    # their offsets; only written together with OABI, which fixes its own offset.
+    olnk = b""
+    if len(sys.argv) == 7 and oabi:
+        link_id = int(sys.argv[6], 16) & 0xFFFFFFFF
+        if link_id:
+            olnk = LINK_MAGIC + link_id.to_bytes(4, "little")
+
+    # Tail order: [image bytes][OLNK][OABI][OSE2][OFC1 crc]
+    meta = olnk + oabi + ose2
     stamped = data + meta
     crc = zlib.crc32(stamped) & 0xFFFFFFFF
     with open(path, "wb") as f:
@@ -90,7 +100,8 @@ def main():
         sys.stderr.write(
             "  stamped %sOSE2 meta (entry=%s bss=%s..%s) + CRC trailer: "
             "crc32=0x%08x over %d bytes\n"
-            % (("OABI(%s)+" % sys.argv[5]) if oabi else "",
+            % ((("OLNK(%s)+" % sys.argv[6]) if olnk else "")
+               + (("OABI(%s)+" % sys.argv[5]) if oabi else ""),
                sys.argv[2], sys.argv[3], sys.argv[4], crc, len(stamped)))
     else:
         sys.stderr.write(

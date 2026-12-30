@@ -13,6 +13,14 @@
 #include "../hal/regs.h"
 #include "trap_screen.h"
 
+/* A string for code that runs from the boot ROM.  The ROM may hold addresses
+ * only of the pinned block at the start of os.bin (os.ld, hal/os_vec.S), so
+ * its strings go there and not into the general .rodata, which moves with
+ * every OS build. */
+#define TS(s) (__extension__({ \
+    static const char ts_[] __attribute__((section(".rompin.rodata.str"))) = s; \
+    ts_; }))
+
 /* Trap frame layout (matches start.S) */
 typedef struct {
     unsigned int regs[32];   /* x0-x31 (x0 always 0) at offset 0 */
@@ -403,17 +411,17 @@ static int trap_sdram_alias(uintptr_t addr, uintptr_t *cached, uintptr_t *uncach
 __attribute__((section(".text.boot")))
 static void trap_uart_region(uintptr_t addr) {
     if (addr < BRAM_END_ADDR) {
-        trap_uart_puts("bram");
+        trap_uart_puts(TS("bram"));
     } else if (addr >= SDRAM_BASE && addr < SDRAM_END_ADDR) {
-        trap_uart_puts("sdram");
+        trap_uart_puts(TS("sdram"));
     } else if (addr >= SDRAM_UNCACHED_BASE && addr < SDRAM_UC_END_ADDR) {
-        trap_uart_puts("sdram_uc");
+        trap_uart_puts(TS("sdram_uc"));
     } else if (addr >= CRAM0_START_ADDR && addr < CRAM0_END_ADDR) {
-        trap_uart_puts("cram0");
+        trap_uart_puts(TS("cram0"));
     } else if (addr >= 0x40000000u && addr < 0x50000000u) {
-        trap_uart_puts("mmio");
+        trap_uart_puts(TS("mmio"));
     } else {
-        trap_uart_puts("unknown");
+        trap_uart_puts(TS("unknown"));
     }
 }
 
@@ -434,40 +442,40 @@ static uint32_t trap_read_u32_le(uintptr_t addr) {
 __attribute__((section(".text.boot")))
 static void trap_dump_bytes(const char *label, uintptr_t addr) {
     trap_uart_puts(label);
-    trap_uart_puts("=");
+    trap_uart_puts(TS("="));
     trap_uart_hex((uint32_t)addr);
-    trap_uart_puts(" ");
+    trap_uart_puts(TS(" "));
     trap_uart_region(addr);
 
     if (trap_addr_range_valid(addr, 4)) {
-        trap_uart_puts(" b=");
+        trap_uart_puts(TS(" b="));
         for (int i = 0; i < 4; i++) {
             if (i) trap_uart_putb(' ');
             trap_uart_hex8(*(volatile uint8_t *)(addr + i));
         }
-        trap_uart_puts(" h=");
+        trap_uart_puts(TS(" h="));
         trap_uart_hex(trap_read_u16_le(addr));
-        trap_uart_puts(" w=");
+        trap_uart_puts(TS(" w="));
         trap_uart_hex(trap_read_u32_le(addr));
     } else {
-        trap_uart_puts(" unreadable");
+        trap_uart_puts(TS(" unreadable"));
     }
 
     uintptr_t ca, ua;
     if (trap_sdram_alias(addr, &ca, &ua) && trap_addr_range_valid(ua, 4)) {
-        trap_uart_puts(" uc_b=");
+        trap_uart_puts(TS(" uc_b="));
         for (int i = 0; i < 4; i++) {
             if (i) trap_uart_putb(' ');
             trap_uart_hex8(*(volatile uint8_t *)(ua + i));
         }
-        trap_uart_puts(" uc_w=");
+        trap_uart_puts(TS(" uc_w="));
         trap_uart_hex(trap_read_u32_le(ua));
         if (ca != addr && trap_addr_range_valid(ca, 4)) {
-            trap_uart_puts(" c_w=");
+            trap_uart_puts(TS(" c_w="));
             trap_uart_hex(trap_read_u32_le(ca));
         }
     }
-    trap_uart_puts("\n");
+    trap_uart_puts(TS("\n"));
 }
 
 __attribute__((section(".text.boot")))
@@ -476,30 +484,30 @@ static void trap_dump_words(const char *label, uintptr_t addr) {
     uintptr_t base = addr & ~3u;
 
     trap_uart_puts(label);
-    trap_uart_puts(" cached:");
+    trap_uart_puts(TS(" cached:"));
     for (int i = -2; i < 4; i++) {
         uintptr_t a = base + (uintptr_t)(i * 4);
         if (trap_addr_range_valid(a, 4)) {
-            trap_uart_puts(" ");
+            trap_uart_puts(TS(" "));
             trap_uart_hex(*(volatile uint32_t *)a);
         }
     }
-    trap_uart_puts("\n");
+    trap_uart_puts(TS("\n"));
 
     if (!trap_sdram_alias(addr, &ca, &ua))
         return;
 
     base = ua & ~3u;
     trap_uart_puts(label);
-    trap_uart_puts(" uncached:");
+    trap_uart_puts(TS(" uncached:"));
     for (int i = -2; i < 4; i++) {
         uintptr_t a = base + (uintptr_t)(i * 4);
         if (trap_addr_range_valid(a, 4)) {
-            trap_uart_puts(" ");
+            trap_uart_puts(TS(" "));
             trap_uart_hex(*(volatile uint32_t *)a);
         }
     }
-    trap_uart_puts("\n");
+    trap_uart_puts(TS("\n"));
 }
 
 __attribute__((section(".text.boot")))
@@ -514,21 +522,21 @@ static void trap_decode_word(const char *label, uint32_t instr) {
                       ((((int32_t)instr) >> 20) & ~0x1Fu));
 
     trap_uart_puts(label);
-    trap_uart_puts(" op=");
+    trap_uart_puts(TS(" op="));
     trap_uart_hex(opcode);
-    trap_uart_puts(" f3=");
+    trap_uart_puts(TS(" f3="));
     trap_uart_hex(funct3);
-    trap_uart_puts(" rd=");
+    trap_uart_puts(TS(" rd="));
     trap_uart_hex(rd);
-    trap_uart_puts(" rs1=");
+    trap_uart_puts(TS(" rs1="));
     trap_uart_hex(rs1);
-    trap_uart_puts(" rs2=");
+    trap_uart_puts(TS(" rs2="));
     trap_uart_hex(rs2);
-    trap_uart_puts(" immI=");
+    trap_uart_puts(TS(" immI="));
     trap_uart_hex((uint32_t)imm_i);
-    trap_uart_puts(" immS=");
+    trap_uart_puts(TS(" immS="));
     trap_uart_hex((uint32_t)imm_s);
-    trap_uart_puts("\n");
+    trap_uart_puts(TS("\n"));
 }
 
 /* ===== OS .text integrity guard =====================================
@@ -669,7 +677,8 @@ void fatal_trap(trap_frame_t *frame) {
     {
         for (uint32_t spin = 0; (PAL_INDEX & PAL_INDEX_BUSY) && spin < 4000000u;
              spin++) {}
-        static const uint32_t vga16[16] = {
+        static const uint32_t vga16[16]
+            __attribute__((section(".rompin.rodata.vga16"))) = {
             0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,
             0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
             0x555555, 0x5555FF, 0x55FF55, 0x55FFFF,
@@ -710,65 +719,65 @@ void fatal_trap(trap_frame_t *frame) {
      * being lost in the ring. */
     of_term_uart_flush();
 
-    trap_uart_puts("\n==TRAP==\nmcause=");
+    trap_uart_puts(TS("\n==TRAP==\nmcause="));
     trap_uart_hex(frame->mcause);
-    trap_uart_puts(" mepc=");
+    trap_uart_puts(TS(" mepc="));
     trap_uart_hex(frame->mepc);
-    trap_uart_puts(" mtval=");
+    trap_uart_puts(TS(" mtval="));
     trap_uart_hex(frame->mtval);
-    trap_uart_puts(" mstatus=");
+    trap_uart_puts(TS(" mstatus="));
     trap_uart_hex(mstatus_v);
-    trap_uart_puts(" FS=");
+    trap_uart_puts(TS(" FS="));
     trap_uart_putb('0' + fs);
-    trap_uart_puts("\nsp=");
+    trap_uart_puts(TS("\nsp="));
     trap_uart_hex(frame->regs[2]);
-    trap_uart_puts(" ra=");
+    trap_uart_puts(TS(" ra="));
     trap_uart_hex(frame->regs[1]);
-    trap_uart_puts("\n");
+    trap_uart_puts(TS("\n"));
 
     uintptr_t mepc = frame->mepc;
     uintptr_t ra   = frame->regs[1];
 
-    trap_dump_bytes("insn@mepc", mepc);
+    trap_dump_bytes(TS("insn@mepc"), mepc);
     if (trap_addr_range_valid(mepc, 4))
-        trap_decode_word("dec@mepc", trap_read_u32_le(mepc));
+        trap_decode_word(TS("dec@mepc"), trap_read_u32_le(mepc));
     if (mepc >= 2)
-        trap_dump_bytes("insn@mepc-2", mepc - 2);
+        trap_dump_bytes(TS("insn@mepc-2"), mepc - 2);
     if (mepc >= 4)
-        trap_dump_bytes("insn@mepc-4", mepc - 4);
-    trap_dump_words("words@mepc", mepc);
+        trap_dump_bytes(TS("insn@mepc-4"), mepc - 4);
+    trap_dump_words(TS("words@mepc"), mepc);
 
     if (ra >= 4) {
-        trap_dump_bytes("insn@ra-4", ra - 4);
+        trap_dump_bytes(TS("insn@ra-4"), ra - 4);
         if (trap_addr_range_valid(ra - 4, 4))
-            trap_decode_word("dec@ra-4", trap_read_u32_le(ra - 4));
+            trap_decode_word(TS("dec@ra-4"), trap_read_u32_le(ra - 4));
     }
     if (ra >= 2)
-        trap_dump_bytes("insn@ra-2", ra - 2);
-    trap_dump_bytes("insn@ra", ra);
-    trap_dump_words("words@ra", ra);
+        trap_dump_bytes(TS("insn@ra-2"), ra - 2);
+    trap_dump_bytes(TS("insn@ra"), ra);
+    trap_dump_words(TS("words@ra"), ra);
 
     uint32_t gpu_status = *(volatile uint32_t *)0x4A000014u;
     uint32_t gpu_rdptr  = *(volatile uint32_t *)0x4A000010u;
     uint32_t gpu_wrptr  = *(volatile uint32_t *)0x4A000004u;
     uint32_t gpu_fence  = *(volatile uint32_t *)0x4A000018u;
-    trap_uart_puts("gpu_status=");
+    trap_uart_puts(TS("gpu_status="));
     trap_uart_hex(gpu_status);
-    trap_uart_puts(" state=");
+    trap_uart_puts(TS(" state="));
     trap_uart_hex((gpu_status >> 8) & 0x3F);   /* bits[13:8] = FSM state */
-    trap_uart_puts(" fbss=");
+    trap_uart_puts(TS(" fbss="));
     trap_uart_hex((gpu_status >> 14) & 0x1F);  /* bits[18:14] */
     /* pipe/wedge flags, [31:19]:
      * p0a p0 p1 p1b p2 p2b p3 cmap_pend src_done spanprod persp blend fbwq_empty */
-    trap_uart_puts(" pipe=");
+    trap_uart_puts(TS(" pipe="));
     trap_uart_hex((gpu_status >> 19) & 0x1FFF);
-    trap_uart_puts(" rdptr=");
+    trap_uart_puts(TS(" rdptr="));
     trap_uart_hex(gpu_rdptr);
-    trap_uart_puts(" wrptr=");
+    trap_uart_puts(TS(" wrptr="));
     trap_uart_hex(gpu_wrptr);
-    trap_uart_puts(" fence=");
+    trap_uart_puts(TS(" fence="));
     trap_uart_hex(gpu_fence);
-    trap_uart_puts("\n");
+    trap_uart_puts(TS("\n"));
 
     /* Dump 64 words of app stack around sp — lets us find where the
      * corrupted return address came from.  Stop before
@@ -781,28 +790,28 @@ void fatal_trap(trap_frame_t *frame) {
         const uintptr_t sdram_end = 0x14000000u;
         uint32_t max_words = (sdram_end - sp) >> 2;
         if (max_words > 64) max_words = 64;
-        trap_uart_puts("stk:");
+        trap_uart_puts(TS("stk:"));
         for (uint32_t i = 0; i < max_words; i++) {
-            if ((i & 3) == 0) trap_uart_puts("\n ");
+            if ((i & 3) == 0) trap_uart_puts(TS("\n "));
             trap_uart_hex(((volatile uint32_t *)sp)[i]);
-            trap_uart_puts(" ");
+            trap_uart_puts(TS(" "));
         }
-        trap_uart_puts("\n");
+        trap_uart_puts(TS("\n"));
     }
 
     /* Also print all 32 x-regs from the trap frame — gives us whatever
      * was in ra/gp/fp/caller-saved/temp regs at fault time. */
-    trap_uart_puts("regs:");
+    trap_uart_puts(TS("regs:"));
     for (int i = 0; i < 32; i++) {
         if ((i & 3) == 0) {
-            trap_uart_puts("\n x");
+            trap_uart_puts(TS("\n x"));
             trap_uart_hex((uint32_t)i);
-            trap_uart_puts(":");
+            trap_uart_puts(TS(":"));
         }
-        trap_uart_puts(" ");
+        trap_uart_puts(TS(" "));
         trap_uart_hex(frame->regs[i]);
     }
-    trap_uart_puts("\n==END==\n");
+    trap_uart_puts(TS("\n==END==\n"));
 
     /* Halt forever — use asm to prevent compiler from optimizing this away */
     __asm__ volatile("1: j 1b");

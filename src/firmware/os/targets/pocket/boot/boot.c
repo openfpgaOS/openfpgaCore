@@ -92,6 +92,25 @@ volatile unsigned int __attribute__((section(".bss.boot"))) os_load_crc_retries;
 #define OS_ABI_MAGIC   0x4942414Fu   /* 'OABI' read LE from SDRAM */
 #define OS_ABI_BYTES   8u
 
+/* Link id block (append_os_crc.py), 8 bytes immediately before the OABI block:
+ * [magic 'OLNK'][link_id], LE, covered by the CRC.
+ *
+ * WHY: os.bin and this boot ROM are ONE link.  The ROM jumps to irq_handler
+ * and syscall_dispatch inside os.bin and its trap screen reads strings there;
+ * os.bin calls memcpy/memset/memmove, the font and the trap helpers at their
+ * ROM addresses.  OABI covers only the memory map and OSE2 only the entry and
+ * .bss, so an os.bin from another build passed both and then crashed at the
+ * first interrupt or the first memset.  The build writes the CRC32 of the ROM
+ * image it linked into both halves (tools/boot_link_id.py): behind the marker
+ * below, and into the OLNK block.  A ROM whose word is still 0 was not stamped
+ * and does not check. */
+#define OS_LINK_MAGIC  0x4B4E4C4Fu   /* 'OLNK' read LE from SDRAM */
+#define OS_LINK_BYTES  8u
+#define BOOT_LINK_MARK 0x44494B4Cu   /* 'LKID': the word behind it is the id */
+/* volatile: the compiler must not use the value of this file. */
+__attribute__((section(".rodata.boot.link_id"), used))
+static const volatile uint32_t boot_link_id[2] = { BOOT_LINK_MARK, 0u };
+
 /* DMA timeout (~2 seconds at 100MHz) */
 #define BOOT_DMA_TIMEOUT 200000000
 #define BOOT_DMA_CHUNK_SIZE 4096u
@@ -116,14 +135,12 @@ volatile unsigned int __attribute__((section(".bss.boot"))) os_load_crc_retries;
 #define BOOT_ANALOGIZER_POCKET_OFF_MASK  (ANLG_VIDEO_POCKET_OFF << BOOT_ANALOGIZER_VIDEO_SHIFT)
 
 /* External symbols from linker */
-extern char _os_bss_start[], _os_bss_end[];
 extern char _runtime_stack_top[];
 extern char _os_load_addr[];
-extern char _os_copy_size[];
 extern char _osdata_init_vma_start[];
 
 /* OS entry point */
-extern void os_main(void);
+extern void os_vec_entry(void);   /* fixed slot in os.bin: j os_main (hal/os_vec.S) */
 extern void switch_to_runtime_stack_and_call(void (*entry)(void), void *stack_top);
 
 /* noinline: expanded at ~10 call sites; one out-of-line copy keeps the
@@ -700,16 +717,20 @@ static uint32_t boot_os_slot_size(void) {
      * baked boot ROM — a resized os.bin must not require a bitstream rebake.
      * The OS reads this same table reliably (of_file_size), so the value is
      * present; at boot the APF may not have populated it the instant the bridge
-     * reports ALLCOMPLETE, so retry briefly until it reports a sane size.  The
-     * baked _os_copy_size stays ONLY as a last-resort safety net (a table that
-     * never reports still boots), so this can never regress vs the old code. */
-    for (int attempt = 0; attempt < 64; attempt++) {
+     * reports ALLCOMPLETE, so retry until it reports a sane size.  There is
+     * no baked size to fall back on: it would make the ROM image change with
+     * every OS build (hal/os_vec.S).  A table that stays silent gets a
+     * message and more tries. */
+    for (uint32_t attempt = 0; ; attempt++) {
         uint32_t dt_size = boot_dt_read_word(OS_DT_SIZE_WORD);
         if (dt_size >= 4096u && dt_size <= 768u * 1024u)
             return dt_size;
+        if (attempt == 64u) {
+            boot_fb_clear_row(0);
+            boot_fb_puts0(0, "Waiting for os.bin size");
+        }
         for (volatile int d = 0; d < 200000; d++) {}   /* ~ms-scale settle, then re-query */
     }
-    return (uint32_t)(uintptr_t)_os_copy_size;
 }
 
 /* CRC-32/ISO-HDLC (zlib-compatible) over a loaded SDRAM range, read through the
@@ -811,6 +832,23 @@ static int boot_check_os_abi(uint32_t total) {
     if (a[0] != OS_ABI_MAGIC)
         return 1;   /* unstamped (no OABI) — don't enforce */
     return a[1] == (uint32_t)OF_TARGET_BOOT_ABI;
+}
+
+/* Link guard.  Returns 1 to proceed (this ROM is not stamped, or os.bin carries
+ * this ROM's id), 0 to stop (os.bin was linked against another ROM image). */
+__attribute__((section(".text.boot")))
+static int boot_check_os_link(uint32_t total) {
+    uint32_t id = boot_link_id[1];
+    if (id == 0u)
+        return 1;   /* ROM not stamped at build time — check disabled */
+    if (total < OS_CRC_TRAILER_BYTES + OS_META_BYTES + OS_ABI_BYTES + OS_LINK_BYTES)
+        return 0;
+    uint32_t base = (uint32_t)(uintptr_t)_osdata_init_vma_start;
+    volatile const uint32_t *a =
+        (volatile const uint32_t *)boot_sdram_uncached_addr(
+            (void *)(uintptr_t)(base + total - OS_CRC_TRAILER_BYTES
+                                - OS_META_BYTES - OS_ABI_BYTES - OS_LINK_BYTES));
+    return a[0] == OS_LINK_MAGIC && a[1] == id;
 }
 
 
@@ -1091,7 +1129,7 @@ int main(void) {
             uint8_t exec_payload[4];
             boot_store_le32(exec_payload,
                             os_meta_entry ? os_meta_entry
-                                          : (uint32_t)(uintptr_t)os_main);
+                                          : (uint32_t)(uintptr_t)os_vec_entry);
             phdp_send(PHDP_EVT_EXEC_START, exec_payload, 4);
 
             /* Enable UART mirror before jumping to OS */
@@ -1149,6 +1187,18 @@ load_from_sd:
         while (1) {}
     }
 
+    /* Refuse an os.bin that was not linked together with this boot ROM: the
+     * two hold each other's addresses, so the pair would crash at the first
+     * interrupt.  Say which files to replace + stop. */
+    if (!boot_check_os_link(os_size)) {
+        boot_fb_clear_row(0);
+        boot_fb_clear_row(1);
+        boot_fb_puts0(0, "OS AND CORE DO NOT MATCH");
+        boot_fb_puts0(1, "os.bin is from another release");
+        boot_fb_puts0(2, "Install both from the same release");
+        while (1) {}
+    }
+
     (void)boot_read_os_meta(os_size);
 
     pd_dbg_stage = 4;
@@ -1169,13 +1219,18 @@ start_os:
      * layout would otherwise get a stale clear range (tail statics
      * keep DRAM junk) and/or a stale entry jump: the boot lottery. */
     {
-    char *bss_lo = os_meta_entry ? (char *)(uintptr_t)os_meta_bss_lo
-                                 : _os_bss_start;
-    char *bss_hi = os_meta_entry ? (char *)(uintptr_t)os_meta_bss_hi
-                                 : _os_bss_end;
-    void (*os_entry_fn)(void) = os_meta_entry
-                                 ? (void (*)(void))(uintptr_t)os_meta_entry
-                                 : os_main;
+    /* No baked fallback any more: the .bss range of "the kernel this ROM
+     * was built with" would put an OS address into the ROM image, and the
+     * ROM must not depend on the OS layout (hal/os_vec.S).  Every os.bin
+     * the build makes carries the header. */
+    if (!os_meta_entry) {
+        boot_fb_clear_row(0);
+        boot_fb_puts0(0, "OS HEADER MISSING");
+        while (1) {}
+    }
+    char *bss_lo = (char *)(uintptr_t)os_meta_bss_lo;
+    char *bss_hi = (char *)(uintptr_t)os_meta_bss_hi;
+    void (*os_entry_fn)(void) = (void (*)(void))(uintptr_t)os_meta_entry;
 
     boot_dcache_inval_range(bss_lo, (uint32_t)(bss_hi - bss_lo));
     boot_dcache_inval_range((void *)(uintptr_t)(RUNTIME_STACK_TOP - RUNTIME_STACK_SIZE),

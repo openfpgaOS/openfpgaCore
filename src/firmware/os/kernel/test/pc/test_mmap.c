@@ -23,6 +23,7 @@
 
 #define ENOMEM 12
 #define EINVAL 22
+#define EFAULT 14
 
 /* Arena geometry mirrored from the Pocket's app window (app.ld SDRAM region
  * 0x10400000 + 0x03600000) and the observed boot values. */
@@ -46,13 +47,15 @@ static void arena_reset(void)
 {
     memset(mmap_slots, 0, sizeof mmap_slots);
     mmap_slots_used = 0;
+    mmap_slots_hi = 0;
+    mmap_zone_reset();
     brk_base = current_brk = ARENA_BASE + 0x2A4750u; /* past .text/.data/.bss */
     mmap_bottom = ARENA_BASE + ARENA_SIZE;
 }
 
 static unsigned long arena_free_bytes(void)
 {
-    unsigned long gap = (unsigned long)(mmap_bottom - current_brk);
+    unsigned long gap = (unsigned long)(mmap_bottom - (mmap_low_top ? mmap_low_top : current_brk));
     unsigned long reusable = 0;
     for (int i = 0; i < MMAP_SLOTS; i++)
         if (mmap_slots[i].base && mmap_slots[i].free)
@@ -75,8 +78,8 @@ static void report(const char *label)
 {
     printf("  %-34s slots_used=%4d  bottom=%08lx  gap=%luKB  reusable_free=%luKB\n",
         label, mmap_slots_used, (unsigned long)mmap_bottom,
-        (unsigned long)(mmap_bottom - current_brk) / 1024,
-        (arena_free_bytes() - (unsigned long)(mmap_bottom - current_brk)) / 1024);
+        (unsigned long)(mmap_bottom - (mmap_low_top ? mmap_low_top : current_brk)) / 1024,
+        (arena_free_bytes() - (unsigned long)(mmap_bottom - (mmap_low_top ? mmap_low_top : current_brk))) / 1024);
 }
 
 /* Largest CONTIGUOUS free region: the bulk gap below mmap_bottom, or the
@@ -85,7 +88,7 @@ static void report(const char *label)
  * between live blocks, and calling that a bug would be a false alarm. */
 static unsigned long largest_contiguous_free(void)
 {
-    unsigned long best = (unsigned long)(mmap_bottom - current_brk);
+    unsigned long best = (unsigned long)(mmap_bottom - (mmap_low_top ? mmap_low_top : current_brk));
     for (int i = 0; i < MMAP_SLOTS; i++) {
         if (!mmap_slots[i].base || !mmap_slots[i].free)
             continue;
@@ -168,6 +171,100 @@ static void workload_hold_then_free(unsigned long lo, unsigned long hi,
     if (freeThem)
         for (int i = 0; i < n; i++)
             xmunmap(held[i], sizes[i]);
+}
+
+/* ---- randomized self-check ------------------------------------------- */
+
+/* Random mmap / munmap / mremap with a pattern in every live block.  Checks
+ * after every step: no two live blocks overlap, every block lies between the
+ * break and the arena top, fresh memory is zero, and contents survive both
+ * other blocks' traffic and their own resize or move. */
+#define RND_MAX 600
+static struct { unsigned char *p; unsigned long len; unsigned char tag; } rb[RND_MAX];
+static int rn;
+static unsigned long rnd_state = 12345;
+static unsigned long rnd(void) { rnd_state = rnd_state * 6364136223846793005UL + 1442695040888963407UL; return rnd_state >> 33; }
+
+static unsigned long rnd_len(void)
+{
+    unsigned long r = rnd() % 100;
+    if (r < 70) return 4096 + rnd() % (60 * 1024);
+    if (r < 95) return 64 * 1024 + rnd() % (900 * 1024);
+    return 2 * 1024 * 1024 + rnd() % (6 * 1024 * 1024);
+}
+
+static int rnd_errors;
+#define RCHECK(c, ...) do { if (!(c)) { if (rnd_errors++ < 10) { printf("  CHECK FAILED: " __VA_ARGS__); printf("\n"); } } } while (0)
+
+static void rnd_fill(int i, unsigned long from)
+{
+    for (unsigned long k = from; k < rb[i].len; k += 509)
+        rb[i].p[k] = (unsigned char)(rb[i].tag + k);
+}
+static void rnd_verify(int i, unsigned long upto)
+{
+    for (unsigned long k = 0; k < upto; k += 509)
+        if (rb[i].p[k] != (unsigned char)(rb[i].tag + k)) { RCHECK(0, "content of block %d damaged at %lu", i, k); return; }
+}
+static void rnd_layout(void)
+{
+    uintptr_t top = ARENA_BASE + ARENA_SIZE;
+    for (int i = 0; i < rn; i++) {
+        uintptr_t a = (uintptr_t)rb[i].p, e = a + rb[i].len;
+        RCHECK(a >= current_brk && e <= top, "block %d outside the arena", i);
+        RCHECK(!(a < mmap_bottom && e > (mmap_low_top ? mmap_low_top : current_brk)) || a >= mmap_bottom || e <= mmap_low_top,
+               "block %d reaches into the gap", i);
+    }
+    for (int i = 0; i < rn; i++)
+        for (int j = i + 1; j < rn; j++) {
+            uintptr_t a = (uintptr_t)rb[i].p, b = (uintptr_t)rb[j].p;
+            RCHECK(a + rb[i].len <= b || b + rb[j].len <= a, "blocks %d and %d overlap", i, j);
+        }
+}
+
+static void workload_random(int steps)
+{
+    int fails = 0, moves = 0, inplace = 0;
+    rn = 0;
+    for (int s = 0; s < steps; s++) {
+        unsigned long r = rnd() % 100;
+        if (rn < RND_MAX && (r < 45 || rn < 20)) {
+            unsigned long len = rnd_len();
+            unsigned char *p = xmmap(len);
+            if (!p) { fails++; continue; }
+            for (unsigned long k = 0; k < len; k += 509)
+                if (p[k]) { RCHECK(0, "fresh block not zero"); break; }
+            rb[rn].p = p; rb[rn].len = len; rb[rn].tag = (unsigned char)rnd();
+            rnd_fill(rn, 0); rn++;
+        } else if (r < 80 && rn) {
+            int i = (int)(rnd() % (unsigned long)rn);
+            rnd_verify(i, rb[i].len);
+            xmunmap(rb[i].p, rb[i].len);
+            rb[i] = rb[--rn];
+        } else if (rn) {
+            int i = (int)(rnd() % (unsigned long)rn);
+            unsigned long nl = rnd_len(), ol = rb[i].len;
+            long q = sys_mremap((long)(uintptr_t)rb[i].p, (long)ol, (long)nl, 1);
+            if (q < 0) { fails++; rnd_verify(i, ol); continue; }
+            if ((unsigned char *)(uintptr_t)q == rb[i].p) inplace++; else moves++;
+            rb[i].p = (unsigned char *)(uintptr_t)q;
+            rb[i].len = nl;
+            rnd_verify(i, ol < nl ? ol : nl);
+            /* the grown part must be zero up to the next page boundary of the old end */
+            for (unsigned long k = (ol + 4095) & ~4095UL; k < nl; k += 509)
+                if (rb[i].p[k]) { RCHECK(0, "grown part of block %d not zero", i); break; }
+            rnd_fill(i, 0);
+        }
+        if ((s & 63) == 0) rnd_layout();
+    }
+    rnd_layout();
+    for (int i = 0; i < rn; i++) rnd_verify(i, rb[i].len);
+    printf("  %d steps: %d live at the end, %d refused, %d resized in place, %d moved\n",
+           steps, rn, fails, inplace, moves);
+    while (rn) { rn--; xmunmap(rb[rn].p, rb[rn].len); }
+    report("after freeing everything");
+    RCHECK(mmap_slots_used == 0, "%d slots left after freeing everything", mmap_slots_used);
+    RCHECK(mmap_bottom == ARENA_BASE + ARENA_SIZE && !mmap_low_top, "the zones did not return to empty");
 }
 
 int main(void)
@@ -258,6 +355,15 @@ int main(void)
     }
 
     printf("\n");
+    /* --- 6. random traffic with content and layout checks --- */
+    printf("\n[6] random mmap / munmap / mremap, contents and layout checked\n");
+    arena_reset();
+    workload_random(200000);
+    if (rnd_errors) {
+        printf("\nFAIL: %d check(s) failed in the random run.\n", rnd_errors);
+        return 1;
+    }
+
     if (g_spurious) {
         printf("FAIL: %d spurious ENOMEM(s) -- the allocator refused a request "
                "it had contiguous room for.\n", g_spurious);

@@ -77,6 +77,7 @@ static const video_scaler_mode_t scaler_modes[] = {
     {400, 300, 5},
     {256, 240, 6},
     {640, 480, 7},   /* 4:3; full-res slot 7 (core_top.v scaler_slot_*(7)) */
+    {512, 480, 7},   /* scanned out over the same 640 columns, pixels 5/4 as wide */
 };
 
 static const video_scaler_mode_t *video_scaler_mode_for_size(uint16_t width,
@@ -205,6 +206,8 @@ static void video_clear_mode_change_buffers(uint32_t old_frame_bytes) {
 static uint32_t pal_shadow[256];
 
 /* VGA bright colors for overlay terminal text (palette indices 240-255) */
+/* .rompin.rodata: fatal_trap in the boot ROM reads it (see os.ld). */
+__attribute__((section(".rompin.rodata.term_pal")))
 static const uint32_t overlay_term_pal[16] = {
     0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,  /*  0-3: black, dk blue/green/cyan */
     0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,  /*  4-7: dk red/magenta, brown, lt gray */

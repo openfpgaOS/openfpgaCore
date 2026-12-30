@@ -36,17 +36,58 @@ static void mmap_trim_hi(void) {
 
 static int mmap_alloc_slot(void);   /* used by the splitting reuse path */
 
+/* -----------------------------------------------------------------
+ * Two zones.
+ *
+ * The arena between the app's break and its stack is used from both ends:
+ *
+ *   break | reserve | LOW ZONE ->        gap        <- HIGH ZONE | stack
+ *
+ *   high zone  regions of MMAP_HUGE bytes and more, carved downward from
+ *              mmap_bottom (the only zone there was before);
+ *   low zone   all other regions, carved upward from just above the break.
+ *
+ * Why: a game holds a few very large blocks (a level) and hundreds of small
+ * and medium ones (allocator groups, models, sounds) with other lifetimes.
+ * In one zone they interleave, and when a level is freed its space comes back
+ * as holes with live small blocks between them.  Quake 2 stopped that way on
+ * a level change: "unable to allocate 10780580 byte hunk" with 17.6 MB free
+ * in pieces of 7.8 and 9.0 MB.  Kept apart, a freed level block lies next to
+ * the gap and returns to it, so the next level finds one piece.
+ *
+ * A freed region is merged with free neighbours at once (sys_munmap), so the
+ * table never holds two adjacent free regions and best fit sees real sizes.
+ *
+ * The break keeps MMAP_BRK_RESERVE bytes of its own below the low zone.  When
+ * it needs more than that, sys_brk refuses and musl's malloc takes the memory
+ * with mmap instead, which both of its allocators do on their own.
+ * ----------------------------------------------------------------- */
+#define MMAP_HUGE         (2u << 20)
+#define MMAP_BRK_RESERVE  (16u << 10)
+
+static uintptr_t mmap_low_base;     /* start of the low zone; 0 = none yet */
+static uintptr_t mmap_low_top;      /* first byte above the low zone       */
+
+static void mmap_zone_reset(void) {
+    mmap_low_base = 0;
+    mmap_low_top  = 0;
+}
+
+/* Highest address the break may reach. */
+static uintptr_t mmap_brk_ceiling(void) {
+    return mmap_low_top ? mmap_low_base : mmap_bottom;
+}
+
+static void mmap_slot_clear(mmap_slot_t *s) {
+    s->base = 0;
+    s->len  = 0;
+    s->free = 0;
+    mmap_slots_used--;
+}
+
+/* Give free regions at the inner edge of either zone back to the gap.
+ * Iterates to a fixed point: returning one can expose the next. */
 static void mmap_coalesce_bottom(void) {
-    /* Walk free slots; any free slot whose BASE equals mmap_bottom
-     * sits exactly at the bottom of the carved arena and can be
-     * reclaimed by raising mmap_bottom up by its length.  Carved
-     * slots grow downward from the current app stack reserve, so mmap_bottom
-     * always equals the lowest currently-allocated (or just-freed)
-     * address; a free slot starting at mmap_bottom is therefore the
-     * region we can reabsorb into the bulk free arena.
-     *
-     * Iterate to fixed point — raising mmap_bottom can expose the
-     * next-lowest free slot for the same treatment on the next pass. */
     int changed;
     do {
         changed = 0;
@@ -56,29 +97,23 @@ static void mmap_coalesce_bottom(void) {
                 continue;
             if (s->base == mmap_bottom) {
                 mmap_bottom = s->base + s->len;
-                s->base = 0;
-                s->len  = 0;
-                s->free = 0;
-                mmap_slots_used--;
+                mmap_slot_clear(s);
+                changed = 1;
+            } else if (mmap_low_top && s->base + s->len == mmap_low_top) {
+                mmap_low_top = s->base;
+                mmap_slot_clear(s);
                 changed = 1;
             }
         }
     } while (changed);
+    if (mmap_low_top && mmap_low_top == mmap_low_base)
+        mmap_zone_reset();          /* low zone empty: the break is free again */
     mmap_trim_hi();
 }
 
-/* Merge adjacent free regions into one slot.
- *
- * Without this the table leaks an entry per distinct freed size: reuse used
- * to be exact-fit, so a free region of the "wrong" size was dead space AND a
- * permanently occupied slot.  Merging reclaims the slot and, just as
- * importantly, rebuilds large contiguous free regions out of neighbouring
- * small ones so best-fit below can actually satisfy a big request.
- *
- * O(n^2) to fixed point, so it is deliberately NOT on the fast path — only
- * sys_mmap2's failure path calls it, right before it would have returned
- * ENOMEM. A rare quadratic sweep over 4096 slots is far cheaper than a
- * spurious allocation failure. */
+/* Merge adjacent free regions into one slot.  sys_munmap keeps the table
+ * merged as it goes, so this normally finds nothing; it stays as the last
+ * step before a request is refused. */
 static void mmap_merge_free(void) {
     int changed;
     do {
@@ -93,10 +128,7 @@ static void mmap_merge_free(void) {
                     continue;
                 if (s->base + s->len == t->base) {
                     s->len += t->len;
-                    t->base = 0;
-                    t->len  = 0;
-                    t->free = 0;
-                    mmap_slots_used--;
+                    mmap_slot_clear(t);
                     changed = 1;
                 }
             }
@@ -105,24 +137,21 @@ static void mmap_merge_free(void) {
     mmap_trim_hi();
 }
 
-/* Best fit over the free regions, splitting the remainder back into the
- * table when it is worth tracking.
+/* Best fit over the free regions of one zone (zone 1 = high, 0 = low,
+ * -1 = either), splitting the remainder back into the table when it is
+ * worth tracking.  A split only ever hands out a region the app had already
+ * munmapped in full, and the caller zeroes what it hands over.
  *
- * This replaces an exact-fit-only search.  The old comment here warned that
- * splitting risked handing back memory whose head mallocng might still read;
- * that concern does not apply to what we do now, because a split only ever
- * hands out a region the app had already munmapped in full, and the returned
- * range is zeroed before it is handed over exactly as a fresh carve is.
- * Keeping exact-fit-only, by contrast, was actively harmful: it guaranteed
- * that a workload allocating varied sizes could never reuse anything.
- *
- * Returns the slot index to hand out, or -1.  On success the slot's len is
- * the caller's requested length, so sys_munmap's bookkeeping stays exact. */
-static int mmap_find_reusable(uintptr_t want_len) {
+ * Returns the slot index to hand out, or -1.  The slot's len may exceed
+ * want_len when the split was skipped; sys_munmap matches on base and uses
+ * the recorded length, so the region is returned whole. */
+static int mmap_find_reusable(uintptr_t want_len, int zone) {
     int best = -1;
     for (int i = 0; i < mmap_slots_hi; i++) {
         mmap_slot_t *s = &mmap_slots[i];
         if (!s->base || !s->free || s->len < want_len)
+            continue;
+        if (zone >= 0 && (s->base >= mmap_bottom) != (zone != 0))
             continue;
         if (best < 0 || s->len < mmap_slots[best].len)
             best = i;
@@ -133,9 +162,6 @@ static int mmap_find_reusable(uintptr_t want_len) {
     mmap_slot_t *s = &mmap_slots[best];
     uintptr_t excess = s->len - want_len;
     if (excess >= MMAP_MIN_SPLIT) {
-        /* Track the tail as its own free region. If no slot is spare the
-         * split cannot be recorded, so hand the whole region over rather
-         * than lose track of the tail -- see the len note below. */
         int extra = mmap_alloc_slot();
         if (extra >= 0) {
             mmap_slots[extra].base = s->base + want_len;
@@ -145,9 +171,6 @@ static int mmap_find_reusable(uintptr_t want_len) {
             s->len = want_len;
         }
     }
-    /* s->len may still exceed want_len when the split was skipped. That is
-     * safe: sys_munmap matches on base and uses the recorded length, so the
-     * region is returned whole. */
     return best;
 }
 
@@ -163,159 +186,157 @@ static int mmap_alloc_slot(void) {
     return -1;
 }
 
+/* Carve a new region from the gap, at the edge of the given zone.
+ * Returns its base, or 0 when the gap or the slot table cannot take it. */
+static uintptr_t mmap_carve(uintptr_t len, int high) {
+    uintptr_t brk_pg = (current_brk + 4095u) & ~(uintptr_t)4095u;
+    uintptr_t lo = mmap_low_top ? mmap_low_top : brk_pg;   /* gap start */
+    uintptr_t hi = mmap_bottom;                            /* gap end   */
+    uintptr_t base;
+
+    if (hi < lo)
+        return 0;
+    if (high) {
+        if (len > hi - lo)
+            return 0;
+        base = hi - len;
+    } else {
+        if (!mmap_low_top) {
+            /* First low region: leave the break its reserve when the gap
+             * has room for it, none when memory is that short. */
+            uintptr_t room = hi - lo;
+            if (len > room)
+                return 0;
+            lo += (room - len >= MMAP_BRK_RESERVE) ? MMAP_BRK_RESERVE
+                                                   : 0;
+        }
+        if (len > hi - lo)
+            return 0;
+        base = lo;
+    }
+    /* Sanity: the result must lie in the SDRAM window whatever the
+     * bookkeeping above says. */
+    if (base < 0x10000000u || base + len > 0x40000000u || base + len < base)
+        return 0;
+
+    int slot = mmap_alloc_slot();
+    if (slot < 0)
+        return 0;
+    mmap_slots[slot].base = base;
+    mmap_slots[slot].len  = len;
+    mmap_slots[slot].free = 0;
+    mmap_slots_used++;
+    if (high) {
+        mmap_bottom = base;
+    } else {
+        if (!mmap_low_top)
+            mmap_low_base = base;
+        mmap_low_top = base + len;
+    }
+    return base;
+}
+
 static long sys_mmap2(long addr, long length, long prot,
                       long flags, long fd, long pgoffset) {
     (void)addr; (void)prot; (void)flags; (void)fd; (void)pgoffset;
+    /* Only MAP_PRIVATE|MAP_ANONYMOUS is supported; the arguments are not
+     * checked, which is what the previous implementation did too. */
     if (length <= 0)
         return -EINVAL;
 
     uintptr_t ulen = (uintptr_t)length;
-
-    /* Page-align, rejecting carry-out of +4095 (musl can pass sizes
-     * near SIZE_MAX when mallocng probes the mmap ceiling). */
     uintptr_t len_aligned = (ulen + 4095u) & ~4095u;
     if (len_aligned < ulen)
         return -ENOMEM;
 
-    /* First try to reclaim space from previously munmapped regions
-     * that are contiguous with mmap_bottom, then look for an exact/
-     * best-fit free slot to reuse. */
+    int high = len_aligned >= MMAP_HUGE;
+    uintptr_t base = 0;
+    int reuse;
+
     mmap_coalesce_bottom();
 
-    int reuse = mmap_find_reusable(len_aligned);
-    if (reuse >= 0) {
-        mmap_slot_t *s = &mmap_slots[reuse];
-        /* Exact-fit: flip free -> in-use in place.  memset ensures
-         * mallocng sees a zeroed region, same as a fresh carve. */
-        s->free = 0;
-        memset((void *)s->base, 0, s->len);
-        return (long)s->base;
-    }
-
-    /* Snapshot the two pointers through a volatile barrier.  Earlier
-     * fix rounds showed GCC would optimize away whichever bound it
-     * could prove redundant from an earlier inequality, leaving only
-     * `base < current_brk` — which is useless against an underflowed
-     * base that's numerically larger than current_brk.  The volatile
-     * forces the compiler to treat mb/cb as opaque and keep every
-     * explicit check we write. */
-    volatile uintptr_t *mb_p = &mmap_bottom;
-    volatile uintptr_t *cb_p = &current_brk;
-    uintptr_t mb = *mb_p;
-    uintptr_t cb = *cb_p;
-
-    /* len_aligned must fit below mmap_bottom (prevents subtraction
-     * underflow) AND above current_brk (prevents carving into brk). */
-    if (len_aligned > mb)
-        return -ENOMEM;
-
-    uintptr_t base = mb - len_aligned;
-    uintptr_t end  = base + len_aligned;     /* always == mb */
-
-    if (base < cb)
-        return -ENOMEM;
-    if (end < base)              /* addition wrapped — shouldn't happen */
-        return -ENOMEM;
-    if (end > mb)                /* tautology, but forces the range to be sane */
-        return -ENOMEM;
-
-    /* Hard sanity: reject any base outside the SDRAM+CRAM window.
-     * The portable app memory map lives in 0x10000000–0x3FFFFFFF.
-     * Anything else (0x00xxxxxx BRAM, 0x4xxxxxxx peripherals, or
-     * the 0xF-range unmapped addresses that produced the original
-     * 0xFFEEFFF0 trap) is never a valid mmap target — fail here
-     * instead of letting memset scribble a peripheral. */
-    if (base < 0x10000000u || end > 0x40000000u)
-        return -ENOMEM;
-
-    /* Need a tracking slot before we commit.  If the table is full,
-     * fail the allocation rather than losing track of it — a leaked
-     * region would cause munmap to not find it and corruption later. */
-    int slot = mmap_alloc_slot();
-    if (slot < 0) {
-        /* Last chance: fold adjacent free regions together, which both
-         * frees slots and may expose a region big enough to reuse outright.
-         * Only reached when we would otherwise have returned ENOMEM, so the
-         * quadratic sweep costs nothing in steady state. */
+    /* 1. a freed region of the request's own zone, 2. new space at that
+     * zone's edge, 3. after a full merge, anything that fits anywhere.
+     * Step 3 mixes the zones; it is better than refusing the request. */
+    reuse = mmap_find_reusable(len_aligned, high);
+    if (reuse < 0)
+        base = mmap_carve(len_aligned, high);
+    if (reuse < 0 && !base) {
         mmap_merge_free();
-        int reuse2 = mmap_find_reusable(len_aligned);
-        if (reuse2 >= 0) {
-            mmap_slot_t *s = &mmap_slots[reuse2];
-            s->free = 0;
-            memset((void *)s->base, 0, s->len);
-            return (long)s->base;
-        }
-        slot = mmap_alloc_slot();
+        mmap_coalesce_bottom();
+        reuse = mmap_find_reusable(len_aligned, -1);
+        if (reuse < 0)
+            base = mmap_carve(len_aligned, high);
     }
-    if (slot < 0) {
-        /* Genuinely out of bookkeeping, with arena very possibly to spare.
-         * Say so once: this exact condition (table full, tens of MB free)
-         * is what made Diablo's level loads fail, and from userspace it is
-         * indistinguishable from real exhaustion. */
-        static int warned_slots_full;
-        if (!warned_slots_full) {
-            warned_slots_full = 1;
-            of_term_printf("[mmap] slot table FULL (%d entries) - refusing "
-                           "%u bytes with %u KB of arena free; raise "
-                           "MMAP_SLOTS\n",
-                           MMAP_SLOTS, (unsigned)len_aligned,
-                           (unsigned)((mmap_bottom - current_brk) / 1024u));
+    if (reuse >= 0) {
+        mmap_slots[reuse].free = 0;
+        base = mmap_slots[reuse].base;
+        len_aligned = mmap_slots[reuse].len;
+    }
+    if (!base) {
+        /* Say why when the memory is there but not in one piece: that ends
+         * most apps, and "out of memory" with megabytes free is otherwise a
+         * riddle.  A request larger than everything that is free is plain
+         * exhaustion and stays silent: Half-Life asks for more than exists
+         * on purpose at its start, to find out how much it can have. */
+        uintptr_t free_sum = 0, free_max = 0;
+        uintptr_t lo = mmap_low_top ? mmap_low_top : current_brk;
+        uintptr_t gap = mmap_bottom > lo ? mmap_bottom - lo : 0;
+        for (int i = 0; i < mmap_slots_hi; i++) {
+            if (mmap_slots[i].base && mmap_slots[i].free) {
+                free_sum += mmap_slots[i].len;
+                if (mmap_slots[i].len > free_max)
+                    free_max = mmap_slots[i].len;
+            }
+        }
+        static uintptr_t last_refused;
+        if (last_refused != len_aligned && gap + free_sum >= len_aligned) {
+            last_refused = len_aligned;
+            of_term_printf("[mmap] no room for %u KB: gap %u KB, %u KB in "
+                           "freed regions (largest %u KB), %d of %d slots\n",
+                           (unsigned)(len_aligned / 1024u),
+                           (unsigned)(gap / 1024u),
+                           (unsigned)(free_sum / 1024u),
+                           (unsigned)(free_max / 1024u),
+                           mmap_slots_used, MMAP_SLOTS);
         }
         return -ENOMEM;
     }
 
+    /* Linux hands out zeroed pages; SDRAM holds whatever was there. */
     memset((void *)base, 0, len_aligned);
-    *mb_p = base;
-
-    mmap_slots[slot].base = base;
-    mmap_slots[slot].len  = len_aligned;
-    mmap_slots[slot].free = 0;
-    mmap_slots_used++;
-
     return (long)base;
 }
 
 static long sys_munmap(long addr, long length) {
-    if (!addr || length <= 0)
-        return 0;    /* Linux tolerates 0-length unmap as a no-op. */
-
     uintptr_t base = (uintptr_t)addr;
-    uintptr_t len  = ((uintptr_t)length + 4095u) & ~4095u;
-
-    /* Match on BASE alone and trust the recorded length.
-     *
-     * This used to also require s->len == len. That is no longer safe now
-     * that mmap_find_reusable() can hand out a region larger than the caller
-     * asked for (when the leftover was too small to be worth a slot): the
-     * app frees the size it requested, the recorded region is bigger, and a
-     * length-sensitive match would miss it and leak the region forever.
-     * Base is unique across live regions, so it identifies the allocation on
-     * its own; the caller's length is ignored entirely. */
-    (void)len;
+    /* Base is unique across live regions, so it identifies the allocation on
+     * its own; the caller's length is ignored.  The recorded length is the
+     * one that counts: it can be larger than what the app asked for. */
+    (void)length;
     for (int i = 0; i < mmap_slots_hi; i++) {
         mmap_slot_t *s = &mmap_slots[i];
         if (s->base != base || s->free)
             continue;
 
-        /* If this region sits right at mmap_bottom, reclaim by
-         * raising mmap_bottom and freeing the slot outright —
-         * that's the LIFO case (very common for mallocng).
-         * Raise by the RECORDED length: the caller's may be smaller than
-         * the region we actually handed out, and using it would strand the
-         * difference in untracked space. */
-        if (base == mmap_bottom) {
-            mmap_bottom = base + s->len;
-            s->base = 0;
-            s->len  = 0;
-            s->free = 0;
-            mmap_slots_used--;
-            /* Chain-coalesce any free slots that are now adjacent
-             * to the newly-raised mmap_bottom. */
-            mmap_coalesce_bottom();
-        } else {
-            /* Middle-of-arena free: mark reusable, keep in table. */
-            s->free = 1;
+        s->free = 1;
+        /* Merge with the free neighbour on either side, so that the table
+         * never holds two adjacent free regions. */
+        for (int j = 0; j < mmap_slots_hi; j++) {
+            mmap_slot_t *t = &mmap_slots[j];
+            if (j == i || !t->base || !t->free)
+                continue;
+            if (s->base + s->len == t->base) {          /* t right above */
+                s->len += t->len;
+                mmap_slot_clear(t);
+            } else if (t->base + t->len == s->base) {   /* t right below */
+                s->base = t->base;
+                s->len += t->len;
+                mmap_slot_clear(t);
+            }
         }
+        /* At the inner edge of its zone it goes back to the gap. */
+        mmap_coalesce_bottom();
         return 0;
     }
 
@@ -323,4 +344,82 @@ static long sys_munmap(long addr, long length) {
      * munmap that musl never issues, or a double-free on the app
      * side; neither warrants a failure return. */
     return 0;
+}
+
+static long sys_mremap(long old_addr, long old_len, long new_len, long flags) {
+    uintptr_t base = (uintptr_t)old_addr;
+    (void)old_len;                      /* the recorded length is the truth */
+    if (new_len <= 0 || (flags & ~1L))
+        return -EINVAL;
+    uintptr_t want = ((uintptr_t)new_len + 4095u) & ~(uintptr_t)4095u;
+    if (want < (uintptr_t)new_len)
+        return -ENOMEM;
+
+    mmap_slot_t *s = 0;
+    for (int i = 0; i < mmap_slots_hi; i++)
+        if (mmap_slots[i].base == base && !mmap_slots[i].free) {
+            s = &mmap_slots[i];
+            break;
+        }
+    if (!s)
+        return -EFAULT;
+
+    if (want == s->len)
+        return (long)base;
+
+    if (want < s->len) {
+        /* Shrink: split the tail off as a free region and let the usual
+         * merging deal with it.  Without a spare slot the region simply
+         * keeps its size, which is allowed: the app only loses nothing. */
+        int extra = mmap_alloc_slot();
+        if (extra >= 0) {
+            mmap_slot_t *t = &mmap_slots[extra];
+            t->base = base + want;
+            t->len  = s->len - want;
+            t->free = 0;
+            mmap_slots_used++;
+            s->len = want;
+            sys_munmap((long)t->base, (long)t->len);
+        }
+        return (long)base;
+    }
+
+    /* Grow in place. */
+    uintptr_t more = want - s->len;
+    uintptr_t end  = base + s->len;
+    if (mmap_low_top && end == mmap_low_top && mmap_bottom - mmap_low_top >= more) {
+        mmap_low_top += more;
+        memset((void *)end, 0, more);
+        s->len = want;
+        return (long)base;
+    }
+    for (int i = 0; i < mmap_slots_hi; i++) {
+        mmap_slot_t *t = &mmap_slots[i];
+        if (!t->base || !t->free || t->base != end || t->len < more)
+            continue;
+        if (t->len - more >= MMAP_MIN_SPLIT) {
+            t->base += more;
+            t->len  -= more;
+        } else {
+            more = t->len;              /* take it whole, no sliver left */
+            mmap_slot_clear(t);
+            mmap_trim_hi();
+        }
+        memset((void *)end, 0, more);
+        s->len += more;
+        return (long)base;
+    }
+
+    if (!(flags & 1L))                  /* MREMAP_MAYMOVE not given */
+        return -ENOMEM;
+
+    /* Move.  sys_mmap2 may reuse table slots, so keep the old length by
+     * value, not the slot pointer. */
+    uintptr_t old = s->len;
+    long moved = sys_mmap2(0, (long)want, 0, 0, -1, 0);
+    if (moved < 0)
+        return moved;
+    memcpy((void *)(uintptr_t)moved, (const void *)base, old);
+    sys_munmap((long)base, (long)old);
+    return moved;
 }
