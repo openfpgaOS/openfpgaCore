@@ -92,6 +92,8 @@ static uint32_t ble(const clp_header_t *q)
     case CLP_BLE_PAIR:
         if (cfg.needs & kind || cfg.bonded) { encrypted = 1; cfg.bonded = 1; } else hung = 1;
         answer(q, 0, 0, 0); return 0;
+    case CLP_BLE_CONN_UPDATE: if (a[0] != 1 || a[1] != (6 | 9 << 16) || a[2] != 300 << 16) break;
+        report_gap = 11250; answer(q, 0, 0, 0); return 0;
     case CLP_BLE_CONN_INFO:
         if (a[0] != 1 || !connected) { refuse(q, CLP_STATUS_NOT_FOUND); return 0; }
         r[0] = (uint32_t)(1 | encrypted << 1); answer(q, 0, r, 32); return 0;
@@ -189,7 +191,7 @@ static void scene(const char *name)
     memset(&cfg, 0, sizeof(cfg)); cfg.needs = 3; cfg.connect_us = 150000;
     due = nin = nout = pout = words = commands = held = irqs = 0;
     scanning = connected = encrypted = on = hung = pad_away = connects = 0;
-    report_gap = 15000; echo_in = echo_out = net_socks = status_asked = sent_seen = scans = 0;
+    report_gap = 50000; echo_in = echo_out = net_socks = status_asked = sent_seen = scans = 0;
     memset(report, 0, 16);
     report[1] = report[3] = report[5] = report[7] = 0x80;
     chislink_pad_read(&p);
@@ -266,7 +268,7 @@ int main(void)
     n = (uint32_t)connects; chislink_stop(); CHECK(!chislink_pad_read(&p) || !p.buttons); held = 0; chislink_start();
     CHECK(wait_pad(3000000) && connects == (int)n);
 
-    scene("a controller that wants the secure kind"); cfg.needs = 2; chislink_start(); CHECK(wait_pad(10000000) && connects == 2);
+    scene("a controller that wants the simple kind"); cfg.needs = 1; chislink_start(); CHECK(wait_pad(10000000) && connects == 2);
     scene("somebody else's controller"); cfg.needs = 0; chislink_start(); CHECK(!wait_pad(55000000)); CHECK(connects == 4);
     scene("a ChisLink without Bluetooth"); cfg.noble = 1; chislink_start(); CHECK(!wait_pad(3000000)); CHECK(wait_wifi());
 

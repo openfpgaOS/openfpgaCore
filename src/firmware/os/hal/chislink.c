@@ -281,7 +281,8 @@ static struct {
     int status;                 /* of its last command */
     uint32_t due;               /* not before */
     uint8_t waiting;            /* due counts */
-    uint8_t secure;             /* the kind of pairing to try */
+    uint8_t simple;             /* the older kind of pairing: the ChisLink does not remember
+                                 * an Xbox controller then, so only the second try */
     uint8_t ready;              /* reports come */
     uint8_t probe, tries;
     uint32_t conn;              /* the ChisLink's number for the connection */
@@ -445,7 +446,7 @@ static int pad_step(uint32_t now)
         pad.ready = 0;
         pad.conn = 0;
         pad_let_go();
-        pad.cmd[0] = 3u | (CLP_BLE_SECURITY_BOND | (pad.secure ? CLP_BLE_SECURITY_SC : 0u)) << 8 |
+        pad.cmd[0] = 3u | (CLP_BLE_SECURITY_BOND | (pad.simple ? 0u : CLP_BLE_SECURITY_SC)) << 8 |
                      (CLP_BLE_SECURITY_KEY_DIST_ENC | CLP_BLE_SECURITY_KEY_DIST_ID) * 0x01010000u;
         pad.cmd[1] = 0;                         /* no keyboard and no screen; remember it */
         CMD(CLP_BLE_SECURITY_CONFIG, 8);
@@ -562,6 +563,11 @@ static int pad_step(uint32_t now)
         CMD(CLP_BLE_GATT_NOTIFY, 12);
         if (pad.status != CLP_STATUS_OK)
             goto give_up;
+        /* Reports every 50 ms are too slow to play with.  7.5 to 11.25 ms, and
+         * 3 s of silence end the connection. */
+        pad.cmd[1] = 6u | 9u << 16;
+        pad.cmd[2] = 300u << 16;
+        CMD(CLP_BLE_CONN_UPDATE, 12);
         pad.ready = 1;
         pad.tries = 0;
 
@@ -587,7 +593,7 @@ static int pad_step(uint32_t now)
             CMD(CLP_BLE_DISCONNECT, 4);
         }
         /* Controllers differ in the kind of pairing they accept. */
-        pad.secure ^= 1;
+        pad.simple ^= 1;
         if (++pad.tries >= 4) {
             shun(pad.addr, now);
             pad.tries = 0;
