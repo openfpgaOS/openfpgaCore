@@ -169,6 +169,9 @@ TARGET_SRCS = $(TARGET_DIR)/video.c \
 # target needs at least the "not present" implementation.
 ifneq ($(filter $(TARGET),pocket sim),)
 TARGET_SRCS += $(TARGET_DIR)/snac.c
+# ps2.c with it: the sim target builds the Pocket's input.c and analogizer.c,
+# which call it.
+TARGET_SRCS += $(TARGET_DIR)/ps2.c
 endif
 
 # MiSTer: block-device layer + vendored FatFs (file/save HAL backend)

@@ -149,6 +149,18 @@ end
 `ifdef INCLUDE_CB_SPLIT_MULT
 reg [6:0] cb_inv_a6;
 `endif
+// Taken in every clock: hlp_p2e_alpha has the same value in the same clock. Weights and sp_a6 are settled long before a pixel gets here.
+wire hlp_alpha_move = (`GPU_PIX_STATE==S_FRAG_PIPE) && !fp_pipe_stall;
+wire [7:0] hlp_alpha_next = hlp_alpha_move ? hlp_p2b_alpha : hlp_p2e_alpha;
+reg [7:0] hlp_fac_a, hlp_fac_b;
+always @(posedge clk) begin
+    hlp_fac_a <= ({8{hlp_weight_legacy}} & {1'b0,sp_a6}) | ({8{hlp_weight_alpha}} & hlp_alpha_next) | ({8{hlp_weight_add}} & 8'd1);
+    hlp_fac_b <= ({8{hlp_weight_legacy}} & {1'b0,cb_inv_a6}) | ({8{hlp_weight_addalpha}} & 8'd255) | ({8{hlp_weight_add}} & 8'd1) | ({8{hlp_weight_over}} & ~hlp_alpha_next);
+end
+function [15:0] hlp_blend_fast;
+    input [5:0] src, dst;
+    hlp_blend_fast = src*(hlp_fac_a | ({8{hlp_weight_mul}} & {2'b0,dst})) + dst*hlp_fac_b;
+endfunction
 function [15:0] hlp_blend_product;
     input [5:0] src, dst;
     input [2:0] mode;

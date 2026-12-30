@@ -59,7 +59,29 @@ output  reg     [15:0]  cont3_trig,
 output  reg     [15:0]  cont4_trig,
 
 output  reg             rx_timed_out
+`ifdef INCLUDE_PAD_MEM
+,
+// All four controllers in one memory instead of registers. Read address {controller 1, 2, 3, 0 = 4; 1 key, 2 joystick, 3 trigger},
+// data in the same clock, from any clock: the reader takes a word twice and keeps it if both are the same.
+input   wire    [3:0]   pad_addr,
+output  wire    [31:0]  pad_word
+`endif
 );
+`ifdef INCLUDE_PAD_MEM
+    (* ramstyle = "MLAB, no_rw_check" *) reg [31:0] pad_mem [0:15];
+    reg  [3:0]  pad_wr;
+    wire        pad_we = (state == ST_RX_BUTTON_2) && rx_word_done;
+    assign      pad_word = pad_mem[pad_addr];
+always @(posedge clk) begin
+    if (pad_we) pad_mem[pad_wr] <= (&pad_wr[1:0]) ? {16'd0, rx_word[15:0]} : rx_word;
+    if (state == ST_IDLE) pad_wr <= 4'b0101;
+    else if (pad_we) pad_wr <= pad_wr + ((&pad_wr[1:0]) ? 4'd2 : 4'd1);
+end
+// synthesis translate_off
+    integer pad_i;
+initial for (pad_i = 0; pad_i < 16; pad_i = pad_i + 1) pad_mem[pad_i] = 32'd0;
+// synthesis translate_on
+`endif
 
     wire        reset_n_s;
 synch_3 s00(reset_n, reset_n_s, clk);

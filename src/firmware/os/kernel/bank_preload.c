@@ -70,26 +70,36 @@ static uint32_t    g_bank_size;
 #define BQ_A1      0   /* 0      × 32768 (cos(π/2) = 0) */
 #define BQ_A2   5624   /* 0.1716 × 32768 */
 
-static void bank_lpf_biquad(int16_t *samples, uint32_t count)
+/* The whole sample blob goes through here at every boot (1.4 million samples
+ * for Doom's bank), so this loop is boot time.
+ *
+ * 32-bit arithmetic is exact: inputs and the clamped outputs are 16-bit, so
+ * |sum| <= (B0 + B1 + B2 + A2) * 32768 = 44016 * 32768 < 2^31.  B0 == B2 and
+ * B1 == 2 * B0 fold the three input terms into one multiply, and A1 is 0.
+ * Results are bit-identical to the 64-bit Direct Form I it replaces
+ * (kernel/test/pc/test_biquad.c compares them).
+ *
+ * The clamp is one compare that is almost never true, on purpose: the
+ * 64-bit version compiled to a chain of five branches a few bytes apart, and
+ * a later OS change that moved the function by 2.9 KB put two of them into
+ * the same fetch word.  The branch predictor then missed on every sample and
+ * Doom's start took 0.13 s longer, with no change in this file.  noinline
+ * and the alignment keep the loop's layout independent of its callers. */
+_Static_assert(BQ_B0 == BQ_B2 && BQ_B1 == 2 * BQ_B0 && BQ_A1 == 0,
+               "bank_lpf_biquad folds its terms for these coefficients");
+
+__attribute__((noinline, aligned(64)))
+void bank_lpf_biquad(int16_t *samples, uint32_t count)
 {
     int32_t x1 = 0, x2 = 0, y1 = 0, y2 = 0;
     for (uint32_t i = 0; i < count; i++) {
         int32_t x0 = samples[i];
-        /* Direct Form I.  Promote intermediates to int64 to keep
-         * head-room: BQ_B1 × INT16_MAX = 19196 × 32767 ≈ 6.3e8, plus
-         * accumulating four similar terms — fits comfortably in 64 bits.
-         * Final >>15 brings result back to 16-bit-ish magnitude. */
-        int64_t y0 = (int64_t)BQ_B0 * x0
-                   + (int64_t)BQ_B1 * x1
-                   + (int64_t)BQ_B2 * x2
-                   - (int64_t)BQ_A1 * y1
-                   - (int64_t)BQ_A2 * y2;
-        y0 >>= 15;
-        if (y0 >  32767) y0 =  32767;
-        if (y0 < -32768) y0 = -32768;
+        int32_t y0 = (BQ_B0 * (x0 + 2 * x1 + x2) - BQ_A2 * y2) >> 15;
+        if (__builtin_expect((uint32_t)(y0 + 32768) > 65535u, 0))
+            y0 = (y0 >> 31) ^ 32767;        /* -32768 or 32767 */
         samples[i] = (int16_t)y0;
         x2 = x1; x1 = x0;
-        y2 = y1; y1 = (int32_t)y0;
+        y2 = y1; y1 = y0;
     }
 }
 

@@ -280,7 +280,9 @@ end
 // Credit conservation is checked at every clock, including backend stalls
 // and reset recovery. Reservations include the DSP/pending-lookup slots.
 generate if (GPU_STREAM_PIPE) begin : stream_checks
-`ifdef INCLUDE_TEX_QUEUE_DEEP
+`ifdef INCLUDE_TEX_BILINEAR
+    localparam TQ_REQ = 16, TQ_RES = 16;
+`elsif INCLUDE_TEX_QUEUE_DEEP
     localparam TQ_REQ = 8, TQ_RES = 16;
 `elsif INCLUDE_GPU_FASTPATH
     localparam TQ_REQ = 4, TQ_RES = 4;
@@ -293,10 +295,18 @@ generate if (GPU_STREAM_PIPE) begin : stream_checks
 `endif
             $fatal(1, "Texture queue reservation overflow");
         if ({1'b0, gpu.tex_stream.req_reserved}
+`ifdef INCLUDE_TEX_BILINEAR   // reads, up to four for a pixel; each spends one clock more on its address
+            != ({1'b0, gpu.tex_stream.req_count} + {3'd0, gpu.p0_valid} + {3'd0, gpu.p0b_valid}))
+`else
             != ({1'b0, gpu.tex_stream.req_count} + {3'd0, gpu.p0_valid}))
+`endif
             $fatal(1, "Texture request credit mismatch");
         if ({1'b0, gpu.tex_stream.res_reserved}
-`ifdef INCLUDE_TEX_PALETTE   // a texel of 8 bits spends one clock at the palette
+`ifdef INCLUDE_TEX_BILINEAR   // pixels, counted by their last read; three clocks from the last colour to the result
+            != ({1'b0, gpu.tex_stream.res_count} + {3'd0, gpu.tex_stream.lookup_pending && gpu.tex_stream.look_last}
+                + {3'd0, gpu.tex_stream.pal_push && gpu.tex_stream.tx_last} + {3'd0, gpu.tex_stream.m0_valid}
+                + {3'd0, gpu.tex_stream.m1_valid} + {3'd0, gpu.tex_stream.m2_valid}))
+`elsif INCLUDE_TEX_PALETTE   // a texel of 8 bits spends one clock at the palette
             != ({1'b0, gpu.tex_stream.res_count} + {3'd0, gpu.tex_stream.lookup_pending} + {3'd0, gpu.tex_stream.pal_push}))
 `else
             != ({1'b0, gpu.tex_stream.res_count} + {3'd0, gpu.tex_stream.lookup_pending}))

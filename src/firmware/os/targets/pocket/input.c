@@ -16,6 +16,8 @@
 #include "input.h"
 #include "regs.h"
 #include "snac.h"
+#include "ps2.h"
+#include "timer.h"
 #include "analogizer.h"
 #include "hid_mouse.h"
 
@@ -23,7 +25,11 @@
 of_input_state_t of_input_states[INPUT_MAX_PLAYERS];
 
 static of_keyboard_state_t keyboard_state;
-static hid_mouse_t hid_mouse;
+/* The dock puts a keyboard or a mouse into any of its four slots, and one device can take several. The type in the KEY word
+ * counts, not the slot. Each slot has its own mouse decoder, the PS/2 mouse another one. */
+#define DOCK_SLOTS  4
+#define MOUSE_PS2   DOCK_SLOTS
+static hid_mouse_t mice[DOCK_SLOTS + 1];
 static uint32_t prev_buttons[INPUT_MAX_PLAYERS];
 static uint32_t prev_keyboard_keys[OF_KEYBOARD_WORDS];
 static uint16_t prev_keyboard_modifiers;
@@ -101,7 +107,8 @@ void of_input_init(void) {
         prev_buttons[i] = 0;
     }
     keyboard_state = (of_keyboard_state_t){0};
-    hid_mouse_init(&hid_mouse, HID_MOUSE_XY_PAIR8);
+    for (int i = 0; i <= DOCK_SLOTS; i++)
+        hid_mouse_init(&mice[i], HID_MOUSE_XY_PAIR8);
     prev_keyboard_modifiers = 0;
     for (int i = 0; i < (int)OF_KEYBOARD_WORDS; i++)
         prev_keyboard_keys[i] = 0;
@@ -116,6 +123,10 @@ void of_input_init(void) {
         INPUT_IRQ_CLEAR = INPUT_IRQ_CLEAR_FIFO | INPUT_IRQ_CLEAR_OVERFLOW;
         IRQ_MASK |= IRQ_MASK_INPUT;
     }
+}
+
+static inline uint8_t apf_input_type(uint32_t key) {
+    return (uint8_t)(key >> 28);
 }
 
 /* Read APF Pocket controller into temporary state */
@@ -154,7 +165,24 @@ static inline void read_apf(int player, uint32_t *keys, uint32_t *joy, uint32_t 
     }
 }
 
-/* Coherent mouse (slot 3) snapshot.  The 74a-domain bridge writes
+/* Pad of a player: keyboards and mice do not count as players. */
+static void read_pad(int player, uint32_t *keys, uint32_t *joy, uint32_t *trig) {
+    for (int slot = 0; input_hub_present && slot < DOCK_SLOTS; slot++) {
+        uint8_t type = apf_input_type(INPUT_SLOT_KEY(slot));
+        if (type == OF_INPUT_TYPE_KEYBOARD || type == OF_INPUT_TYPE_MOUSE)
+            continue;
+        if (player-- == 0) {
+            read_apf(slot, keys, joy, trig);
+            return;
+        }
+    }
+    if (input_hub_present)
+        *keys = *joy = *trig = 0;
+    else
+        read_apf(player, keys, joy, trig);
+}
+
+/* Coherent mouse snapshot of a slot.  The 74a-domain bridge writes
  * KEY/JOY/TRIG on separate cycles and our three uncached reads span
  * tens of CPU cycles, so a report landing mid-read can pair the new
  * counter with the old payload OR the old counter with the new payload.
@@ -163,18 +191,32 @@ static inline void read_apf(int player, uint32_t *keys, uint32_t *joy, uint32_t 
  * two consecutive identical 3-word snapshots before decoding.  Bounded:
  * reports arrive at mouse-report rate, orders of magnitude slower than
  * this loop, so the retry practically never triggers twice. */
-static inline void read_apf_mouse(uint32_t *key, uint32_t *joy, uint32_t *trig) {
-    read_apf(3, key, joy, trig);
+static inline void read_apf_mouse(int slot, uint32_t *key, uint32_t *joy, uint32_t *trig) {
+    read_apf(slot, key, joy, trig);
     for (int tries = 0; tries < 4; tries++) {
         uint32_t k2, j2, t2;
-        read_apf(3, &k2, &j2, &t2);
+        read_apf(slot, &k2, &j2, &t2);
         if (*key == k2 && *joy == j2 && *trig == t2)
             return;
         *key = k2; *joy = j2; *trig = t2;
     }
 }
 
+/* Interrupts off.  One decode per report, so none of its movement is lost. */
+static void ps2_poll(void) {
+    if (!ps2_active())      /* off: no clock read (a 64-bit divide) on every interrupt and poll */
+        return;
+    uint32_t now = of_timer_get_ms();
+    while (ps2_service(now)) {
+        uint32_t key, joy, trig;
+        if (ps2_slot(3, &key, &joy, &trig))
+            hid_mouse_decode(&mice[MOUSE_PS2], key, joy, trig);
+    }
+    ps2_tick(now);
+}
+
 void of_input_irq_service(void) {
+    ps2_poll();
     if (!input_hub_present) {
         snac_irq_ack();
         return;
@@ -186,7 +228,7 @@ void of_input_irq_service(void) {
      * the high word and pops the FIFO in RTL.  The current v1 pipeline
      * still computes app-visible pressed/released edges from of_input_poll()
      * so this ISR does not mutate of_input_states[]. */
-    int mouse_event = 0;
+    uint32_t changed = 0;
     for (int i = 0; i < 64; i++) {
         uint32_t status = INPUT_STATUS;
         if (!(status & INPUT_STATUS_PENDING))
@@ -204,30 +246,29 @@ void of_input_irq_service(void) {
         uint32_t hi = INPUT_FIFO_DATA1;
         input_hw_last_event_lo = lo;
         input_hw_last_event_hi = hi;
-        if (INPUT_EVENT_TYPE(hi) == INPUT_EVENT_SLOT_CHANGE &&
-            INPUT_EVENT_SLOT(hi) == 3u)
-            mouse_event = 1;
+        if (INPUT_EVENT_TYPE(hi) == INPUT_EVENT_SLOT_CHANGE)
+            changed |= 1u << INPUT_EVENT_SLOT(hi);
     }
 
-    /* Slot-3 change: decode the mouse report here so per-report deltas
+    /* A mouse's slot changed: decode the report here so per-report deltas
      * survive multiple hardware reports per frame.  Change records carry
      * no payload, so coalesced events yield one decode of the newest
      * report; the counter dedup keeps the poll-path fallback idempotent.
      * Runs with interrupts already disabled (trap context). */
-    if (mouse_event) {
+    for (int slot = 0; slot < DOCK_SLOTS; slot++) {
+        if (!(changed & (1u << slot)) ||
+            apf_input_type(INPUT_SLOT_KEY(slot)) != OF_INPUT_TYPE_MOUSE)
+            continue;
         uint32_t key, joy, trig;
-        read_apf_mouse(&key, &joy, &trig);
-        hid_mouse_decode(&hid_mouse, key, joy, trig);
+        read_apf_mouse(slot, &key, &joy, &trig);
+        hid_mouse_decode(&mice[slot], key, joy, trig);
     }
 }
 
 void of_input_vblank_service(void) {
+    ps2_poll();
     if (snac_is_active())
         snac_poll_if_due(SNAC_INPUT_POLL_INTERVAL_US);
-}
-
-static inline uint8_t apf_input_type(uint32_t key) {
-    return (uint8_t)(key >> 28);
 }
 
 /* Fill input state from raw values */
@@ -324,30 +365,37 @@ static void keyboard_disconnect(void) {
         keyboard_state.report_keys[i] = 0;
 }
 
-static void decode_keyboard(uint32_t key, uint32_t joy, uint32_t trig) {
-    if (apf_input_type(key) != OF_INPUT_TYPE_KEYBOARD) {
+/* All keyboards count as one. */
+typedef struct {
+    uint32_t keys[OF_KEYBOARD_WORDS];
+    uint8_t  report_keys[OF_KEYBOARD_REPORT_KEYS];
+    uint16_t modifiers;
+    uint8_t  present, n;
+} keyboard_sum_t;
+
+static void add_keyboard(keyboard_sum_t *sum, uint32_t key, uint32_t joy, uint32_t trig) {
+    if (apf_input_type(key) != OF_INPUT_TYPE_KEYBOARD)
+        return;
+    sum->present = 1;
+    sum->modifiers |= (uint16_t)key;
+    for (int i = 0; i < (int)OF_KEYBOARD_REPORT_KEYS; i++) {
+        uint8_t usage = (uint8_t)(i < 4 ? joy >> (24 - 8 * i) : trig >> (40 - 8 * i));
+        uint32_t bit = 1u << (usage & 31);
+        if (usage == 0 || (sum->keys[usage >> 5] & bit))
+            continue;
+        sum->keys[usage >> 5] |= bit;
+        if (sum->n < OF_KEYBOARD_REPORT_KEYS)
+            sum->report_keys[sum->n++] = usage;
+    }
+}
+
+static void decode_keyboard(const keyboard_sum_t *sum) {
+    if (!sum->present) {
         keyboard_disconnect();
         return;
     }
 
-    uint32_t curr_keys[OF_KEYBOARD_WORDS] = {0};
-    uint8_t report_keys[OF_KEYBOARD_REPORT_KEYS];
-
-    report_keys[0] = (uint8_t)((joy >> 24) & 0xFFu);
-    report_keys[1] = (uint8_t)((joy >> 16) & 0xFFu);
-    report_keys[2] = (uint8_t)((joy >> 8) & 0xFFu);
-    report_keys[3] = (uint8_t)(joy & 0xFFu);
-    report_keys[4] = (uint8_t)((trig >> 8) & 0xFFu);
-    report_keys[5] = (uint8_t)(trig & 0xFFu);
-
-    for (int i = 0; i < (int)OF_KEYBOARD_REPORT_KEYS; i++) {
-        uint8_t usage = report_keys[i];
-        if (usage != 0)
-            curr_keys[usage >> 5] |= 1u << (usage & 31);
-        keyboard_state.report_keys[i] = usage;
-    }
-
-    uint16_t modifiers = (uint16_t)(key & 0xFFFFu);
+    uint16_t modifiers = sum->modifiers;
 
     keyboard_state.present = 1;
     keyboard_state.reserved0 = 0;
@@ -356,33 +404,57 @@ static void decode_keyboard(uint32_t key, uint32_t joy, uint32_t trig) {
     keyboard_state.modifiers_released = (uint16_t)~modifiers & prev_keyboard_modifiers;
     prev_keyboard_modifiers = modifiers;
 
+    for (int i = 0; i < (int)OF_KEYBOARD_REPORT_KEYS; i++)
+        keyboard_state.report_keys[i] = sum->report_keys[i];
     for (int i = 0; i < (int)OF_KEYBOARD_WORDS; i++) {
-        keyboard_state.keys[i] = curr_keys[i];
-        keyboard_state.keys_pressed[i] = curr_keys[i] & ~prev_keyboard_keys[i];
-        keyboard_state.keys_released[i] = ~curr_keys[i] & prev_keyboard_keys[i];
-        prev_keyboard_keys[i] = curr_keys[i];
+        keyboard_state.keys[i] = sum->keys[i];
+        keyboard_state.keys_pressed[i] = sum->keys[i] & ~prev_keyboard_keys[i];
+        keyboard_state.keys_released[i] = ~sum->keys[i] & prev_keyboard_keys[i];
+        prev_keyboard_keys[i] = sum->keys[i];
     }
 }
 
 static void poll_hid_slots(void) {
     if (!input_hub_present) {
         keyboard_disconnect();
-        hid_mouse_disconnect(&hid_mouse);
+        for (int i = 0; i <= DOCK_SLOTS; i++)
+            hid_mouse_disconnect(&mice[i]);
         return;
     }
 
+    keyboard_sum_t sum = {0};
     uint32_t key, joy, trig;
-    read_apf(2, &key, &joy, &trig);
-    decode_keyboard(key, joy, trig);
+    uint32_t irq;
+    /* PS/2 off costs nothing here.  The one pass after it went off lets the
+     * mouse decoder see the empty slot and drop the device. */
+    static uint8_t ps2_seen;
+    int ps2_now = ps2_active();
+    if (ps2_now || ps2_seen) {
+        ps2_seen = (uint8_t)ps2_now;
+        irq = input_irq_save_local();
+        ps2_poll();
+        if (ps2_slot(2, &key, &joy, &trig))
+            add_keyboard(&sum, key, joy, trig);
+        if (!ps2_slot(3, &key, &joy, &trig))
+            key = joy = trig = 0;
+        hid_mouse_decode(&mice[MOUSE_PS2], key, joy, trig);
+        input_irq_restore_local(irq);
+    }
 
-    /* Poll-path fallback for the IRQ decode.  The register read and the
-     * decode must share one critical section: an IRQ decode of a newer
-     * report in between would let this stale snapshot re-pass the
-     * counter dedup and double-count its delta. */
-    uint32_t irq = input_irq_save_local();
-    read_apf_mouse(&key, &joy, &trig);
-    hid_mouse_decode(&hid_mouse, key, joy, trig);
-    input_irq_restore_local(irq);
+    for (int slot = 0; slot < DOCK_SLOTS; slot++) {
+        read_apf(slot, &key, &joy, &trig);
+        add_keyboard(&sum, key, joy, trig);
+
+        /* Poll-path fallback for the IRQ decode.  The register read and the
+         * decode must share one critical section: an IRQ decode of a newer
+         * report in between would let this stale snapshot re-pass the
+         * counter dedup and double-count its delta. */
+        irq = input_irq_save_local();
+        read_apf_mouse(slot, &key, &joy, &trig);
+        hid_mouse_decode(&mice[slot], key, joy, trig);
+        input_irq_restore_local(irq);
+    }
+    decode_keyboard(&sum);
 }
 
 void of_input_poll(void) {
@@ -400,8 +472,8 @@ void of_input_poll(void) {
 
         uint32_t apf1_keys, apf1_joy, apf1_trig;
         uint32_t apf2_keys, apf2_joy, apf2_trig;
-        read_apf(0, &apf1_keys, &apf1_joy, &apf1_trig);
-        read_apf(1, &apf2_keys, &apf2_joy, &apf2_trig);
+        read_pad(0, &apf1_keys, &apf1_joy, &apf1_trig);
+        read_pad(1, &apf2_keys, &apf2_joy, &apf2_trig);
 
         switch (assignment) {
         default:
@@ -431,11 +503,11 @@ void of_input_poll(void) {
     }
 
     uint32_t keys1, joy1, trig1;
-    read_apf(0, &keys1, &joy1, &trig1);
+    read_pad(0, &keys1, &joy1, &trig1);
     fill_apf_state(0, keys1, joy1, trig1);
 
     uint32_t keys2, joy2, trig2;
-    read_apf(1, &keys2, &joy2, &trig2);
+    read_pad(1, &keys2, &joy2, &trig2);
     fill_apf_state(1, keys2, joy2, trig2);
 
     poll_hid_slots();
@@ -449,7 +521,7 @@ void of_input_poll_p0(of_input_state_t *out) {
         const of_analogizer_state_t *anlg = of_analogizer_get_state();
         uint8_t assignment = anlg->snac_assignment & 0x3;
         uint32_t keys, joy, trig;
-        read_apf(0, &keys, &joy, &trig);
+        read_pad(0, &keys, &joy, &trig);
 
         if (assignment == 1) {
             fill_apf_state(0, keys, joy, trig);
@@ -464,7 +536,7 @@ void of_input_poll_p0(of_input_state_t *out) {
     }
 
     uint32_t keys, joy, trig;
-    read_apf(0, &keys, &joy, &trig);
+    read_pad(0, &keys, &joy, &trig);
     fill_apf_state(0, keys, joy, trig);
 
     poll_hid_slots();
@@ -493,7 +565,20 @@ int of_input_is_docked(void) {
 
 void of_input_read_mouse_state(of_mouse_state_t *out) {
     uint32_t irq = input_irq_save_local();
-    hid_mouse_read(&hid_mouse, out);
+    of_mouse_state_t one, unused;
+    if (!out)
+        out = &unused;
+    hid_mouse_read(&mice[0], out);
+    for (int i = 1; i <= DOCK_SLOTS; i++) {         /* all mice count as one */
+        hid_mouse_read(&mice[i], &one);
+        out->present |= one.present;
+        out->buttons |= one.buttons;
+        out->buttons_pressed |= one.buttons_pressed;
+        out->buttons_released |= one.buttons_released;
+        out->report_counter += one.report_counter;
+        out->dx += one.dx;
+        out->dy += one.dy;
+    }
     input_irq_restore_local(irq);
 }
 

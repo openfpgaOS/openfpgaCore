@@ -294,6 +294,10 @@ mf_ddio_bidir_12 isclk(
     wire    [15:0]  cont2_trig;
     wire    [15:0]  cont3_trig;
     wire    [15:0]  cont4_trig;
+`ifdef INCLUDE_PAD_MEM
+    wire    [3:0]   pad_addr;
+    wire    [31:0]  pad_word;
+`endif
         
 io_pad_controller ipm (
     .clk            ( clk_74a ),
@@ -313,6 +317,10 @@ io_pad_controller ipm (
     .cont2_trig         ( cont2_trig ),
     .cont3_trig         ( cont3_trig ),
     .cont4_trig         ( cont4_trig )
+`ifdef INCLUDE_PAD_MEM
+    ,.pad_addr          ( pad_addr ),
+    .pad_word           ( pad_word )
+`endif
 );
     
     
@@ -471,6 +479,10 @@ core_top ic (
     .cont2_trig             ( cont2_trig ),
     .cont3_trig             ( cont3_trig ),
     .cont4_trig             ( cont4_trig )
+`ifdef INCLUDE_PAD_MEM
+    ,.pad_addr              ( pad_addr ),
+    .pad_word               ( pad_word )
+`endif
     
 );
 

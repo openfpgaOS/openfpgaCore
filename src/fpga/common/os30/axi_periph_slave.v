@@ -170,6 +170,10 @@ module axi_periph_slave #(
     input wire [31:0]  cont4_key,
     input wire [31:0]  cont4_joy,
     input wire [15:0]  cont4_trig,
+`ifdef INCLUDE_PAD_MEM
+    output wire [3:0]  pad_addr,        // needs INCLUDE_LEAN_INPUT: its scanner reads the controllers here, not at cont1 to cont4
+    input  wire [31:0] pad_word,
+`endif
     // RTC from the APF bridge (clk_74a domain).  Latched once shortly after
     // boot when the host sends the RTC command and quasi-static afterwards;
     // the read mux gates the raw value on a 2FF-synced valid so the CPU can
@@ -246,12 +250,10 @@ module axi_periph_slave #(
     output reg         target_dataslot_write,
     output reg         target_dataslot_openfile,
     output reg         target_dataslot_getfile,
-    output reg  [15:0] target_dataslot_id,
-    output reg  [31:0] target_dataslot_slotoffset,
-    output reg  [31:0] target_dataslot_bridgeaddr,
-    output reg  [31:0] target_dataslot_length,
-    output reg  [31:0] target_buffer_param_struct,
-    output reg  [31:0] target_buffer_resp_struct,
+    output wire        ds_par_we,
+    output wire [2:0]  ds_par_wa,
+    output wire [31:0] ds_par_wd,
+    output reg         ds_par_far,
 
     // Audio FIFO status.  v2 routes the HW mixer directly into
     // audio_output, so the slave no longer drives sample writes — it
@@ -267,7 +269,7 @@ module axi_periph_slave #(
     // Always present (not macro-gated): a harmless additive MMIO that
     // no-ops if nothing consumes the strobe.
     output reg         audio_sample_wr,
-    output reg  [31:0] audio_sample_data,
+    output wire [31:0] audio_sample_data,
 
     // CRAM0 ownership mode register (0x4E000000 bit 0):
     //   0 = bridge owns CRAM0 (APF load/save transfers drive the chip)
@@ -286,9 +288,9 @@ module axi_periph_slave #(
     input  wire        mix_voice_ready,
     output reg  [4:0]  mix_voice_sel,    // derived per-write from addr[10:6]
     output reg  [3:0]  mix_voice_field,  // derived per-write from addr[5:2]
-    output reg  [31:0] mix_voice_wdata,
+    output wire [31:0] mix_voice_wdata,
     output reg         mix_irq_clear_wr,
-    output reg  [31:0] mix_irq_clear,
+    output wire [31:0] mix_irq_clear,
     output reg  [7:0]  mix_master_vol,
     output reg  [7:0]  mix_group_vol_0,
     output reg  [7:0]  mix_group_vol_1,
@@ -481,7 +483,13 @@ always @(posedge clk) begin
         snac_pin_in_meta <= 8'h00;
         snac_pin_in_sync <= 8'h00;
     end else begin
+`ifdef INCLUDE_ANALOGIZER_PS2
+        snac_pin_in_meta <= snac_pin_in & 8'hE8;                     // the pad's data line, clocks and data of keyboard and mouse
+`elsif INCLUDE_ANALOGIZER_VGA
+        snac_pin_in_meta <= {2'b00, snac_pin_in[5], 5'b00000};       // the pad's data line is the only input
+`else
         snac_pin_in_meta <= snac_pin_in;
+`endif
         snac_pin_in_sync <= snac_pin_in_meta;
     end
 end
@@ -507,19 +515,62 @@ assign snac_done            = 1'b0;
 assign snac_shift_clk       = 1'b0;
 assign snac_shift_mosi      = 1'b0;
 assign snac_shift_latch     = 1'b0;
+`ifdef INCLUDE_ANALOGIZER_VGA
+// One PlayStation pad, small. The firmware finds presses itself from one read to the next, so PRESSED and RELEASED read 0.
+wire        pad_clk, pad_cmd, pad_att_n;
+wire [31:0] pad_sticks;
+psx_pad pad (
+    .clk(clk), .ena(snac_hw_enable_reg), .fast(snac_hw_fast_reg),
+    .pad_clk(pad_clk), .pad_cmd(pad_cmd), .pad_att_n(pad_att_n), .pad_dat(snac_pin_in_sync[5]),
+    .buttons(snac_hw_buttons), .sticks(pad_sticks)
+);
+`ifdef INCLUDE_ANALOGIZER_PS2
+// Or a PS/2 keyboard and mouse: keyboard clock pin30, data bank0[7]; mouse clock pin31, data bank0[5]. The OS reads whole
+// frames at SNAC_HW_RAW_BUTTONS (0x180) and gets an input interrupt while there are any.
+wire        ps2_on, ps2_kclk_low, ps2_mclk_low, ps2_dat_low;
+wire [15:0] ps2_q;
+ps2_port ps2 (
+    .clk(clk), .reset(reset), .tick(cycle_counter[14:0]), .port_free(state == S_IDLE),
+    .wr_ctrl(sysreg_wr_fire && req_addr[8] && req_addr[7:2] == 6'd24), .wr_frame(sysreg_wr_fire && req_addr[8] && req_addr[7:2] == 6'd33),
+    .wdata(req_wdata[10:0]),
+    .pop((state == S_PERIPH_RD) && can_push_beat && req_is_sysreg && req_addr[8] && (req_addr[7:2] == 6'd32)),
+    .q(ps2_q), .on(ps2_on),
+    .kclk(snac_pin_in_sync[6]), .kdat(snac_pin_in_sync[5]), .mclk(snac_pin_in_sync[7]), .mdat(snac_pin_in_sync[3]),
+    .kclk_low(ps2_kclk_low), .mclk_low(ps2_mclk_low), .dat_low(ps2_dat_low)
+);
+assign snac_hw_pin_out = ps2_on ? 8'h03 : {pad_cmd, pad_clk, 5'b00001, pad_att_n};
+assign snac_hw_pin_dir = ps2_on ? {ps2_mclk_low, ps2_kclk_low, 2'b00, ps2_dat_low, 3'b011} : 8'hC3;
+`else
+assign snac_hw_pin_out = {pad_cmd, pad_clk, 5'b00001, pad_att_n};     // [1]: the second pad is never asked
+assign snac_hw_pin_dir = 8'hC3;
+`endif
+assign snac_hw_lx = {~pad_sticks[7],  pad_sticks[6:0],   8'h00};
+assign snac_hw_ly = {~pad_sticks[15], pad_sticks[14:8],  8'h00};
+assign snac_hw_rx = {~pad_sticks[23], pad_sticks[22:16], 8'h00};
+assign snac_hw_ry = {~pad_sticks[31], pad_sticks[30:24], 8'h00};
+`else
 assign snac_hw_pin_out      = 8'h00;
 assign snac_hw_pin_dir      = 8'h00;
 assign snac_hw_buttons      = 16'h0000;
+`endif
+`ifdef INCLUDE_ANALOGIZER_PS2
+assign snac_hw_raw_buttons  = ps2_q;
+assign snac_hw_valid        = 1'b0;
+assign snac_hw_irq_pending  = ps2_q[15];
+`else
 assign snac_hw_raw_buttons  = 16'h0000;
 assign snac_hw_valid        = 1'b0;
 assign snac_hw_irq_pending  = 1'b0;
+`endif
 assign snac_hw_debug_status = 8'h00;
 assign snac_hw_pressed      = 16'h0000;
 assign snac_hw_released     = 16'h0000;
+`ifndef INCLUDE_ANALOGIZER_VGA
 assign snac_hw_rx           = 16'h0000;
 assign snac_hw_ry           = 16'h0000;
 assign snac_hw_lx           = 16'h0000;
 assign snac_hw_ly           = 16'h0000;
+`endif
 `else
 snac_shifter snac_shift (
     .clk(clk),
@@ -658,9 +709,15 @@ always @(*) begin
     end
 end
 
+`ifdef INCLUDE_ANALOGIZER_PS2
+assign snac_pin_out = snac_hw_pin_out;                                // counts with snac_enable only
+assign snac_pin_dir = snac_hw_pin_dir;
+assign snac_enable  = snac_hw_enable_reg | ps2_on;
+`else
 assign snac_pin_out = snac_hw_enable_reg ? snac_hw_pin_out : snac_pin_out_mux;
 assign snac_pin_dir = snac_hw_enable_reg ? snac_hw_pin_dir : snac_pin_dir_mux;
 assign snac_enable  = snac_en_reg | snac_hw_enable_reg;
+`endif
 
 // ============================================
 // BRAM (32KB = 8192 x 32-bit words)
@@ -723,16 +780,17 @@ reg [9:0]  analog_fb_height_reg;
 reg [15:0] analog_fb_stride_reg;
 reg [2:0] video_scaler_slot_reg;
 
-reg [15:0] ds_slot_id_reg;
-reg [31:0] ds_slot_offset_reg;
-reg [31:0] ds_bridge_addr_reg;
-reg [31:0] ds_length_reg;
-reg [31:0] ds_param_addr_reg;
-reg [31:0] ds_resp_addr_reg;
 
 reg [7:0] pal_index_reg;
 
 // Hardware timer — countdown with auto-reload
+(* ramstyle = "MLAB, no_rw_check" *) reg [31:0] ds_mem [0:7];
+reg ds_copy; reg [2:0] ds_copy_at; reg [2:0] ds_copy_cmd;
+wire [2:0] ds_ra = ds_copy ? ds_copy_at : req_addr[4:2];
+wire [31:0] ds_word = ds_mem[ds_ra];
+wire ds_wr = sysreg_wr_fire && !req_addr[8] && req_addr[7:5]==3'b001 && req_addr[4:2]<3'd6;
+always @(posedge clk) if (ds_wr) ds_mem[req_addr[4:2]] <= {req_addr[4:2]==3'd0 ? 16'd0 : req_wdata[31:16], req_wdata[15:0]};
+assign ds_par_we = ds_copy; assign ds_par_wa = ds_copy_at; assign ds_par_wd = ds_word;
 reg [31:0] timer_period;
 reg [31:0] timer_counter;
 reg        timer_enable;
@@ -1158,6 +1216,10 @@ reg  [11:0] input_chg;       // {trigger, joystick, key} of pad 4, 3, 2, 1
 wire        iscan_port = (state == S_IDLE);          // the CPU reads in other states only
 wire [31:0] input_mem_q = input_mem[iscan_port ? iscan_word : {input_slot_sel[1:0], input_field_sel}];
 wire        iscan_store = (iscan_phase == 3'd7) && iscan_port && iscan_same && iscan_diff && (iscan_word[1:0] != 2'd0);
+`ifdef INCLUDE_PAD_MEM
+assign pad_addr = iscan_word;
+always @(*) iscan_src = pad_word;
+`else
 always @(*) begin
     case (iscan_word)
         {2'd1, 2'd1}: iscan_src = cont1_key;
@@ -1174,6 +1236,7 @@ always @(*) begin
         default:      iscan_src = {16'b0, cont4_trig};
     endcase
 end
+`endif
 always @(posedge clk) begin
     if (reset) begin
         iscan_word  <= 4'd0;
@@ -1472,22 +1535,10 @@ always @(posedge clk) begin
         pal_data <= 0;
         pal_commit <= 0;
         pal_index_reg <= 0;
-        ds_slot_id_reg <= 0;
-        ds_slot_offset_reg <= 0;
-        ds_bridge_addr_reg <= 0;
-        ds_length_reg <= 0;
-        ds_param_addr_reg <= 0;
-        ds_resp_addr_reg <= 0;
         target_dataslot_read <= 0;
         target_dataslot_write <= 0;
         target_dataslot_openfile <= 0;
         target_dataslot_getfile <= 0;
-        target_dataslot_id <= 0;
-        target_dataslot_slotoffset <= 0;
-        target_dataslot_bridgeaddr <= 0;
-        target_dataslot_length <= 0;
-        target_buffer_param_struct <= 0;
-        target_buffer_resp_struct <= 0;
         ds_cmd_active <= 0;
         ds_ack_latched <= 0;
         ds_done_latched <= 0;
@@ -1495,7 +1546,7 @@ always @(posedge clk) begin
         ds_done_seen_low <= 1;
         ds_err_latched <= 0;
         shutdown_ack <= 0;
-        timer_period <= 0;
+        timer_period <= 0; ds_copy <= 0; ds_copy_at <= 0; ds_copy_cmd <= 0; ds_par_far <= 0;
         timer_counter <= 0;
         timer_enable <= 0;
         timer_irq_pending <= 0;
@@ -1538,15 +1589,23 @@ always @(posedge clk) begin
 
         // Hardware timer countdown
         if (timer_enable && timer_period != 0) begin
-            if (timer_counter == 0) begin
-                timer_counter <= timer_period - 1;
+            if (timer_counter == 1) begin
+                timer_counter <= timer_period;
                 timer_irq_pending <= 1;
             end else begin
                 timer_counter <= timer_counter - 1;
             end
         end
 
-        if (target_ack_s) begin
+        if (ds_copy) begin
+            ds_copy_at <= ds_copy_at + 1'b1;
+            if (ds_copy_at == 3'd1) ds_par_far <= ds_word[31];
+            if (ds_copy_at == 3'd6) begin
+                ds_copy <= 0;
+                target_dataslot_read <= ds_copy_cmd==3'd1; target_dataslot_write <= ds_copy_cmd==3'd2;
+                target_dataslot_openfile <= ds_copy_cmd==3'd3; target_dataslot_getfile <= ds_copy_cmd==3'd4;
+            end
+        end else if (target_ack_s) begin
             target_dataslot_read <= 0;
             target_dataslot_write <= 0;
             target_dataslot_openfile <= 0;
@@ -1601,31 +1660,13 @@ always @(posedge clk) begin
                     fb_ready_idx <= req_wdata[2:1];
                     fb_swap_pending <= 1'b1;
                 end
-                6'd8: ds_slot_id_reg <= req_wdata[15:0];
-                6'd9: ds_slot_offset_reg <= req_wdata;
-                6'd10: ds_bridge_addr_reg <= req_wdata;
-                6'd11: ds_length_reg <= req_wdata;
-                6'd12: ds_param_addr_reg <= req_wdata;
-                6'd13: ds_resp_addr_reg <= req_wdata;
                 6'd14: begin
-                    if (!(target_dataslot_read || target_dataslot_write || target_dataslot_openfile || target_ack_s)) begin
-                        target_dataslot_id <= ds_slot_id_reg;
-                        target_dataslot_slotoffset <= ds_slot_offset_reg;
-                        target_dataslot_bridgeaddr <= ds_bridge_addr_reg;
-                        target_dataslot_length <= ds_length_reg;
-                        target_buffer_param_struct <= ds_param_addr_reg;
-                        target_buffer_resp_struct <= ds_resp_addr_reg;
+                    if (!(ds_copy || target_dataslot_read || target_dataslot_write || target_dataslot_openfile || target_ack_s)) begin
+                        ds_copy <= 1; ds_copy_at <= 0; ds_copy_cmd <= req_wdata[2:0];
                         target_dataslot_read <= 0;
                         target_dataslot_write <= 0;
                         target_dataslot_openfile <= 0;
                         target_dataslot_getfile <= 0;
-                        case (req_wdata[2:0])
-                            3'd1: target_dataslot_read <= 1;
-                            3'd2: target_dataslot_write <= 1;
-                            3'd3: target_dataslot_openfile <= 1;
-                            3'd4: target_dataslot_getfile <= 1;
-                            default: ;
-                        endcase
                         // Reset status latches for new command
                         ds_cmd_active <= 1;
                         ds_ack_latched <= 0;
@@ -1716,7 +1757,7 @@ always @(posedge clk) begin
                 // Hardware timer (0xB4-0xB8)
                 6'd45: begin  // TIMER_PERIOD (0xB4)
                     timer_period <= req_wdata;
-                    timer_counter <= req_wdata - 1;
+                    timer_counter <= req_wdata;
                 end
                 6'd46: begin  // TIMER_CTRL (0xB8)
                     timer_enable <= req_wdata[0];
@@ -1752,6 +1793,9 @@ always @(posedge clk) begin
 
         if (sysreg_wr_fire && req_addr[8]) begin
             case (req_addr[7:2])
+`ifdef INCLUDE_ANALOGIZER_VGA
+                6'd24: {snac_hw_fast_reg, snac_hw_enable_reg} <= {req_wdata[2], req_wdata[0]}; // SNAC_HW_CTRL (0x160)
+`endif
 `ifdef INCLUDE_ANALOGIZER
                 6'd24: begin  // SNAC_HW_CTRL (0x160) — bit 1 reserved
                     snac_hw_enable_reg <= req_wdata[0];
@@ -1948,12 +1992,12 @@ always @(*) begin
             6'd7:  sysreg_rdata = {bridge_dbg_wcnt_s[31], 31'b0};
 `else
             6'd7:  sysreg_rdata = bridge_dbg_wcnt_s;
-            6'd8:  sysreg_rdata = {16'b0, ds_slot_id_reg};
-            6'd9:  sysreg_rdata = ds_slot_offset_reg;
-            6'd10: sysreg_rdata = ds_bridge_addr_reg;
-            6'd11: sysreg_rdata = ds_length_reg;
-            6'd12: sysreg_rdata = ds_param_addr_reg;
-            6'd13: sysreg_rdata = ds_resp_addr_reg;
+            6'd8:  sysreg_rdata = ds_word;
+            6'd9:  sysreg_rdata = ds_word;
+            6'd10: sysreg_rdata = ds_word;
+            6'd11: sysreg_rdata = ds_word;
+            6'd12: sysreg_rdata = ds_word;
+            6'd13: sysreg_rdata = ds_word;
 `endif
             6'd15: sysreg_rdata = {24'b0, dataslot_irq_pending, bridge_wr_idle,
                                     ~target_ack_s, ds_err_latched,
@@ -2214,6 +2258,7 @@ reg [3:0] req_region;
 assign geometry_reg_wr=(state==S_PERIPH_WR) && (req_region==REGION_GEOMETRY);
 assign geometry_reg_addr=req_addr[11:2];
 assign geometry_reg_wdata=req_wdata;
+assign mix_irq_clear=req_wdata; assign mix_voice_wdata=req_wdata; assign audio_sample_data=req_wdata;
 assign geometry_reg_wstrb=req_wstrb;
 
 wire req_is_ram    = (req_region == REGION_RAM);
@@ -2381,9 +2426,7 @@ always @(posedge clk or posedge reset) begin
         mix_voice_wr           <= 1'b0;
         mix_voice_sel          <= 5'd0;
         mix_voice_field        <= 4'd0;
-        mix_voice_wdata        <= 32'd0;
         mix_irq_clear_wr       <= 1'b0;
-        mix_irq_clear          <= 32'd0;
         mix_master_vol         <= 8'hFF;
         mix_group_vol_0        <= 8'hFF;
         mix_group_vol_1        <= 8'hFF;
@@ -2393,7 +2436,6 @@ always @(posedge clk or posedge reset) begin
 
         // CPU PCM sample push strobe (AUDIO_PCM_SAMPLE)
         audio_sample_wr   <= 1'b0;
-        audio_sample_data <= 32'd0;
 
         // Self-tuning clock request strobe (HPS_CLK_CTRL write)
         hps_clkreq_wr    <= 1'b0;
@@ -2606,7 +2648,6 @@ always @(posedge clk or posedge reset) begin
                      * so legacy probes don't raise a bus fault. */
                     if (req_is_audio && req_addr[4:2] == 3'd1) begin
                         audio_sample_wr   <= 1'b1;
-                        audio_sample_data <= req_wdata;
                     end
                     if (req_is_cram0 && req_addr[3:2] == 2'd0)
                         cram0_mode <= req_wdata[0];
@@ -2636,7 +2677,6 @@ always @(posedge clk or posedge reset) begin
                             mix_voice_wr    <= 1'b1;
                             mix_voice_sel   <= req_addr[10:6];
                             mix_voice_field <= req_addr[5:2];
-                            mix_voice_wdata <= req_wdata;
                         end else if (req_addr[7] == 1'b0) begin
                             case (req_addr[6:2])
                                 5'h00: mix_master_vol         <= req_wdata[7:0];
@@ -2648,7 +2688,6 @@ always @(posedge clk or posedge reset) begin
                                 5'h06: mix_voice_group_packed[63:32] <= req_wdata;
                                 5'h08: mix_enable             <= req_wdata[0];
                                 5'h09: begin
-                                    mix_irq_clear    <= req_wdata;
                                     mix_irq_clear_wr <= 1'b1;
                                 end
                                 default: ;

@@ -248,3 +248,56 @@ DEFS += INCLUDE_ROW_FLOW INCLUDE_TRI_AHEAD
 # Blended pixels read and mix ahead, four words of the picture at a time; light texels are answered during a base texture fill.
 DEFS += INCLUDE_BLEND_AHEAD INCLUDE_CB_WINDOW4 INCLUDE_TEX_HUM INCLUDE_TEX_B_FIRST
 endif
+# Analogizer on os30: the 640x480 picture for a VGA monitor and one PlayStation pad. ANALOGIZER_VGA=1 in addition to
+# SDRAM_158=1 GPU_FLOW=1 BLEND_FLOW=1, own image (os30v) and own seed. No TV modes, no other controllers.
+# Tests: make psx-pad vga-pins in src/fpga/test.
+ifeq ($(ANALOGIZER_VGA),1)
+ifneq ($(VARIANT)$(filter 1,$(SDRAM_158))$(filter 1,$(BLEND_FLOW)),os3011)
+$(error ANALOGIZER_VGA=1 is made for os30 with SDRAM_158=1 GPU_FLOW=1 BLEND_FLOW=1)
+endif
+JOB         := os30-vga-sdram158
+BITSTREAM   := os30v
+SEED_FILE   := seeds/os30-vga-sdram158.seed
+PROFILE_QSF += fastpath/analogizer-vga.qsf
+DEFS += INCLUDE_ANALOGIZER_VGA
+endif
+# Keyboard and mouse at the dock on os30: DOCK_INPUT=1 in addition to SDRAM_158=1 GPU_FLOW=1 BLEND_FLOW=1, with or without
+# ANALOGIZER_VGA=1. The dock sends them as controllers 3 and 4. All four controllers then wait in one small memory, which
+# takes the place of the registers of 1 and 2.
+ifeq ($(DOCK_INPUT),1)
+ifneq ($(VARIANT)$(filter 1,$(SDRAM_158))$(filter 1,$(BLEND_FLOW)),os3011)
+$(error DOCK_INPUT=1 is made for os30 with SDRAM_158=1 GPU_FLOW=1 BLEND_FLOW=1)
+endif
+JOB         := $(if $(filter 1,$(ANALOGIZER_VGA)),os30-vga-dock-sdram158,os30-dock-sdram158)
+BITSTREAM   := $(if $(filter 1,$(ANALOGIZER_VGA)),os30w,os30k)
+SEED_FILE   := seeds/$(JOB).seed
+DEFS += INCLUDE_PAD_MEM
+endif
+# A PS/2 keyboard and mouse on the Analogizer's controller port in place of the pad, chosen in the menu (0x14): ANALOGIZER_PS2=1
+# in addition to ANALOGIZER_VGA=1 DOCK_INPUT=1. The OS must have targets/pocket/ps2.c.
+ifeq ($(ANALOGIZER_PS2),1)
+ifneq ($(filter 1,$(ANALOGIZER_VGA))$(filter 1,$(DOCK_INPUT)),11)
+$(error ANALOGIZER_PS2=1 needs ANALOGIZER_VGA=1 DOCK_INPUT=1)
+endif
+JOB         := os30-vga-dock-ps2-sdram158
+BITSTREAM   := os30p
+SEED_FILE   := seeds/$(JOB).seed
+PROFILE_QSF += fastpath/analogizer-ps2.qsf
+DEFS += INCLUDE_ANALOGIZER_PS2
+endif
+# Bilinear texture filter and dithering of shaded colours: TEX_BILINEAR=1 in addition to all of the options above, own seed.
+# Bit 1 of the texture route register (off after reset) switches both on; it is the bit of the dithered filter it replaces.
+# Quartus once removed registers of the filter although the source was right: compare the removed registers and the memory
+# widths in the synthesis report with those of the last release before an image goes on a Pocket.
+ifeq ($(TEX_BILINEAR),1)
+ifneq ($(filter 1,$(ANALOGIZER_PS2)),1)
+$(error TEX_BILINEAR=1 needs ANALOGIZER_VGA=1 DOCK_INPUT=1 ANALOGIZER_PS2=1)
+endif
+JOB         := os30-vga-dock-ps2-sdram158-bilinear
+BITSTREAM   := os30b
+SEED_FILE   := seeds/$(JOB).seed
+DEFS += INCLUDE_TEX_BILINEAR INCLUDE_OUT_DITHER
+# The CPU of this image: the late branch as above and two shorter paths.
+CPU_TIMING_PATCH   := $(VEXII_DIR)/../os30-bilinear-timing.patch
+TIMING_CPU_OUT_SHA := $(BILINEAR_CPU_OUT_os30)
+endif

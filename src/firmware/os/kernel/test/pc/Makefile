@@ -23,7 +23,7 @@
 SYSCALL_C := ../../syscall.c
 CFLAGS    := -O1 -g -Wall -Wextra -Wno-unused-parameter
 
-.PHONY: run clean
+.PHONY: run clean biquad
 run: test_mmap
 	./test_mmap
 
@@ -36,5 +36,13 @@ test_mmap: test_mmap.c extracted.inc
 replay: replay.c extracted.inc
 	$(CC) $(CFLAGS) -o $@ replay.c
 
+# The boot-time sample filter against its 64-bit reference.
+biquad.inc: ../../bank_preload.c
+	awk '/^#define BQ_/ { print } /^__attribute__\(\(noinline, aligned/ { emit = 1 } emit { print } emit && /^}/ { emit = 0; done = 1 } END { if (!done) exit 1 }' $< > $@
+
+biquad: test_biquad.c biquad.inc
+	$(CC) $(CFLAGS) -O2 -o test_biquad test_biquad.c
+	./test_biquad
+
 clean:
-	rm -f test_mmap replay extracted.inc extracted.inc.part1 extracted.inc.part2
+	rm -f test_mmap replay test_biquad biquad.inc extracted.inc extracted.inc.part1 extracted.inc.part2

@@ -8,3 +8,6 @@ FASTPATH_CPU_OUT_os30 := 830be6f34876235c044015af06e122902eaca4451ded96da42c097e
 # The same netlists after <variant>-latebranch-timing.patch instead: a conditional branch does not wait for a load.
 LATEBRANCH_CPU_OUT_os25 := e59528229e62bf32ec26cf2e6273fd494ab47bc720115681771517ffda49650e
 LATEBRANCH_CPU_OUT_os30 := 1eb321b8f3c5d7feabdca5adc879a6f98e907fe0d1968d196e22e3bd9cd807e5
+# After os30-bilinear-timing.patch: the late branch and two shorter paths, an instruction that waits for older ones (fence) sees
+# them from a register, and the branch prediction does not wait for the second decode stage.
+BILINEAR_CPU_OUT_os30 := 9bb069bf1dae34c03a893aceb8bc0afcc5e165bb7d60a4e4f031e8e1e1f8973c

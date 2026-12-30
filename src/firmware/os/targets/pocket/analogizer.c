@@ -15,6 +15,8 @@
 #include "analogizer.h"
 #include "save.h"
 #include "snac.h"
+#include "ps2.h"
+#include "timer.h"
 #include "syscall.h"
 #include "video.h"   /* of_video_set_display_mode for the Pocket LCD mode */
 #include <stddef.h>
@@ -41,6 +43,7 @@ static int snac_type_supported(uint8_t type) {
     case SNAC_SNES_SWAP:
     case SNAC_PSX:
     case SNAC_PSX_FAST:
+    case SNAC_PS2:
         return 1;
     default:
         return 0;
@@ -87,10 +90,14 @@ static void analogizer_write_settings(uint32_t packed) {
 }
 
 static void analogizer_init_snac(void) {
-    if (anlg_state.snac_type != SNAC_NONE)
-        snac_init(anlg_state.snac_type);
-    else
-        snac_init(SNAC_NONE);
+    int ps2 = anlg_state.snac_type == SNAC_PS2;
+    uint32_t irq;
+    __asm__ volatile("csrrci %0, mstatus, 0x8" : "=r"(irq) :: "memory");
+    ps2_enable(0, of_timer_get_ms());
+    snac_init(ps2 ? SNAC_NONE : anlg_state.snac_type);
+    ps2_enable(ps2, of_timer_get_ms());
+    if (irq & 0x8u)
+        __asm__ volatile("csrrsi zero, mstatus, 0x8" ::: "memory");
 }
 
 static void analogizer_read_hardware_defaults(void) {

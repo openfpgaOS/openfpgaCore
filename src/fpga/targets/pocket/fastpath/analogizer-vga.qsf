@@ -1,0 +1,2 @@
+# The pad reader of ANALOGIZER_VGA=1 (os30).
+set_global_assignment -name VERILOG_FILE ../../common/psx_pad.v

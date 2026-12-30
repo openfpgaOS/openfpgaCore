@@ -6,5 +6,6 @@
 ../../common/gpu_color_depth_cache.sv ../../common/os30/gpu_color_depth_cache.sv
 ../../common/gpu_core.v ../../common/os30/gpu_core.v
 ../../common/gpu_tex_cache.v ../../common/os30/gpu_tex_cache.v
+core_bridge_cmd.v os30/core_bridge_cmd.v
 core_top.v os30/core_top.v
 io_sdram.v os30/io_sdram.v

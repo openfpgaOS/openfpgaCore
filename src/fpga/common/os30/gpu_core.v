@@ -540,6 +540,17 @@ reg [25:0] palookup_base;
 `ifdef INCLUDE_TEX_DITHER
 reg tex_dither_switch = 1'b0;
 `endif
+`ifdef INCLUDE_OUT_DITHER
+// Dither of shaded colours (GPU_TEX_MEM_ROUTE bit 2). The part of the light product that RGB565 cannot hold decides together with a
+// 4 x 4 pattern on the screen whether a channel is rounded up. The pattern's value travels in the place of the colormap id.
+`ifdef OUT_DITHER_FORCE
+reg out_dither_switch = 1'b1;
+`else
+reg out_dither_switch = 1'b0;
+`endif
+reg [2:0] p1_dith, p2_dith, p2h1_dith, p2h2_dith;
+reg [8:0] p2_frac;
+`endif
 reg gpu_tex_mem_route;
 
 // Fast-texture upload state.  gpu_tex_mem_up_ptr is the running word pointer
@@ -785,6 +796,17 @@ always @(posedge clk) begin
                         gpu_tex_mem_route <= reg_wdata[0];
 `ifdef INCLUDE_TEX_DITHER
                     tex_dither_switch <= reg_wdata[1];
+`endif
+`ifdef INCLUDE_OUT_DITHER
+`ifdef OUT_DITHER_FORCE
+                    out_dither_switch <= 1'b1;
+`else
+`ifdef INCLUDE_TEX_BILINEAR
+                    out_dither_switch <= reg_wdata[2] || reg_wdata[1];
+`else
+                    out_dither_switch <= reg_wdata[2];
+`endif
+`endif
 `endif
                 end
                 4'd15: begin // GPU_TEX_MEM_UP_DATA: write data word, auto-inc ptr
@@ -3899,6 +3921,42 @@ function [15:0] gs_rgb565_scale;
 endfunction
 `endif
 
+`ifdef INCLUDE_OUT_DITHER
+// The next three bits of the products of gs_rgb565_scale
+function [8:0] gs_rgb565_frac;
+    input [15:0] texel;
+    input [5:0]  sr;
+    input [6:0]  sg;
+    input [5:0]  sb;
+    input        rgb;
+    reg   [11:0] pr, pb;
+    reg   [12:0] pg;
+    reg   [6:0]  er, eb;
+    begin
+        er = rgb ? {1'b0, sr} : sg;
+        eb = rgb ? {1'b0, sb} : sg;
+        pr = texel[15:11] * er;
+        pg = texel[10:5]  * sg;
+        pb = texel[4:0]   * eb;
+        gs_rgb565_frac = rgb ? {pr[4:2], pg[5:3], pb[4:2]} : {pr[5:3], pg[5:3], pb[5:3]};
+    end
+endfunction
+// Never above full scale: the largest product has no fraction.
+function [15:0] out_dither_round;
+    input [15:0] c;
+    input [8:0]  f;
+    input [2:0]  d;
+    reg   [7:0]  r, b;
+    reg   [8:0]  g;
+    begin
+        r = {c[15:11], f[8:6]} + {5'd0, d};
+        g = {c[10:5],  f[5:3]} + {6'd0, d};
+        b = {c[4:0],   f[2:0]} + {5'd0, d};
+        out_dither_round = {r[7:3], g[8:3], b[7:3]};
+    end
+endfunction
+`endif
+
 // Truecolor per-channel Gouraud: scale each RGB565 texel channel by its own
 // interpolated vertex-colour channel (r 5b, g 6b, b 5b).  scale = ch+1 so a
 // full-range vertex colour (31,63,31) is identity (texel passes through), and
@@ -5628,7 +5686,6 @@ reg [GPU_ADDR_W-1-CBW_LOW:0] cbq_line, cbq_seen;
 reg                          cbq_go, cbq_new, cbq_age;
 reg                          cbw_new;
 `ifdef INCLUDE_BLEND_READAHEAD
-(* ramstyle = "MLAB, no_rw_check" *) reg [31:0] cbw_word [0:(1<<(CBW_MAX+CBS))-1];   // written below, never read in the clock after the write of the same word
 `else
 `ifdef INCLUDE_LEAN_QUEUES
 // A fill ends with FBSS_CB_RESOLVE and FBSS_IDLE before the next look, so no
@@ -6612,7 +6669,7 @@ wire cbw_p3_acc_same_w = fb_acc_valid && (fb_acc_addr == p3_fb_word_addr_w);
 `endif
 wire cbw_p3_acc_owned_w = (CBW_WORDS > 1) && cbw_p3_acc_same_w
                       && (p3_fb_addr[1] ? (&fb_acc_mask[3:2]) : (&fb_acc_mask[1:0]));
-wire [31:0] cbw_p3_word_w = cbw_word[cbw_p3_idx];
+wire [31:0] cbw_p3_word_w; rv_ram ram_cbw_p3_word_w(.clk(clk),.we(cbw_fill_busy && blend_rvalid),.wa(cbw_fill_at),.d(blend_rdata),.ra(cbw_p3_idx),.q(cbw_p3_word_w));
 `ifdef INCLUDE_LEAN_QUEUES
 `ifdef VERILATOR
 reg cbw_wr_prev;
@@ -6649,7 +6706,7 @@ reg  cbw_wr_last;      // the window memory was written at the last edge: not re
 `ifdef INCLUDE_BLEND_RESTART
 always @(posedge clk) begin cbw_wr_last <= cbw_fill_busy && blend_rvalid; cbw_wr_idx <= cbw_fill_at; end
 `ifdef INCLUDE_BLEND_READAHEAD
-always @(posedge clk) if (cbw_fill_busy && blend_rvalid) cbw_word[cbw_fill_at] <= blend_rdata;
+wire cbw_we = cbw_fill_busy && blend_rvalid;
 `endif
 `else
 always @(posedge clk) begin cbw_wr_last <= (fbss == FBSS_CB_FILLR) && blend_rvalid; cbw_wr_idx <= cbw_fill_at; end
@@ -6658,7 +6715,7 @@ wire ba_idx_m1 = (CBS == 1) && cbw_base1 == p2b_fb_addr[GPU_ADDR_W-1:CBW_LOW];
 wire ba_idx_m = ba_idx_m1 || cbw_base == p2b_fb_addr[GPU_ADDR_W-1:CBW_LOW];
 wire [CBW_MAX-1:0] ba_idx_l = (CBW_LG == 0) ? {CBW_MAX{1'b0}} : p2b_fb_addr[CBW_MAX+1:2] & CBW_ARLEN;
 wire [CBW_MAX+CBS-1:0] ba_idx = (CBS == 1) ? {ba_idx_m1, ba_idx_l} : ba_idx_l;
-wire [31:0] ba_word = cbw_word[ba_idx];
+wire [31:0] ba_word; rv_ram ram_ba_word(.clk(clk),.we(cbw_fill_busy && blend_rvalid),.wa(cbw_fill_at),.d(blend_rdata),.ra(ba_idx),.q(ba_word));
 wire        ba_acc  = fb_acc_valid && p2b_is_acc_w;
 wire [15:0] ba_win_half  = p2b_fb_addr[1] ? ba_word[31:16] : ba_word[15:0];
 wire [15:0] ba_acc_half  = p2b_fb_addr[1] ? fb_acc_data[31:16] : fb_acc_data[15:0];
@@ -6683,7 +6740,7 @@ wire be_idx_m1 = (CBS == 1) && cbw_base1 == be_addr[GPU_ADDR_W-1:CBW_LOW];
 wire be_idx_m = be_idx_m1 || cbw_base == be_addr[GPU_ADDR_W-1:CBW_LOW];
 wire [CBW_MAX-1:0] be_idx_l = (CBW_LG == 0) ? {CBW_MAX{1'b0}} : be_addr[CBW_MAX+1:2] & CBW_ARLEN;
 wire [CBW_MAX+CBS-1:0] be_idx = (CBS == 1) ? {be_idx_m1, be_idx_l} : be_idx_l;
-wire [31:0] be_word = cbw_word[be_idx];
+wire [31:0] be_word; rv_ram ram_be_word(.clk(clk),.we(cbw_fill_busy && blend_rvalid),.wa(cbw_fill_at),.d(blend_rdata),.ra(be_idx),.q(be_word));
 wire        be_acc  = fb_acc_valid && (fb_acc_addr[GPU_ADDR_W-1:2] == be_addr[GPU_ADDR_W-1:2]);
 wire [15:0] be_win_half = be_addr[1] ? be_word[31:16] : be_word[15:0];
 wire [15:0] be_acc_half = be_addr[1] ? fb_acc_data[31:16] : fb_acc_data[15:0];
@@ -6723,6 +6780,10 @@ wire        cb_stale_p2b_w = p3_commit_land_w
 // the edge that set the flag).
 wire [15:0] cb_acc_dst_w   = p3_fb_addr[1] ? fb_acc_data[31:16]
                                            : fb_acc_data[15:0];
+`ifdef VERILATOR
+always @(posedge clk) if (reset_n && !soft_reset && p2b_valid && sp_blend && (hlp_fast_r != hlp_blend_product(p2b_color[15:11],p2b_cb_dst[15:11],hlp_blend_mode,hlp_fast_alpha) ||
+    hlp_fast_g != hlp_blend_product(p2b_color[10:5],p2b_cb_dst[10:5],hlp_blend_mode,hlp_fast_alpha))) $fatal(1, "Early blend factors differ");
+`endif
 // STAGE 2 (p2b->p3 shift) / RESOLVE share one set of 6 multiplies,
 // operand-muxed on REGISTERED STATE COMPARES only — a multi-term refresh
 // decode ahead of the multipliers cost -1.5 ns (sp_truecolor -> cb_sr), so
@@ -6731,13 +6792,13 @@ wire [15:0] cb_acc_dst_w   = p3_fb_addr[1] ? fb_acc_data[31:16]
 wire [15:0] cbm_src_w   = (fbss == FBSS_CB_RESOLVE) ? p3_color : p2b_color;
 wire [15:0] cbm_dst_w   = (fbss == FBSS_CB_RESOLVE) ? cb_dst_r : p2b_cb_dst;
 `ifdef INCLUDE_HLP_FRAGMENT
-wire [15:0] hlp_fast_r=hlp_blend_product(p2b_color[15:11],p2b_cb_dst[15:11],hlp_blend_mode,hlp_fast_alpha);
+wire [15:0] hlp_fast_r=hlp_blend_fast(p2b_color[15:11],p2b_cb_dst[15:11]);
 wire [15:0] hlp_slow_r=hlp_blend_product(p3_color[15:11],cb_dst_r[15:11],hlp_blend_mode,hlp_slow_alpha);
 wire [15:0] cbm_sum_r_w=(fbss==FBSS_CB_RESOLVE)?hlp_slow_r:hlp_fast_r;
-wire [15:0] hlp_fast_g=hlp_blend_product(p2b_color[10:5],p2b_cb_dst[10:5],hlp_blend_mode,hlp_fast_alpha);
+wire [15:0] hlp_fast_g=hlp_blend_fast(p2b_color[10:5],p2b_cb_dst[10:5]);
 wire [15:0] hlp_slow_g=hlp_blend_product(p3_color[10:5],cb_dst_r[10:5],hlp_blend_mode,hlp_slow_alpha);
 wire [15:0] cbm_sum_g_w=(fbss==FBSS_CB_RESOLVE)?hlp_slow_g:hlp_fast_g;
-wire [15:0] hlp_fast_b=hlp_blend_product(p2b_color[4:0],p2b_cb_dst[4:0],hlp_blend_mode,hlp_fast_alpha);
+wire [15:0] hlp_fast_b=hlp_blend_fast(p2b_color[4:0],p2b_cb_dst[4:0]);
 wire [15:0] hlp_slow_b=hlp_blend_product(p3_color[4:0],cb_dst_r[4:0],hlp_blend_mode,hlp_slow_alpha);
 wire [15:0] cbm_sum_b_w=(fbss==FBSS_CB_RESOLVE)?hlp_slow_b:hlp_fast_b;
 `else
@@ -6829,8 +6890,12 @@ wire fp_pipe_stall = fp_pipe_shift_blocked || cmap_pipe_wait;
 // Texel offset in texels (t*width + s); the GPU works in texel units so
 // tex_width/masks stay identical for both formats.  Truecolor texels are
 // 2 bytes, so the byte offset is the texel offset << 1.
+`ifdef INCLUDE_TEX_BILINEAR
+wire [GPU_ADDR_W-1:0] fp_tex_offset = p0b_row + {{(GPU_ADDR_W-16){p0b_col[15]}}, p0b_col};
+`else
 wire [GPU_ADDR_W-1:0] fp_tex_offset = tx_mul_q[GPU_ADDR_W-1:0]
                              + {{(GPU_ADDR_W-16){p0_s_int[15]}}, p0_s_int};
+`endif
 `ifdef INCLUDE_TEX_PALETTE
 `define TEXEL_WIDE sp_tex_wide
 `else
@@ -6932,6 +6997,78 @@ assign {place_fb_addr, place_z_addr, place_z_value} = place_q;
 `endif
 wire stream_launch;
 wire stream_pending;
+`ifdef INCLUDE_TEX_BILINEAR
+// Bilinear texture filter. A pixel lies between two columns and two rows of texels. Four registers behind the texture queue keep the
+// colours of the last square, one for each {row is odd, column is odd}: two neighbours always differ in that bit, so nothing moves when
+// the square moves, and only the registers whose row or column has changed are read again, one texel per clock. A pixel makes at least
+// one read, so that every pixel passes the queues in the same way. An unfiltered pixel is a square of one texel.
+// p0a holds both columns and both rows, p0 hands out the reads that are missing, p0b forms their addresses.
+reg         p0a_bil;                    // filtered
+reg  [15:0] p0a_s1_int, p0a_t1_y;       // the second column and row
+reg  [3:0]  p0a_fs, p0a_ft;             // position between them, 1/16 texel
+wire [15:0] bil_s0 = p0a_s_resolved, bil_t0 = p0a_t_resolved;
+wire [15:0] bil_s1 = p0a_s_below ? sp_s_min_mirrored : p0a_s_above ? sp_s_max_mirrored : p0a_s1_int;
+wire [15:0] bil_t1 = p0a_t_below ? sp_t_min_mirrored : p0a_t_above ? sp_t_max_mirrored : p0a_t1_y;
+wire        bil_s_two = bil_s0[0] != bil_s1[0], bil_t_two = bil_t0[0] != bil_t1[0];      // else both are the same one (edge)
+wire [1:0]  bil_s_use = {bil_s0[0] || bil_s1[0], !bil_s0[0] || !bil_s1[0]};              // odd, even
+wire [1:0]  bil_t_use = {bil_t0[0] || bil_t1[0], !bil_t0[0] || !bil_t1[0]};
+wire [14:0] bil_s_even = bil_s0[0] ? bil_s1[15:1] : bil_s0[15:1], bil_s_odd = bil_s0[0] ? bil_s0[15:1] : bil_s1[15:1];
+wire [14:0] bil_t_even = bil_t0[0] ? bil_t1[15:1] : bil_t0[15:1], bil_t_odd = bil_t0[0] ? bil_t0[15:1] : bil_t1[15:1];
+reg  [14:0] bil_col_even, bil_col_odd, bil_row_even, bil_row_odd;                        // what the registers hold
+reg         bil_have;                                                                    // all four of them
+wire        bil_full = bil_s_two && bil_t_two;                                           // at an edge every texel in use is read
+wire [1:0]  bil_s_new = {bil_s_odd != bil_col_odd, bil_s_even != bil_col_even};
+wire [1:0]  bil_t_new = {bil_t_odd != bil_row_odd, bil_t_even != bil_row_even};
+wire [3:0]  bil_use  = {{2{bil_t_use[1]}} & bil_s_use, {2{bil_t_use[0]}} & bil_s_use};
+wire [3:0]  bil_fs   = bil_s_two ? p0a_fs : 4'd0, bil_ft = bil_t_two ? p0a_ft : 4'd0;
+wire [1:0]  bil_near = {bil_t0[0] ^ bil_ft[3], bil_s0[0] ^ bil_fs[3]};                   // the texel without a filter
+// The alpha plane is not filtered: the read of the nearest texel also gives its place there, so that one is always
+// read there; elsewhere only if nothing else is.
+// More than one read, found a shorter way: the first column and row are those of the last pixel, and the second ones on the same side.
+reg  [16:0] bil_s_last, bil_t_last;
+wire        bil_moved = {bil_s1[1], bil_s0} != bil_s_last || {bil_t1[1], bil_t0} != bil_t_last;
+wire [3:0]  bil_need = !bil_full ? bil_use : !bil_have ? 4'd15 :
+                       ({{2{bil_t_new[1]}} | bil_s_new, {2{bil_t_new[0]}} | bil_s_new} | (!bil_moved || hlp_alpha_texture ? 4'd1 << bil_near : 4'd0));
+wire        bil_many = bil_full ? !bil_have || bil_moved : bil_s_two || bil_t_two;
+reg  [3:0]  p0_need;
+reg         p0_multi;                   // more than one read is left
+reg         p0_s_odd, p0_t_odd;
+reg  [3:0]  p0_fs, p0_ft;
+reg  [15:0] p0_s1_int;
+(* multstyle = "dsp" *) reg signed [31:0] tx_mul1_q;
+wire [1:0]  p0_slot = p0_need[0] ? 2'd0 : p0_need[1] ? 2'd1 : p0_need[2] ? 2'd2 : 2'd3;
+wire [3:0]  p0_rest = p0_need & (p0_need - 4'd1);
+reg         p0b_valid, p0b_last, p0b_near;
+reg  [1:0]  p0b_slot;
+reg  [GPU_ADDR_W-1:0] p0b_row;
+reg  signed [15:0] p0b_col;
+reg  [9:0]  p0b_place;                  // {t odd, t, s odd, s}
+reg  [23:0] p0b_lm;
+always @(posedge clk) begin
+    if (stream_launch) begin
+        p0_need <= bil_need; p0_multi <= bil_many;
+        p0_s_odd <= bil_s0[0]; p0_t_odd <= bil_t0[0]; p0_fs <= bil_fs; p0_ft <= bil_ft; p0_s1_int <= bil_s1;
+        tx_mul1_q <= $signed(bil_t1) * $signed({1'b0, `P0A_TEX_WIDTH});
+        bil_have <= p0a_bil && bil_full; bil_s_last <= {bil_s1[1], bil_s0}; bil_t_last <= {bil_t1[1], bil_t0};
+        if (bil_s_use[0]) bil_col_even <= bil_s_even;
+        if (bil_s_use[1]) bil_col_odd  <= bil_s_odd;
+        if (bil_t_use[0]) bil_row_even <= bil_t_even;
+        if (bil_t_use[1]) bil_row_odd  <= bil_t_odd;
+    end else if (p0_multi) begin
+        p0_need <= p0_rest; p0_multi <= (p0_rest & (p0_rest - 4'd1)) != 4'd0;
+    end
+    p0b_valid <= p0_valid; p0b_last <= !p0_multi; p0b_slot <= p0_slot;
+    p0b_near  <= p0_slot == {p0_t_odd ^ p0_ft[3], p0_s_odd ^ p0_fs[3]};
+    p0b_row   <= p0_slot[1] != p0_t_odd ? tx_mul1_q[GPU_ADDR_W-1:0] : tx_mul_q[GPU_ADDR_W-1:0];
+    p0b_col   <= p0_slot[0] != p0_s_odd ? p0_s1_int : p0_s_int;
+    p0b_place <= {p0_t_odd, p0_ft, p0_s_odd, p0_fs};
+    p0b_lm    <= gc_p0_lm_offset[23:0];
+    // The pipe is empty before another surface is installed or a texture is replaced.
+    if (!reset_n || soft_reset || `GPU_PIX_STATE != S_FRAG_PIPE) begin
+        bil_have <= 1'b0; p0_multi <= 1'b0; p0b_valid <= 1'b0;
+    end
+end
+`endif
 wire stream_result_valid;
 wire [TEX_META_W+15:0] stream_result;
 wire stream_result_pop = GPU_STREAM_PIPE && (`GPU_PIX_STATE == S_FRAG_PIPE)
@@ -6949,11 +7086,19 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
     // Counters, credits and request/response cycles are unchanged.
     // Queue depths (log2). The metadata FIFO holds every request and every result.
 `ifdef INCLUDE_TEX_QUEUE_DEEP
+`ifdef INCLUDE_TEX_BILINEAR
+    localparam TQ_Q = 4, TQ_R = 4, TQ_M = 5;      // a pixel starts with at most 7 reads waiting and adds up to 4
+`else
     localparam TQ_Q = 3, TQ_R = 4, TQ_M = 5;
+`endif
 `elsif INCLUDE_GPU_FASTPATH
     localparam TQ_Q = 2, TQ_R = 2, TQ_M = 3;
 `endif
+`ifdef INCLUDE_TEX_BILINEAR
+    localparam REQ_W = GPU_ADDR_W + 14;           // {last, register, place in the square, address, wide}
+`else
     localparam REQ_W = GPU_ADDR_W + 1;
+`endif
 `ifdef INCLUDE_TEX_QUEUE_MLAB
     // Same RTL in MLABs (registered reads in LAB flops): for builds with no
     // M10K to spare, ~9 MLABs instead of the 14 the combined-entry MLAB form
@@ -6989,7 +7134,14 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
 `endif
     reg lookup_pending;
     reg lookup_wide;
+`ifdef INCLUDE_TEX_BILINEAR
+    wire req_push = p0b_valid;
+    wire meta_push = (`GPU_PIX_STATE == S_FRAG_PIPE) && p0_valid && !p0_multi;
+    reg  [TQ_M-1:0] p0b_meta;
+    always @(posedge clk) p0b_meta <= meta_wr;
+`else
     wire req_push = (`GPU_PIX_STATE == S_FRAG_PIPE) && p0_valid;
+`endif
     wire req_pop = tex_req_valid && tex_req_ready;
 `ifdef INCLUDE_TEX_PALETTE
     // 8-bit texels take one clock more: the answer of the cache addresses the palette, its colour enters the result queue.
@@ -7003,11 +7155,63 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
         if (pal_load && pay_idx != 6'd0) tex_palette[pal_first] <= ring_rd_data;
         pal_pair <= tex_palette[pal_entry[8:1]];
         pal_odd  <= pal_entry[0];
+`ifdef INCLUDE_TEX_BILINEAR
+        pal_push <= lookup_done && reset_n && !soft_reset;
+`else
         pal_push <= lookup_done && sp_tex_pal && reset_n && !soft_reset;
+`endif
     end
+`ifdef INCLUDE_TEX_BILINEAR
+    // One clock after the answer the colour enters its register, then two clocks mix: columns first, then rows.
+    reg         look_last, tx_last;
+    reg  [1:0]  look_slot, tx_slot;
+    reg  [9:0]  look_place, tx_place;
+    reg  [15:0] tx_raw;
+    wire [15:0] tx_color = sp_tex_pal ? (pal_odd ? pal_pair[31:16] : pal_pair[15:0]) : tx_raw;
+    reg  [15:0] sq [0:3];
+    reg  [3:0]  sq_hole;
+    reg         m0_valid, m1_valid, m2_valid;
+    reg  [4:0]  m0_se, m0_so, m0_te, m0_to, m1_te, m1_to;       // weights in 1/16: even and odd column, even and odd row
+    reg  [1:0]  m0_near;
+    // Cut-out textures: a hole must not darken its edge, so a square with a hole in it takes the nearest texel.
+    wire        m0_cut  = sp_flags[SPAN_SKIP_ZERO] && |(sq_hole & {{2{|m0_to}} & {|m0_so, |m0_se}, {2{|m0_te}} & {|m0_so, |m0_se}});
+    wire [4:0]  mx_se = m0_cut ? {!m0_near[0], 4'd0} : m0_se, mx_so = m0_cut ? {m0_near[0], 4'd0} : m0_so;
+    wire [4:0]  mx_te = m0_cut ? {!m0_near[1], 4'd0} : m0_te, mx_to = m0_cut ? {m0_near[1], 4'd0} : m0_to;
+    // Two channels share a multiplier pair. Each carries a 1 below its last bit: the weights add up to 16, so that is the rounding.
+    function [16:0] mix_rg; input [15:0] c; mix_rg = {c[15:11], 1'b1, 4'd0, c[10:5], 1'b1}; endfunction
+    function [15:0] mix_bb; input [4:0] a, b; mix_bb = {a, 1'b1, 4'd0, b, 1'b1}; endfunction
+    (* multstyle = "dsp" *) reg [21:0] m1_rg0, m1_rg1, m1_b, m2_rg;
+    (* multstyle = "dsp" *) reg [10:0] m2_b;
+    reg         m1_solid, m2_solid;     // not a hole, although the mixed colour may be 0
+    always @(posedge clk) begin
+        if (req_pop) {look_last, look_slot, look_place} <= tex_req_more;
+        tx_raw <= lookup_wide ? tex_resp_data : {8'd0, tex_resp_data[7:0]};
+        {tx_last, tx_slot, tx_place} <= {look_last, look_slot, look_place};
+        if (pal_push) begin sq[tx_slot] <= tx_color; sq_hole[tx_slot] <= ~|tx_color; end
+        m0_so <= tx_place[4] ? 5'd16 - {1'b0, tx_place[3:0]} : {1'b0, tx_place[3:0]};
+        m0_se <= tx_place[4] ? {1'b0, tx_place[3:0]} : 5'd16 - {1'b0, tx_place[3:0]};
+        m0_to <= tx_place[9] ? 5'd16 - {1'b0, tx_place[8:5]} : {1'b0, tx_place[8:5]};
+        m0_te <= tx_place[9] ? {1'b0, tx_place[8:5]} : 5'd16 - {1'b0, tx_place[8:5]};
+        m0_near <= {tx_place[9] ^ tx_place[8], tx_place[4] ^ tx_place[3]};
+        m1_rg0 <= mix_rg(sq[0]) * mx_se + mix_rg(sq[1]) * mx_so;
+        m1_rg1 <= mix_rg(sq[2]) * mx_se + mix_rg(sq[3]) * mx_so;
+        m1_b   <= mix_bb(sq[2][4:0], sq[0][4:0]) * mx_se + mix_bb(sq[3][4:0], sq[1][4:0]) * mx_so;
+        m1_te <= mx_te; m1_to <= mx_to; m1_solid <= sp_flags[SPAN_SKIP_ZERO] && !sq_hole[m0_near];
+        m2_rg  <= mix_rg({m1_rg0[20:16], m1_rg0[10:5], 5'd0}) * m1_te + mix_rg({m1_rg1[20:16], m1_rg1[10:5], 5'd0}) * m1_to;
+        m2_b   <= {m1_b[9:5], 1'b1} * m1_te + {m1_b[19:15], 1'b1} * m1_to;
+        m2_solid <= m1_solid;
+        m0_valid <= pal_push && tx_last && reset_n && !soft_reset;
+        m1_valid <= m0_valid && reset_n && !soft_reset;
+        m2_valid <= m1_valid && reset_n && !soft_reset;
+    end
+    wire res_push = m2_valid;
+    wire [15:0] mixed = {m2_rg[20:16], m2_rg[10:5], m2_b[9:5]};
+    wire [15:0] res_data = {mixed[15:1], mixed[0] || (m2_solid && mixed == 16'd0)};
+`else
     wire res_push = (lookup_done && !sp_tex_pal) || pal_push;
     wire [15:0] res_data = sp_tex_pal ? (pal_odd ? pal_pair[31:16] : pal_pair[15:0])
                          : lookup_wide ? tex_resp_data : {8'd0, tex_resp_data[7:0]};
+`endif
 `define TEX_LOOKUP_DONE lookup_done
 `else
     wire res_push = lookup_pending && tex_resp_valid;
@@ -7030,6 +7234,22 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
 `ifdef INCLUDE_PIPE_LEAN
     // For p1: the offset for port B and the colours. The offset is kept as a signed number of 24 bits,
     // so an alpha plane or a lightmap atlas may have up to 8 MB.
+`ifdef INCLUDE_TEX_BILINEAR
+    localparam EARLY_W = 24 + 36, REST_W = 2*GPU_ADDR_W + 22;
+    // The offset comes one clock later than the colours, so each part has a memory of its own.
+    (* ramstyle = "M10K, no_rw_check" *) reg [23:0] early_off [0:(1<<TQ_M)-1];
+    // Only 19 of the 36 bits differ in this core: one MLAB, where a block RAM would be the last one of the device.
+    (* ramstyle = "MLAB, no_rw_check" *) reg [35:0] early_mem [0:(1<<TQ_M)-1];
+    reg [23:0] early_off_raw;
+    reg [35:0] early_mem_raw;
+    wire [EARLY_W-1:0] early_raw = {early_off_raw, early_mem_raw};
+    always @(posedge clk) begin
+        if (p0b_valid && (gc_lm_on || p0b_near)) early_off[p0b_meta] <= gc_lm_on ? p0b_lm : fp_tex_offset[23:0];
+        if (meta_push) early_mem[meta_wr] <= p0_tex_meta[REST_W +: 36];
+        early_off_raw <= early_off[meta_next];
+        early_mem_raw <= early_mem[meta_next];
+    end
+`else
     localparam EARLY_W = 24 + 36, REST_W = 2*GPU_ADDR_W + 22;
     (* ramstyle = "M10K, no_rw_check" *) reg [EARLY_W-1:0] early_mem [0:(1<<TQ_M)-1];
     reg [EARLY_W-1:0] early_raw;
@@ -7037,14 +7257,24 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
         if (req_push) early_mem[meta_wr] <= p0_tex_meta[TEX_META_W-3 -: EARLY_W];
         early_raw <= early_mem[meta_next];
     end
+`endif
 `ifdef VERILATOR
     reg [REST_W+GPU_ADDR_W-1:0] rest_mem [0:(1<<TQ_M)-1], rest_raw;
     always @(posedge clk) begin
-        if (req_push) rest_mem[meta_wr] <= {p0_tex_meta[TEX_META_W-1 -: GPU_ADDR_W], p0_tex_meta[REST_W-1:0]};
+`ifdef INCLUDE_TEX_BILINEAR
+        if (p0b_valid && p0b_near && hlp_alpha_texture && fp_tex_offset[25:23] != {3{fp_tex_offset[25]}}
+         || p0_valid && gc_lm_on && gc_p0_lm_offset[25:23] != {3{gc_p0_lm_offset[25]}})
+            $fatal(1, "INCLUDE_PIPE_LEAN: alpha plane or lightmap atlas larger than 8 MB");
+        if (meta_push) rest_mem[meta_wr] <=
+`else
+        if (req_push) rest_mem[meta_wr] <=
+`endif {p0_tex_meta[TEX_META_W-1 -: GPU_ADDR_W], p0_tex_meta[REST_W-1:0]};
         rest_raw <= rest_mem[meta_next];
         if (reset_n && !soft_reset && stream_result_pop) begin
+`ifndef INCLUDE_TEX_BILINEAR
             if (`GC_PORTB_USED && rest_raw[REST_W+GPU_ADDR_W-1 -: GPU_ADDR_W] !== {{2{early_raw[EARLY_W-1]}}, early_raw[EARLY_W-1 -: 24]})
                 $fatal(1, "INCLUDE_PIPE_LEAN: alpha plane or lightmap atlas larger than 8 MB");
+`endif
             if (((rest_raw[REST_W-1 -: 4] ^ sp_flags) & 4'b0011) != 4'd0)
                 $fatal(1, "INCLUDE_PIPE_LEAN: flags changed under a fragment");
         end
@@ -7085,7 +7315,11 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
     always @(posedge clk) begin
         req_raw <= requests[req_next];
         res_raw <= results[res_next];
+`ifdef INCLUDE_TEX_BILINEAR
+        req_forward <= {p0b_last, p0b_slot, p0b_place, fp_tex_addr_full, `TEXEL_WIDE};
+`else
         req_forward <= {fp_tex_addr_full, `TEXEL_WIDE};
+`endif
         res_forward <= res_data;
         req_forward_valid <= req_push && (req_wr == req_next);
         res_forward_valid <= res_push && (res_wr == res_next);
@@ -7095,7 +7329,11 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
 
     assign stream_launch = (`GPU_PIX_STATE == S_FRAG_PIPE) && p0a_valid
 `ifdef INCLUDE_GPU_FASTPATH
+`ifdef INCLUDE_TEX_BILINEAR
+                        && req_reserved[TQ_Q:3] == 2'd0 && !p0_multi;
+`else
                         && !req_reserved[TQ_Q];
+`endif
 `else
                         && (req_reserved < 3'd4);
 `endif
@@ -7115,11 +7353,20 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
     assign tex_req_avail = (`GPU_PIX_STATE == S_FRAG_PIPE) && (req_count != 0) && (res_reserved < 3'd4);
 `endif
 `endif
+`ifdef INCLUDE_TEX_BILINEAR
+    wire [12:0] tex_req_more;
+    assign {tex_req_more, tex_req_addr, tex_req_wide} = req_head;
+`else
     assign {tex_req_addr, tex_req_wide} = req_head;
+`endif
 
     always @(posedge clk) begin
         if (req_push) begin
+`ifdef INCLUDE_TEX_BILINEAR
+            requests[req_wr] <= {p0b_last, p0b_slot, p0b_place, fp_tex_addr_full, `TEXEL_WIDE};
+`else
             requests[req_wr] <= {fp_tex_addr_full, `TEXEL_WIDE};
+`endif
         end
         if (res_push)
             results[res_wr] <= res_data;
@@ -7132,9 +7379,17 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
         end else begin
 `ifdef INCLUDE_GPU_FASTPATH
             req_count <= req_count + {{TQ_Q{1'b0}}, req_push} - {{TQ_Q{1'b0}}, req_pop};
+`ifdef INCLUDE_TEX_BILINEAR
+            req_reserved <= req_reserved + {{TQ_Q{1'b0}}, stream_launch || p0_multi} - {{TQ_Q{1'b0}}, req_pop};
+`else
             req_reserved <= req_reserved + {{TQ_Q{1'b0}}, stream_launch} - {{TQ_Q{1'b0}}, req_pop};
+`endif
             res_count <= res_count + {{TQ_R{1'b0}}, res_push} - {{TQ_R{1'b0}}, stream_result_pop};
+`ifdef INCLUDE_TEX_BILINEAR
+            res_reserved <= res_reserved + {{TQ_R{1'b0}}, req_pop && tex_req_more[12]} - {{TQ_R{1'b0}}, stream_result_pop};
+`else
             res_reserved <= res_reserved + {{TQ_R{1'b0}}, req_pop} - {{TQ_R{1'b0}}, stream_result_pop};
+`endif
 `else
             req_count <= req_count + {2'd0, req_push} - {2'd0, req_pop};
             req_reserved <= req_reserved + {2'd0, stream_launch} - {2'd0, req_pop};
@@ -7143,8 +7398,13 @@ generate if (GPU_STREAM_PIPE) begin : tex_stream
 `endif
             if (req_push) begin
                 req_wr <= req_wr + 1'b1;
+`ifdef INCLUDE_TEX_BILINEAR
+            end
+            if (meta_push) meta_wr <= meta_wr + 1'b1;
+`else
                 meta_wr <= meta_wr + 1'b1;
             end
+`endif
             if (req_pop) begin
                 req_rd <= req_rd + 1'b1;
                 lookup_wide <= tex_req_wide;
@@ -7905,6 +8165,16 @@ wire tex_dither_on = tex_dither_3d && tex_dither_mag;
 `else
 wire tex_dither_on = tex_dither_3d;
 `endif
+`ifdef INCLUDE_TEX_BILINEAR
+// The middle of a texel is its colour: the square starts half a texel before the position.
+wire bil_on = tex_dither_on && (`TEXEL_WIDE || sp_tex_pal);
+wire [20:0] bil_s_sum = sp_s[31:11] + {{17{bil_on}}, 4'd0};
+wire [20:0] bil_t_sum = sp_t[31:11] + {{17{bil_on}}, 4'd0};
+wire [15:0] bil_s_next = sp_s[31:16] + {15'd0, bil_on && sp_s[15]};
+wire [15:0] bil_t_next = sp_t[31:16] + {15'd0, bil_on && sp_t[15]};
+`define TEX_S_INT bil_s_sum[20:5]
+`define TEX_T_INT bil_t_sum[20:5]
+`else
 wire [1:0] dither_x = sp_fb_addr[2:1];
 function [1:0] dither_quad;     // order of the pixels in a square: 0 2 / 3 1
     input x, y;
@@ -7929,6 +8199,7 @@ wire [20:0] dith_s_sum = {sp_s[31:11]} + (tex_dither_on ? {{15{dither_s[5]}}, di
 wire [20:0] dith_t_sum = {sp_t[31:11]} + (tex_dither_on ? {{15{dither_t[5]}}, dither_t} : 21'd0);
 `define TEX_S_INT dith_s_sum[20:5]
 `define TEX_T_INT dith_t_sum[20:5]
+`endif
 `else
 `define TEX_S_INT sp_s[31:16]
 `define TEX_T_INT sp_t[31:16]
@@ -12517,7 +12788,13 @@ always @(posedge clk) begin : main_fsm
                 // untouched legacy rgb565_gouraud/modulate result in p2_color.
                 p2h1_color   <= EFF_COMBINE && sp_cd_combine
                              ? rgb565_cd_finish(p2_pr, p2_pg, p2_pb, p2_dC_r, p2_dC_g, p2_dC_b)
+`ifdef INCLUDE_OUT_DITHER
+                             : out_dither_round(p2_color, p2_frac, p2_dith);
+                p2h1_dith <= p2_dith;
+                p2h2_dith <= p2h1_dith;
+`else
                              : p2_color;
+`endif
                 p2h1_flags   <= p2_flags;
                 p2h1_fb_addr <= p2_fb_addr;
                 p2h1_discard <= p2_discard;
@@ -12665,6 +12942,12 @@ always @(posedge clk) begin : main_fsm
                                    ? rgb565_modulate(p1_pixel_color, p1_light)
                                    : p1_pixel_color);
 `endif
+`ifdef INCLUDE_OUT_DITHER
+                    p2_dith    <= out_dither_switch ? p1_dith : 3'd0;
+                    p2_frac    <= !(EFF_TRUECOLOR && (sp_rgb || sp_truecolor)) ? 9'd0 : sp_rgb
+                                ? gs_rgb565_frac(p1_pixel_color, gs_p1_sr, gs_p1_sg, gs_p1_sb, 1'b1)
+                                : gs_rgb565_frac(p1_pixel_color, gs_p1_sg[5:0], gs_p1_sg, gs_p1_sg[5:0], 1'b0);
+`endif
                     // Combine products texel*C.  C rides the per-vertex RGB planes
                     // as BIASED-UNSIGNED (firmware enc_C5/C6 add bias 16/32) so it
                     // interpolates monotonically like an unsigned colour (zero-extend
@@ -12773,7 +13056,11 @@ always @(posedge clk) begin : main_fsm
 
             if (GPU_STREAM_PIPE) begin
                 // The reserved request slot always accepts the old DSP output.
+`ifdef INCLUDE_TEX_BILINEAR
+                p0_valid <= p0a_to_p0 || p0_multi;
+`else
                 p0_valid <= p0a_to_p0;
+`endif
                 if (stream_result_pop) begin
                     p1_valid <= 1'b1;
                     p1_tex_ready <= 1'b1;
@@ -12801,6 +13088,9 @@ always @(posedge clk) begin : main_fsm
 `endif
                         p1_colormap_id <= 4'd0;
                     end
+`ifdef INCLUDE_OUT_DITHER
+                    p1_dith <= stream_result[TEX_META_W+15-GPU_ADDR_W-33 -: 3];
+`endif
 `ifndef INCLUDE_TRANSLUC
                     p1_flags[SPAN_TRANSLUC] <= 1'b0;
 `endif
@@ -12913,7 +13203,11 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
                     hlp_control[7] && hlp_control[6] ? zc_s2[4:0] :
 `endif
                     source_Db;
+`ifdef INCLUDE_OUT_DITHER
+                p0a_colormap_id <= {1'b0, dither_mag(source_fb_addr[2:1], sp_line)};
+`else
                 p0a_colormap_id <= source_colormap_id;
+`endif
                 p0a_flags     <= sp_flags;
                 p0a_fb_addr   <= source_fb_addr;
                 p0a_tex_base  <= source_tex_base;
@@ -12932,9 +13226,22 @@ zc_s1 <= zc_stage1(sp_zc_la); zc_s2 <= zc_stage2(zc_s1);
                 p0a_t_y <= mirror_idx(`TEX_T_INT, sp_tex_h_mask,
                                       sp_tex_h_octave, sp_mirror_t);
                 p0a_s_below <= sp_clamp_enable[0] && ($signed(`TEX_S_INT) < $signed(sp_s_clamp_min[31:16]));
+`ifdef INCLUDE_TEX_BILINEAR
+                p0a_s_above <= sp_clamp_enable[0] && ($signed(bil_s_next) > $signed(sp_s_clamp_max[31:16]));
+                p0a_s1_int <= mirror_idx(bil_s_next, sp_tex_w_mask, sp_tex_w_octave, sp_mirror_s);
+                p0a_fs <= bil_s_sum[4:1];
+                p0a_bil <= bil_on;
+`else
                 p0a_s_above <= sp_clamp_enable[0] && ($signed(`TEX_S_INT) > $signed(sp_s_clamp_max[31:16]));
+`endif
                 p0a_t_below <= sp_clamp_enable[1] && ($signed(`TEX_T_INT) < $signed(sp_t_clamp_min[31:16]));
+`ifdef INCLUDE_TEX_BILINEAR
+                p0a_t_above <= sp_clamp_enable[1] && ($signed(bil_t_next) > $signed(sp_t_clamp_max[31:16]));
+                p0a_t1_y <= mirror_idx(bil_t_next, sp_tex_h_mask, sp_tex_h_octave, sp_mirror_t);
+                p0a_ft <= bil_t_sum[4:1];
+`else
                 p0a_t_above <= sp_clamp_enable[1] && ($signed(`TEX_T_INT) > $signed(sp_t_clamp_max[31:16]));
+`endif
 `elsif INCLUDE_GPU_CLAMP_PARALLEL
                 p0a_s_int <= clamp_mirror_idx(sp_s[31:16], sp_s_clamp_min[31:16],
                     sp_s_clamp_max[31:16], sp_clamp_enable[0], sp_tex_w_mask,
@@ -15481,3 +15788,9 @@ endmodule
 `ifdef INCLUDE_ROW_FLOW
 `include "pocket_row_flow.vh"
 `endif
+
+module rv_ram #(parameter W=32, A=3) (input wire clk, input wire we, input wire [A-1:0] wa, input wire [W-1:0] d, input wire [A-1:0] ra, output wire [W-1:0] q);
+(* ramstyle = "MLAB, no_rw_check" *) reg [W-1:0] m [0:(1<<A)-1];
+always @(posedge clk) if (we) m[wa] <= d;
+assign q = m[ra];
+endmodule

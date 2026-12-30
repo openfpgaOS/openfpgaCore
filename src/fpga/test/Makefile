@@ -986,6 +986,21 @@ $(ANALOGCHAIN_DIR)/V$(ANALOGCHAIN_TOP): $(ANALOGCHAIN_SRCS) $(ANALOGCHAIN_CPP)
 		-I$(COMMON_DIR) -I$(TARGET_DIR)/third_party/analogizer \
 		$(ANALOGCHAIN_SRCS) $(ANALOGCHAIN_CPP)
 
+# ANALOGIZER_VGA=1 (os30): the picture of the LCD path at the VGA pins, without the analog raster, and the small pad reader
+# next to the one of os20 and os25.
+.PHONY: vga-pins psx-pad
+VGA_PINS_SRCS = tb_vga_pins.v altsyncram_stub.v $(COMMON_DIR)/video_CRT_scanout_indexed_BRAM.v \
+	$(TARGET_DIR)/third_party/analogizer/openFPGA_Pocket_Analogizer.v scandoubler_test.v
+vga-pins: $(VGA_PINS_SRCS) tb_vga_pins_main.cpp
+	$(VERILATOR) $(VERILATOR_FLAGS_NOTRACE) --top-module tb_vga_pins --Mdir obj_dir_vga_pins -I$(COMMON_DIR) $(VGA_PINS_SRCS) tb_vga_pins_main.cpp
+	./obj_dir_vga_pins/Vtb_vga_pins
+
+PSX_PAD_SRCS = tb_psx_pad.v $(COMMON_DIR)/psx_pad.v $(TARGET_DIR)/third_party/analogizer/analogizer_psx.sv \
+	$(TARGET_DIR)/third_party/analogizer/dualshock_controller.v
+psx-pad: $(PSX_PAD_SRCS) tb_psx_pad_main.cpp
+	$(VERILATOR) $(VERILATOR_FLAGS_NOTRACE) --top-module tb_psx_pad --Mdir obj_dir_psx_pad $(PSX_PAD_SRCS) tb_psx_pad_main.cpp
+	./obj_dir_psx_pad/Vtb_psx_pad
+
 # --- GPU ---
 # Single GPU build. Triangles + perspective spans + pipelined fragment
 # processor are all unconditional in the hardware.
@@ -1422,6 +1437,13 @@ gpu-blend-flow-os30:
 	./obj_dir_gpu_fast_clear_blend_flow_os30/V$(GPU_TOP) +flow_ahead=120 +flow_seed=2 +flow_sum=2779b16bfd11762c +gpu_rd_latency=13 +gpu_rd_beat_gap=2 +gpu_wr_latency=15
 	./obj_dir_gpu_fast_clear_blend_flow_os30/V$(GPU_TOP) +flow_reset=100 +flow_seed=1 +gpu_rd_latency=13 +gpu_rd_beat_gap=2 +gpu_wr_latency=15
 	$(MAKE) gpu-acceptance-os30-optimized GPU_BLEND_OS30_DIR=obj_dir_gpu_blend_flow_os30 VERILATOR="$(VERILATOR) $(addprefix +define+,$(GPU_BLEND_FLOW_OS30_DEFS)) -CFLAGS -DGPU_TEST_LIGHT_CLAMP"
+
+# TEX_BILINEAR=1: the same scenes on the GPU of the os30 image of 1.2.0. The filter is off, as after a reset, so the pictures
+# are those of BLEND_FLOW=1.
+GPU_BILINEAR_OS30_DEFS = $(GPU_BLEND_FLOW_OS30_DEFS) INCLUDE_TEX_DITHER TEX_DITHER_4X4 TEX_DITHER_MAG INCLUDE_TEX_BILINEAR INCLUDE_OUT_DITHER
+.PHONY: gpu-bilinear-os30
+gpu-bilinear-os30:
+	$(MAKE) gpu-blend-flow-os30 GPU_BLEND_FLOW_OS30_DEFS="$(GPU_BILINEAR_OS30_DEFS)"
 
 # The CPU-ring bench disables span lists. Only the first group of the
 # Half-Life exclusions (0x4B and texture mirror) applies to this build.

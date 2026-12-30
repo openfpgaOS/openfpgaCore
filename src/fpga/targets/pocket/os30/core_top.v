@@ -222,6 +222,11 @@ input   wire    [15:0]  cont1_trig,
 input   wire    [15:0]  cont2_trig,
 input   wire    [15:0]  cont3_trig,
 input   wire    [15:0]  cont4_trig
+`ifdef INCLUDE_PAD_MEM
+,
+output  wire    [3:0]   pad_addr,       // the controllers come as words of a memory in io_pad_controller
+input   wire    [31:0]  pad_word
+`endif
 
 );
 
@@ -238,7 +243,20 @@ assign bridge_endian_little = 1;
 // ============================================================
 
 // Pocket Menu settings
+`ifdef INCLUDE_ANALOGIZER_VGA
+// VGA picture and one PlayStation pad only (ANALOGIZER_VGA=1). Of the menu word just the bits that do something are kept.
+// It reads back as "RGBHV"; a pad type other than PSX reads as none, "Pocket LCD = Terminal" as on.
+reg az_on = 1'b0, az_lcd_off = 1'b0, az_pad = 1'b0, az_pad_fast = 1'b0;
+reg [1:0] az_player = 2'd0;
+`ifdef INCLUDE_ANALOGIZER_PS2
+reg az_ps2 = 1'b0;                // PS/2 keyboard and mouse in place of the pad: 0x14
+wire [31:0] analogizer_settings = {15'd0, az_lcd_off, az_on, 1'b0, 4'd5, 2'd0, az_player, 1'b0, az_pad | az_ps2, 1'b0, az_ps2, 1'b0, az_pad_fast};
+`else
+wire [31:0] analogizer_settings = {15'd0, az_lcd_off, az_on, 1'b0, 4'd5, 2'd0, az_player, 1'b0, az_pad, 3'd0, az_pad_fast};
+`endif
+`else
 reg [31:0] analogizer_settings = 32'd0;
+`endif
 reg [31:0] signed_hoff = 32'd0;
 reg [31:0] signed_voff = 32'd0;
 reg [31:0] mouse_speed = 32'd0;   // "Mouse Speed %" slider (0xF700000C); 0 = unset
@@ -540,7 +558,23 @@ assign cart_pin30_pwroff_reset = cart_gpio_mode ? 1'b1 : 1'b0;
 // idle-high to UART RX to prevent adapter traffic from becoming console input.
 wire uart_rx_serial = cart_gpio_mode ? 1'b1 : cart_tran_pin31;
 
-`ifndef INCLUDE_ANALOGIZER
+`ifdef INCLUDE_ANALOGIZER_VGA
+// The DAC gets the picture of the LCD path (640x480, 60 Hz) as it is, like RGBHV on os20 and os25. The mode is constant:
+// what is left of the module are the gates in front of the pins.
+// The adapter's DAC takes the picture at the rising edge: the inverted clock puts that in the middle of a pixel.
+openFPGA_Pocket_Analogizer #(.MASTER_CLK_FREQ(49_152_000), .EN_YPBPR(0), .EN_YC(0)) analogizer (
+    .i_clk(clk_core_49152), .i_rst(~reset_n_analog), .i_ena(analogizer_ena_core), .video_clk(~clk_vid), .analog_video_type(4'd5),
+    .R(vidout_rgb[23:16]), .G(vidout_rgb[15:8]), .B(vidout_rgb[7:0]),
+    .Hblank(crt_hblank), .Vblank(crt_vblank), .BLANKn(crt_blankn), .Hsync(HSync), .Vsync(VSync), .Csync(crt_csync),
+    .ce_pix(1'b0), .scandoubler(1'b0), .fx(3'd0), .CHROMA_PHASE_INC(40'd0), .PALFLAG(1'b0),
+    .snac_bank0_out(4'd0), .snac_bank0_dir(1'b0), .snac_bank1_76_out(snac_pin_out[1:0]), .snac_enable(snac_enable),
+    .snac_pin30_out(1'b0), .snac_pin30_dir(1'b0), .snac_pin31_out(1'b0), .snac_pin31_dir(1'b0),
+    .cart_tran_bank2(cart_tran_bank2), .cart_tran_bank2_dir(cart_tran_bank2_dir),
+    .cart_tran_bank3(cart_tran_bank3), .cart_tran_bank3_dir(cart_tran_bank3_dir),
+    .cart_tran_bank1(cart_tran_bank1), .cart_tran_bank1_dir(cart_tran_bank1_dir)
+);
+`elsif INCLUDE_ANALOGIZER
+`else
 // Targets without analogizer (Pocket OS30): prune the analog-video encoder +
 // SNAC GPIO entirely.  The cartridge video pins (bank1-3) are tied to high-Z
 // with their direction bits forced to input (0); the SNAC pins on
@@ -554,7 +588,8 @@ assign cart_tran_bank2     = 8'hZZ;
 assign cart_tran_bank2_dir = 1'b0;
 assign cart_tran_bank3     = 8'hZZ;
 assign cart_tran_bank3_dir = 1'b0;
-`else
+`endif
+`ifdef INCLUDE_ANALOGIZER
 // Analogizer: video output only — SNAC pins now driven by CPU through above mux
 openFPGA_Pocket_Analogizer #(
     .MASTER_CLK_FREQ(49_152_000),
@@ -1866,6 +1901,19 @@ end
 always @(posedge clk_74a) begin
     if (bridge_wr) begin
         casex (bridge_addr)
+`ifdef INCLUDE_ANALOGIZER_VGA
+        // The word comes with its bytes swapped: bits 7:0 are in bridge_wr_data[31:24].
+        32'hF7000000: begin
+            az_pad      <= bridge_wr_data[28:25] == 4'b1000;          // 0x10 PSX, 0x11 PSX Fast
+            az_pad_fast <= bridge_wr_data[28:24] == 5'b10001;
+`ifdef INCLUDE_ANALOGIZER_PS2
+            az_ps2      <= bridge_wr_data[28:24] == 5'b10100;
+`endif
+            az_player   <= bridge_wr_data[31:30];
+            az_on       <= bridge_wr_data[23];
+            az_lcd_off  <= bridge_wr_data[9:8] == 2'b01;
+        end
+`endif
 `ifdef INCLUDE_ANALOGIZER
         32'hF7000000: analogizer_settings <= {
         bridge_wr_data[7:0],
@@ -2116,6 +2164,7 @@ end
     wire            osnotify_inmenu;
 
     // CPU-side signals (in clk_cpu domain)
+    wire ds_par_we,ds_par_far; wire [2:0] ds_par_wa; wire [31:0] ds_par_wd;
     wire            cpu_target_dataslot_read;
     wire            cpu_target_dataslot_write;
     wire            cpu_target_dataslot_openfile;
@@ -2269,7 +2318,7 @@ wire [31:0] bridge_dbg_wcnt_74a = {brg_cram0_drop_overrun,   brg_wcnt_sdram,
     reg     [9:0]   datatable_addr;
     wire    [31:0]  datatable_q;
     reg             datatable_wren;
-    reg     [31:0]  datatable_data;
+    wire     [31:0]  datatable_data;
 
 // Nonvolatile size updates share port A of the APF datatable BRAM.
 // APF automatic-load writes already hit the datatable directly through
@@ -2314,6 +2363,7 @@ reg [2:0] save_dt_commit_sync = 3'b000;
 always @(posedge clk_74a)
     save_dt_commit_sync <= {save_dt_commit_sync[1:0], cpu_save_dt_commit};
 
+assign save_dt_size_sync = cpu_save_dt_size; assign datatable_data = dt_update_data;
 wire save_dt_commit_event = save_dt_commit_sync[1] ^ save_dt_commit_sync[2];
 
 // Latch slot/size/word in clk_cpu domain (stable when commit
@@ -2341,12 +2391,11 @@ end
 
 // CDC the latched values (they're stable for many cycles before commit rises)
 reg [3:0]  save_dt_slot_sync;
-reg [31:0] save_dt_size_sync;
+wire [31:0] save_dt_size_sync;
 reg [9:0]  save_dt_word_sync;
 reg        save_dt_word_mode_sync;
 always @(posedge clk_74a) begin
     save_dt_slot_sync <= save_dt_slot_latch;
-    save_dt_size_sync <= save_dt_size_latch;
     save_dt_word_sync <= save_dt_word_latch;
     save_dt_word_mode_sync <= save_dt_word_mode_latch;
 end
@@ -2402,7 +2451,7 @@ always @(posedge clk_cpu) begin
     dt_rtoggle_sync2 <= dt_rtoggle_sync1;
 end
 `ifdef INCLUDE_LEAN_CDC
-assign cpu_dt_query_data = dt_result_sync1;   // changes one clock before valid at the latest
+assign cpu_dt_query_data = dt_result;   // changes one clock before valid at the latest
 `else
 assign cpu_dt_query_data = dt_result_sync2;
 `endif
@@ -2431,7 +2480,6 @@ always @(posedge clk_74a) begin
     end else if (dt_update_pending) begin
         datatable_wren <= 1;
         datatable_addr <= dt_update_addr;
-        datatable_data <= dt_update_data;
         dt_update_pending <= 0;
     end
 
@@ -2519,19 +2567,12 @@ core_bridge_cmd icb (
     .target_dataslot_read       ( target_dataslot_read ),
     .target_dataslot_write      ( target_dataslot_write ),
     .target_dataslot_getfile    ( target_dataslot_getfile ),
+    .par_clk(clk_cpu),.par_we(ds_par_we),.par_wa(ds_par_wa),.par_wd(ds_par_wd),.par_far(ds_par_far),
     .target_dataslot_openfile   ( target_dataslot_openfile ),
 
     .target_dataslot_ack        ( target_dataslot_ack ),
     .target_dataslot_done       ( target_dataslot_done ),
     .target_dataslot_err        ( target_dataslot_err ),
-
-    .target_dataslot_id         ( target_dataslot_id ),
-    .target_dataslot_slotoffset ( target_dataslot_slotoffset ),
-    .target_dataslot_bridgeaddr ( target_dataslot_bridgeaddr ),
-    .target_dataslot_length     ( target_dataslot_length ),
-
-    .target_buffer_param_struct ( target_buffer_param_struct ),
-    .target_buffer_resp_struct  ( target_buffer_resp_struct ),
 
     .datatable_addr         ( datatable_addr ),
     .datatable_wren         ( datatable_wren ),
@@ -2915,7 +2956,7 @@ assign video_hs = vidout_hs;
         .CLK_HZ(`ifdef INCLUDE_OS30_SDRAM166 32'd83_000_000 `elsif INCLUDE_CLK90 32'd90_000_000 `elsif INCLUDE_CLK96 32'd96_000_000 `elsif INCLUDE_CLK95 32'd95_000_000 `else 32'd100_000_000 `endif),
         // ANALOGIZER (HW_FEATURES bit 3): the SNAC instances inside
         // axi_periph_slave.v gate on this; clear → they constant-fold away.
-        .INCLUDE_ANALOGIZER(`ifdef INCLUDE_ANALOGIZER 1 `else 0 `endif),
+        .INCLUDE_ANALOGIZER(`ifdef INCLUDE_ANALOGIZER 1 `elsif INCLUDE_ANALOGIZER_VGA 1 `else 0 `endif),
         // LINK (HW_FEATURES bit 2).  No Pocket game uses the link cable, so
         // neither variant includes it; FEAT_LINK also keys on the macro.
         .INCLUDE_LINK(`ifdef INCLUDE_LINK 1 `else 0 `endif),
@@ -2991,6 +3032,9 @@ assign video_hs = vidout_hs;
         .vsync(vidout_vs),
         .early_vblank(early_vblank_safe_vid),
         .os_inmenu(osnotify_inmenu),
+`ifdef INCLUDE_PAD_MEM
+        .pad_addr(pad_addr), .pad_word(pad_word),
+`endif
         .cont1_key(p1_controls),
         .cont1_joy(p1_joypad),
         .cont1_trig(p1_trigger),
@@ -3060,12 +3104,7 @@ assign video_hs = vidout_hs;
         .target_dataslot_write(cpu_target_dataslot_write),
         .target_dataslot_openfile(cpu_target_dataslot_openfile),
         .target_dataslot_getfile(cpu_target_dataslot_getfile),
-        .target_dataslot_id(cpu_target_dataslot_id),
-        .target_dataslot_slotoffset(cpu_target_dataslot_slotoffset),
-        .target_dataslot_bridgeaddr(cpu_target_dataslot_bridgeaddr),
-        .target_dataslot_length(cpu_target_dataslot_length),
-        .target_buffer_param_struct(cpu_target_buffer_param_struct),
-        .target_buffer_resp_struct(cpu_target_buffer_resp_struct),
+        .ds_par_we(ds_par_we),.ds_par_wa(ds_par_wa),.ds_par_wd(ds_par_wd),.ds_par_far(ds_par_far),
         // Audio FIFO status (read-only; HW mixer drives the FIFO directly)
         .audio_fifo_level(audio_fifo_level),
         .audio_fifo_full(audio_fifo_full),
@@ -3112,7 +3151,7 @@ assign video_hs = vidout_hs;
         .save_dt_word_mode(cpu_save_dt_word_mode),
         .save_dt_commit(cpu_save_dt_commit),
 `ifdef INCLUDE_LEAN_CDC
-        .app_id(app_id_sync1),      // written once, before the CPU leaves reset
+        .app_id(app_id_74a),      // written once, before the CPU leaves reset
 `else
         .app_id(app_id_sync2),
 `endif

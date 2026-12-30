@@ -1,0 +1,2 @@
+# The PS/2 port of ANALOGIZER_PS2=1 (os30).
+set_global_assignment -name VERILOG_FILE ../../common/ps2_port.v

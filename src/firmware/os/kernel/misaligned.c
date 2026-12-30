@@ -567,18 +567,21 @@ extern char __text_end[];
  * That puts this code inside the CRC'd range — harmless, it never changes —
  * and the trap-UART helpers it calls remain in BRAM. */
 static uint32_t tg_crc_uncached(uint32_t uc_addr, uint32_t len) {
+    /* A word hash, not a CRC.  The guard only compares a block with its own
+     * earlier value, so all it needs is that a changed word changes the
+     * result: xor then multiply by an odd constant is a bijection of the
+     * state for every word, so any single changed word always shows, and
+     * several changed words hide each other with probability 2^-32.
+     *
+     * The bitwise CRC-32 this replaces spent 40 shift-and-xor steps per
+     * byte.  Over the whole .text at six checkpoints that was 88 million
+     * cycles, 0.9 s of every game's start (measured in simulation, Doom on
+     * os25); the uncached reads themselves are a twentieth of that. */
     volatile const uint32_t *p = (volatile const uint32_t *)(uintptr_t)uc_addr;
-    uint32_t words = len >> 2, crc = 0xFFFFFFFFu;
-    for (uint32_t w = 0; w < words; w++) {
-        uint32_t v = p[w];
-        for (int b = 0; b < 4; b++) {
-            crc ^= (v & 0xFFu);
-            v >>= 8;
-            for (int k = 0; k < 8; k++)
-                crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
-        }
-    }
-    return crc ^ 0xFFFFFFFFu;
+    uint32_t words = len >> 2, h = 0x811C9DC5u;
+    for (uint32_t w = 0; w < words; w++)
+        h = (h ^ p[w]) * 0x01000193u;
+    return h;
 }
 
 void os_textguard_baseline(void) {

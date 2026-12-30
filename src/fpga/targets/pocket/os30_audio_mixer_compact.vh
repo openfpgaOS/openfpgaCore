@@ -181,17 +181,20 @@ localparam CPU_FSM_Q_DEPTH  = 64;
 localparam CPU_FSM_Q_ADDR_W = 6;
 localparam CPU_FSM_Q_DATA_W = 28;
 localparam [CPU_FSM_Q_ADDR_W:0] CPU_FSM_Q_COUNT_DEPTH = CPU_FSM_Q_DEPTH;
-reg [CPU_FSM_Q_DATA_W-1:0] cpu_fsm_q_mem [0:CPU_FSM_Q_DEPTH-1];
+(* ramstyle = "no_rw_check" *) reg [CPU_FSM_Q_DATA_W-1:0] cpu_fsm_q_mem [0:CPU_FSM_Q_DEPTH-1];
 reg [CPU_FSM_Q_ADDR_W-1:0] cpu_fsm_q_wr_ptr;
 reg [CPU_FSM_Q_ADDR_W-1:0] cpu_fsm_q_rd_ptr;
 reg [CPU_FSM_Q_ADDR_W:0]   cpu_fsm_q_count;
 
 wire cpu_fsm_q_empty = (cpu_fsm_q_count == {CPU_FSM_Q_ADDR_W+1{1'b0}});
 wire cpu_fsm_q_full  = (cpu_fsm_q_count == CPU_FSM_Q_COUNT_DEPTH);
-wire cpu_fsm_q_drain = (state == S_IDLE) && !cpu_fsm_q_empty;
+reg cpu_fsm_q_new; always @(posedge clk) cpu_fsm_q_new <= cpu_fsm_q_push;
+wire cpu_fsm_q_drain = (state == S_IDLE) && !cpu_fsm_q_empty && !cpu_fsm_q_new;
 assign voice_wr_ready = !cpu_fsm_q_full || cpu_fsm_q_drain;
-wire cpu_fsm_q_push  = cpu_fsm_wr && voice_wr_ready;
-wire [CPU_FSM_Q_DATA_W-1:0] cpu_fsm_q_front = cpu_fsm_q_mem[cpu_fsm_q_rd_ptr];
+wire cpu_fsm_q_push;
+assign cpu_fsm_q_push  = cpu_fsm_wr && voice_wr_ready;
+reg [CPU_FSM_Q_DATA_W-1:0] cpu_fsm_q_front;
+always @(posedge clk) cpu_fsm_q_front <= cpu_fsm_q_mem[cpu_fsm_q_rd_ptr + {{CPU_FSM_Q_ADDR_W-1{1'b0}}, cpu_fsm_q_drain}];
 wire [4:0]  cpu_fsm_commit_voice   = cpu_fsm_q_front[27:23];
 wire        cpu_fsm_commit_is_vol  = cpu_fsm_q_front[22];
 wire [21:0] cpu_fsm_commit_payload = cpu_fsm_q_front[21:0];
@@ -461,32 +464,12 @@ end
 // gives 16 bits, then >>8 again gives 8-bit final.  Total attenuation
 // is (target/255 × group/255 × master/255) ≈ (t × g × m) / 65536, off
 // by ~0.78% from a pure ratio — imperceptible on an 8-bit PCM target.
-reg [7:0] gxm_0_r, gxm_1_r, gxm_2_r, gxm_3_r;
+reg [1:0] gain_group; reg [7:0] gain_vol; reg [7:0] cur_gxm_r;
 always @(posedge clk) begin
-    if (!reset_n) begin
-        gxm_0_r <= 8'hFF;
-        gxm_1_r <= 8'hFF;
-        gxm_2_r <= 8'hFF;
-        gxm_3_r <= 8'hFF;
-    end else begin
-        gxm_0_r <= ({8'd0, group_vol_0} * {8'd0, master_vol}) >> 8;
-        gxm_1_r <= ({8'd0, group_vol_1} * {8'd0, master_vol}) >> 8;
-        gxm_2_r <= ({8'd0, group_vol_2} * {8'd0, master_vol}) >> 8;
-        gxm_3_r <= ({8'd0, group_vol_3} * {8'd0, master_vol}) >> 8;
-    end
+    gain_group <= voice_group_packed[cur_voice * 2 +: 2];
+    case (gain_group) 2'd0: gain_vol <= group_vol_0; 2'd1: gain_vol <= group_vol_1; 2'd2: gain_vol <= group_vol_2; default: gain_vol <= group_vol_3; endcase
+    cur_gxm_r <= ({8'd0, gain_vol} * {8'd0, master_vol}) >> 8;
 end
-
-function [7:0] pick_gxm;
-    input [1:0] g;
-    begin
-        case (g)
-            2'd0: pick_gxm = gxm_0_r;
-            2'd1: pick_gxm = gxm_1_r;
-            2'd2: pick_gxm = gxm_2_r;
-            default: pick_gxm = gxm_3_r;
-        endcase
-    end
-endfunction
 
 // ============================================================
 // Sample extraction / address helpers
@@ -611,7 +594,6 @@ reg [7:0]  cur_vol_rate;
  *
  * These six scheduled states are included in the throughput measurement;
  * available headroom also depends on SDRAM latency and active voice count. */
-reg [7:0]  cur_gxm_r;
 reg [7:0]  vol_raw_l_r, vol_raw_r_r;
 wire [7:0] tgt_l_r = vol_raw_l_r, tgt_r_r = vol_raw_r_r;
 // Ramped samples replace cur_vol_l/r after the current sample is mixed.
@@ -1388,7 +1370,6 @@ always @(posedge clk) begin
     // setup blew the 10 ns budget — −4.29 ns slack pre-fix.
     S_RAMP_STEP: begin
         vtbl_a_addr <= {cur_voice, VTBL_VOL_TARGET};
-        cur_gxm_r   <= pick_gxm(voice_group_packed[cur_voice * 2 +: 2]);
         state       <= S_WR_VOL_LOAD;
     end
 

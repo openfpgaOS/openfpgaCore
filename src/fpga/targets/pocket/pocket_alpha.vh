@@ -74,9 +74,20 @@ wire [25:0] gc_lm_offset_w = {gc_lm_index, 1'b0};
 reg [15:0] gc_p2c_lm;                 // luxel, aligned with p2h2
 reg [9:0]  gc_p2d_r, gc_p2d_b;        // products, aligned with p2h3
 reg [11:0] gc_p2d_g;
+`ifdef INCLUDE_OUT_DITHER
+// gc_p2d_* hold the product plus the offset. Twice that plus one, divided by 31 (green 63), is the lit channel.
+wire [4:0] gc_lm_off = out_dither_switch ? {~p2h2_dith, 2'b01} : 5'd15;
+wire [11:0] gc_lm_wr = {1'b0, gc_p2d_r, 1'b1} + {6'd0, gc_p2d_r[9:4]} + 12'd1;
+wire [13:0] gc_lm_wg = {1'b0, gc_p2d_g, 1'b1} + {7'd0, gc_p2d_g[11:5]} + 14'd1;
+wire [11:0] gc_lm_wb = {1'b0, gc_p2d_b, 1'b1} + {6'd0, gc_p2d_b[9:4]} + 12'd1;
+wire [5:0] gc_lm_lit_r = {1'b0, gc_lm_wr[9:5] | {5{|gc_lm_wr[11:10]}}};
+wire [5:0] gc_lm_lit_g = gc_lm_wg[11:6] | {6{|gc_lm_wg[13:12]}};
+wire [5:0] gc_lm_lit_b = {1'b0, gc_lm_wb[9:5] | {5{|gc_lm_wb[11:10]}}};
+`else
 wire [5:0] gc_lm_lit_r = hlp_div_mul({5'd0, gc_p2d_r, 1'b0}, 1'b0);
 wire [5:0] gc_lm_lit_g = hlp_div_mul({3'd0, gc_p2d_g, 1'b0}, 1'b1);
 wire [5:0] gc_lm_lit_b = hlp_div_mul({5'd0, gc_p2d_b, 1'b0}, 1'b0);
+`endif
 wire [15:0] gc_lm_lit_color = {gc_lm_lit_r[4:0], gc_lm_lit_g, gc_lm_lit_b[4:0]};
 always @(posedge clk) begin
     if(!reset_n || soft_reset || ring_reset) begin
@@ -95,9 +106,21 @@ always @(posedge clk) begin
     end
     if(`GPU_PIX_STATE==S_FRAG_PIPE && !fp_pipe_stall) begin
         gc_p2c_lm<=cmap_resp_data_b;
+`ifdef INCLUDE_OUT_DITHER
+        gc_p2d_r<=p2h2_color[15:11]*gc_p2c_lm[15:11] + {6'd0, gc_lm_off[4:1]};
+`else
         gc_p2d_r<=p2h2_color[15:11]*gc_p2c_lm[15:11];
+`endif
+`ifdef INCLUDE_OUT_DITHER
+        gc_p2d_g<=p2h2_color[10:5]*gc_p2c_lm[10:5] + {7'd0, gc_lm_off};
+`else
         gc_p2d_g<=p2h2_color[10:5]*gc_p2c_lm[10:5];
+`endif
+`ifdef INCLUDE_OUT_DITHER
+        gc_p2d_b<=p2h2_color[4:0]*gc_p2c_lm[4:0] + {6'd0, gc_lm_off[4:1]};
+`else
         gc_p2d_b<=p2h2_color[4:0]*gc_p2c_lm[4:0];
+`endif
     end
 end
 `endif
