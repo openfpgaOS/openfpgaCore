@@ -3957,9 +3957,12 @@ link_lite #(
     .irq(link_irq)
 );
 `elsif INCLUDE_LINK_GBA
-// 32-bit words clocked by the peer, as on a GBA (LINK_GBA=1): SO, SI and SCK.
+// 32-bit words as on a GBA (LINK_GBA=1), clocked by the peer. LINK_CABLE=1 adds the
+// clock and the SD line for a link cable.
 // HW_FEATURES does not announce it; software finds it by STATUS bit 8.
-link_gba link0 (
+link_gba #(
+    .CABLE(`ifdef INCLUDE_LINK_CABLE 1 `else 0 `endif)
+) link0 (
     .clk(clk_cpu),
     .reset_n(reset_n_cpu_media),
     .reg_wr(link_reg_wr),
@@ -3969,14 +3972,15 @@ link_gba link0 (
     .reg_rdata(link_reg_rdata),
     .link_si_i(link_si_i),
     .link_sck_i(link_sck_i),
+    .link_sd_i(link_sd_i),
     .link_so_o(link_so_out),
     .link_so_oe(link_so_oe),
+    .link_sck_o(link_sck_out),
+    .link_sck_oe(link_sck_oe),
+    .link_sd_o(link_sd_out),
+    .link_sd_oe(link_sd_oe),
     .irq(link_irq)
 );
-assign link_sck_out = 1'b0;
-assign link_sck_oe = 1'b0;
-assign link_sd_out = 1'b0;
-assign link_sd_oe = 1'b0;
 `else
 assign link_reg_rdata = 32'b0;
 assign link_irq = 1'b0;

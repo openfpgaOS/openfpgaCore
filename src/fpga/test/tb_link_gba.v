@@ -10,7 +10,11 @@ reg clk=0; always #5.263 clk=~clk;
 reg rst=0, wr=0, rd=0; reg [4:0] a=0; reg [31:0] wd=0; wire [31:0] q;
 reg si=0, sck=1; wire so, oe, irq;
 link_gba d(.clk(clk),.reset_n(rst),.reg_wr(wr),.reg_rd(rd),.reg_addr(a),.reg_wdata(wd),
- .reg_rdata(q),.link_si_i(si),.link_sck_i(sck),.link_so_o(so),.link_so_oe(oe),.irq(irq));
+ .reg_rdata(q),.link_si_i(si),.link_sck_i(sck),.link_so_o(so),.link_so_oe(oe),.irq(irq),
+ .link_sd_i(1'b1),.link_sck_o(),.link_sck_oe(sckoe),.link_sd_o(),.link_sd_oe(sdoe));
+wire sckoe, sdoe;
+reg cable_go=0; wire cable_done; wire [31:0] cp, cf;
+cable_pair pair(.go(cable_go),.done(cable_done),.pass(cp),.fail(cf));
 integer pass=0, fail=0, i, k; real half; reg [31:0] mrx, t, m, r;
 task ck(input ok, input [8*40-1:0] n); if(ok) pass=pass+1; else begin fail=fail+1; $display("FAIL %0s @%0t",n,$time); end endtask
 task w(input [4:0] ad, input [31:0] v); begin @(negedge clk) wr=1; a=ad; wd=v; @(negedge clk) wr=0; end endtask
@@ -33,5 +37,43 @@ initial begin
  #60 rdr(2,r); ck(r==32'hDEADBEEF&&mrx==32'h12345678,"word after abort");
  // clocks while not armed are ignored
  bits(32'h0,32); #60 ck(!irq&&so,"unarmed clocks");
- $display("=== Results: %0d passed, %0d failed ===",pass,fail); $finish; end
+ ck(!sckoe&&!sdoe,"never drives SCK or SD without CABLE");
+ cable_go=1; wait(cable_done);
+ $display("=== Results: %0d passed, %0d failed ===",pass+cp,fail+cf); $finish; end
+endmodule
+
+// Two Pockets with slightly different clocks on a cable. Side 0 makes the clock.
+module cable_pair(input go, output reg done, output reg [31:0] pass, output reg [31:0] fail);
+reg rst=0;
+wire [1:0] so, soe, ck_o, ck_oe, sd_o, sd_oe, irq; reg crossed=1;
+wire sck = ck_oe[0] ? ck_o[0] : ck_oe[1] ? ck_o[1] : 1'b1;
+wire sd  = sd_oe[0] ? sd_o[0] : sd_oe[1] ? sd_o[1] : 1'b1;
+// A GBA cable: side 0 hears ground on SI, side 1 hears SO of side 0.
+wire [1:0] si = {so[0], crossed ? so[1] : 1'b0};
+genvar g; generate for (g=0; g<2; g=g+1) begin : side
+ reg clk=0, wr=0, rd=0; reg [4:0] a=0; reg [31:0] wd=0; wire [31:0] q;
+ always #(g ? 5.263 : 5.0) clk=~clk;
+ task w(input [4:0] ad, input [31:0] v); begin @(negedge clk) wr=1; a=ad; wd=v; @(negedge clk) wr=0; end endtask
+ task r(input [4:0] ad, output [31:0] v); begin @(negedge clk) a=ad; rd=1; #1 v=q; @(negedge clk) rd=0; end endtask
+ link_gba #(.CABLE(1)) p(.clk(clk),.reset_n(rst),.reg_wr(wr),.reg_rd(rd),.reg_addr(a),
+  .reg_wdata(wd),.reg_rdata(q),.link_si_i(si[g]),.link_sck_i(sck),.link_sd_i(sd),
+  .link_so_o(so[g]),.link_so_oe(soe[g]),.link_sck_o(ck_o[g]),.link_sck_oe(ck_oe[g]),
+  .link_sd_o(sd_o[g]),.link_sd_oe(sd_oe[g]),.irq(irq[g]));
+end endgenerate
+integer clash=0; always @(posedge side[0].clk) if (&sd_oe || &ck_oe) clash=clash+1;
+task ck(input ok, input [8*40-1:0] n); if(ok) pass=pass+1; else begin fail=fail+1; $display("FAIL cable: %0s @%0t",n,$time); end endtask
+task both(input dummy); integer k; begin for(k=0;k<20000&&!(&irq);k=k+1) #10; ck(&irq,"word finished on both sides"); end endtask
+integer i, from; reg [31:0] x, y, m, n; time t;
+initial begin done=0; pass=0; fail=0; wait(go); #100 rst=1; #100;
+ // crossed SI/SO: both ways at once
+ side[0].w(0,32'h5); side[1].w(0,32'h1);
+ for(i=0;i<60;i=i+1) begin x=$random; y=$random; side[0].r(0,m); ck(m[10]&&m[9]&&m[2],"peer not ready");
+  side[1].w(1,y); #100 side[0].r(0,m); ck(!m[10],"peer ready on SI"); side[0].w(1,x); t=$time; both(1); t=$time-t;
+  ck(t>122000&&t<127000,"256 kHz"); side[0].r(2,m); side[1].r(2,n); ck(m===y,"master got word"); ck(n===x,"slave got word"); #100; end
+ // GBA cable: words in turn on SD
+ crossed=0;
+ for(i=0;i<60;i=i+1) begin from=$random&1; x=$random; side[0].w(0,from?32'hD:32'h1D); side[1].w(0,from?32'h19:32'h9);
+  side[1].w(1,from?x:0); #100 side[0].w(1,from?0:x); both(1); side[0].r(2,m); side[1].r(2,n);
+  ck(m===x&&n===x,"word on SD"); #60 ck(sd_oe==0&&sck,"lines released"); end
+ ck(clash==0,"one driver per line"); side[0].w(0,2); side[1].w(0,2); #100 ck({soe,ck_oe,sd_oe}==0,"all off after reset"); done=1; end
 endmodule

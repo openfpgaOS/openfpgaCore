@@ -306,6 +306,7 @@ endif
 #   make build VARIANT=os25 OS25_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_160=1 LINK_GBA=1
 #   make build VARIANT=os30 OS30_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_158=1 GPU_FLOW=1 BLEND_FLOW=1 ANALOGIZER_VGA=1 \
 #     DOCK_INPUT=1 ANALOGIZER_PS2=1 TEX_BILINEAR=1 LINK_GBA=1
+# LINK_CABLE=1 on top adds what a normal link cable between two Pockets needs: this side can make the clock, data on SD.
 # Test: make link-gba in src/fpga/test.
 ifeq ($(LINK_GBA),1)
 ifeq ($(filter os25-160- os30-158-1,$(VARIANT)-$(SDRAM_FAST)-$(TEX_BILINEAR)),)
@@ -316,4 +317,10 @@ BITSTREAM   := $(VARIANT)l
 SEED_FILE   := seeds/$(JOB).seed
 PROFILE_QSF += fastpath/link-gba.qsf
 DEFS += INCLUDE_LINK_GBA
+ifeq ($(LINK_CABLE),1)
+JOB  := $(JOB)-cable
+DEFS += INCLUDE_LINK_CABLE
+endif
+else ifeq ($(LINK_CABLE),1)
+$(error LINK_CABLE=1 needs LINK_GBA=1)
 endif
