@@ -17,6 +17,7 @@
 /* The machine: every look at the clock takes 1 us. */
 static struct {
     int noport, empty, noble, needs, bonded, connect_us, refuse_net;
+    int slow;                   /* 130 ms between words until it was greeted */
 } cfg;
 static uint32_t now, due, rx, words, commands, held, tick_at, in_isr, ie = 8;
 static uint32_t irqs;
@@ -177,7 +178,8 @@ void link_give(uint32_t w)
         in[nin++] = w;
         if (nin >= 4 && nin == 4 + (in[1] + 3) / 4) { slow = do_command(); nin = 0; }
     }
-    due = now + 83 + slow;
+    if (commands && pout == nout) cfg.slow = 0;
+    due = now + 83 + slow + (cfg.slow ? 130000 : 0);
 }
 uint32_t *link_reset(void) { static uint32_t ctrl; due = 0; return &ctrl; }
 
@@ -243,6 +245,9 @@ int main(void)
     CHECK(words <= 21 && words >= 15 && irqs == 0 && !held);
     CHECK(!chislink_pad_read(&p) && chislink_wifi(1, &w) == OF_WIFI_NO_ADAPTER && chislink_udp_open(0) == -1);
     cfg.empty = 0; CHECK(wait_pad(5000000));                     /* plugged in later */
+
+    scene("it was just switched on and leaves long pauses");
+    cfg.slow = 1; commands = 0; chislink_start(); CHECK(wait_pad(10000000)); chislink_wifi(0, &w); CHECK(w.losses == 0);
 
     scene("a new controller");
     chislink_start(); CHECK(wait_pad(5000000)); CHECK(connects == 1);

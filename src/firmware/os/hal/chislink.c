@@ -54,6 +54,7 @@ static inline void irq_restore(uint32_t was)
 
 /* Microseconds */
 #define WORD_US       100000    /* longest wait for a word */
+#define WORD_HELLO_US 250000    /* just switched on, it offers a GBA a program first, slowly */
 #define WORD_SLOW_US  12000000  /* the ChisLink connects, asks a name server, ... */
 #define STALL_US      8000      /* a pause in a payload after which it is not trusted */
 #define RETRY_US      1000000   /* between two calls into nothing */
@@ -126,7 +127,8 @@ static void command(int who, uint8_t channel, uint8_t opcode, const uint32_t *pa
     rsp_limit = limit;
     rsp_bytes = 0;
     word_limit = who == REQUEST || (who == PAD && opcode != CLP_BLE_EVENT_NEXT &&
-                                    opcode != CLP_BLE_CONN_INFO) ? WORD_SLOW_US : WORD_US;
+                                    opcode != CLP_BLE_CONN_INFO) ? WORD_SLOW_US :
+                 who == HELLO ? WORD_HELLO_US : WORD_US;
     state = COMMAND;
     give(cmd_header[0]);
 }
@@ -197,7 +199,7 @@ static void link_word(uint32_t word)
     case DATA:
         /* Interrupts were off for long, during a file access for example.  The
          * ChisLink may have gone on without us. */
-        if (of_timer_get_us() - word_at > STALL_US)
+        if (user != HELLO && of_timer_get_us() - word_at > STALL_US)
             break;
         if (got < rsp_max)
             rsp[got] = word;
