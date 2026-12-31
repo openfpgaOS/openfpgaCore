@@ -4992,7 +4992,12 @@ always @(*) begin
 end
 always @(posedge clk) fbwq_links <= fbwq_pop_now ? fbwq_links_move : fbwq_links_stay;
 `define FBWQ_LINK0   fbwq_links[0]
-`define FBWQ_LINK(n) fbwq_links[n]
+`define FBWQ_LINK1   fbwq_links[1]
+`define FBWQ_LINK2   fbwq_links[2]
+`define FBWQ_LINK3   fbwq_links[3]
+`define FBWQ_LINK4   fbwq_links[4]
+`define FBWQ_LINK5   fbwq_links[5]
+`define FBWQ_LINK6   fbwq_links[6]
 `ifdef VERILATOR
 integer fbwq_lc;
 always @(posedge clk) if (reset_n && !soft_reset)
@@ -5001,28 +5006,33 @@ always @(posedge clk) if (reset_n && !soft_reset)
 `endif
 `else
 `define FBWQ_LINK0   fbwq_link_next[fbwq_rd_ptr]
-`define FBWQ_LINK(n) fbwq_link_next[fbwq_rd_ptr_``n]
+`define FBWQ_LINK1   fbwq_link_next[fbwq_rd_ptr_1]
+`define FBWQ_LINK2   fbwq_link_next[fbwq_rd_ptr_2]
+`define FBWQ_LINK3   fbwq_link_next[fbwq_rd_ptr_3]
+`define FBWQ_LINK4   fbwq_link_next[fbwq_rd_ptr_4]
+`define FBWQ_LINK5   fbwq_link_next[fbwq_rd_ptr_5]
+`define FBWQ_LINK6   fbwq_link_next[fbwq_rd_ptr_6]
 `endif
 wire fbwq_burst2_ok = (fbwq_count >= 5'd2)
                     && `FBWQ_LINK0;
 wire fbwq_burst3_ok = (fbwq_count >= 5'd3)
                     && fbwq_burst2_ok
-                    && `FBWQ_LINK(1);
+                    && `FBWQ_LINK1;
 wire fbwq_burst4_ok = (fbwq_count >= 5'd4)
                     && fbwq_burst3_ok
-                    && `FBWQ_LINK(2);
+                    && `FBWQ_LINK2;
 wire fbwq_burst5_ok = (fbwq_count >= 5'd5)
                     && fbwq_burst4_ok
-                    && `FBWQ_LINK(3);
+                    && `FBWQ_LINK3;
 wire fbwq_burst6_ok = (fbwq_count >= 5'd6)
                     && fbwq_burst5_ok
-                    && `FBWQ_LINK(4);
+                    && `FBWQ_LINK4;
 wire fbwq_burst7_ok = (fbwq_count >= 5'd7)
                     && fbwq_burst6_ok
-                    && `FBWQ_LINK(5);
+                    && `FBWQ_LINK5;
 wire fbwq_burst8_ok = (fbwq_count >= 5'd8)
                     && fbwq_burst7_ok
-                    && `FBWQ_LINK(6);
+                    && `FBWQ_LINK6;
 wire [3:0] fbwq_start_burst_words =
       fbwq_burst8_ok ? 4'd8
     : fbwq_burst7_ok ? 4'd7
