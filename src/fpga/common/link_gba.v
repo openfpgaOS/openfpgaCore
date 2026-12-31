@@ -18,14 +18,28 @@
 //   - data on SD instead of SI/SO, one direction at a time. A GBA cable ties SI
 //     of its first plug to ground, so that side hears the other one only on SD.
 //     A cable with crossed SI/SO works both ways at once, without SD.
+// CABLE=2 adds, with every new bit 0 as before:
+//   - a chain: a waiting side shows itself ready only if the one before it does
+//   - faster clocks for the master
+//   - SO low between words, SD high without a word: the ready signals and the
+//     reset of a GBA wireless adapter
+//   - the last bit of a word stays on SO for half a period, for a peer that
+//     samples late
+//   - those ready signals without software: SO low, wait for SI high, SO high,
+//     wait for SI low, and only then rx_ready. A peer that does not answer
+//     leaves STATUS[13] set, software has to look at the time.
 //
 // Register map (word offsets at 0x4D000000, same layout as link_lite):
 //   0 CTRL/STATUS  W: [0]=enable [1]=reset/abort
 //                     CABLE: [2]=master [3]=data on SD [4]=this side sends on SD
+//                     CABLE=2: [5]=chain [7:6]=clock, 256 kHz << n
+//                     [8]=SO low while not armed [9]=SD high [10]=keep the last bit
+//                     [11]=ready signals after every word, use it with [8]
 //                  R: [0]=enable [4]=idle (not armed) [5]=rx_ready
 //                     [8]=1 (identifies this block; an absent link reads 0)
 //                     [21:16]=bits left in the current word
 //                     CABLE: [2]=master [3]=data on SD [9]=1 [10]=SI [11]=SD
+//                     CABLE=2: [12]=1 [13]=ready signals not over
 //   1 TX_DATA      W: load a word and arm one 32-bit exchange
 //   2 RX_DATA      R: received word, clears rx_ready
 //
@@ -86,21 +100,24 @@ wire fall =  sck_f & sck_lo;
 // Cable options: constants without CABLE.
 wire master, use_sd, send_sd;
 wire sck_int, link_si_s, link_sd_s;
+wire hold_last, hold_end;
 wire sck_in  = master ? sck_int : link_sck_i;
 wire data_in = use_sd ? link_sd_i : link_si_i;
 assign link_sck_o  = sck_int;
 assign link_sck_oe = enable & master;
-assign link_sd_o   = so;
-assign link_sd_oe  = enable & use_sd & send_sd & armed & started;
+// Without CABLE=2 these four are 0, and so_wait is 0.
+wire so_low, sd_high, chained, hold, so_wait, ack_on, ack_wait, ack_high, ack_done;
+assign link_sd_o   = so | sd_high;
+assign link_sd_oe  = enable & (sd_high | (use_sd & send_sd & armed & started));
 
-assign link_so_o  = so;
+assign link_so_o  = ((so | so_wait) & ~(so_low & ~armed & ~hold)) | ack_high;
 assign link_so_oe = enable;
 assign irq        = enable & rx_ready;
 
-wire [2:0] cable_status = (CABLE != 0) ? {link_sd_s, link_si_s, 1'b1} : 3'b0;
+wire [4:0] cable_status = (CABLE != 0) ? {ack_wait, CABLE > 1, link_sd_s, link_si_s, 1'b1} : 5'b0;
 always @(*) begin
     case (reg_addr)
-        5'd0:    reg_rdata = {10'b0, bits_left, 4'b0, cable_status, 1'b1, 2'b0,
+        5'd0:    reg_rdata = {10'b0, bits_left, 2'b0, cable_status, 1'b1, 2'b0,
                               rx_ready, ~armed, use_sd, master, 1'b0, enable};
         5'd2:    reg_rdata = shift;
         default: reg_rdata = 32'd0;
@@ -121,6 +138,11 @@ always @(posedge clk or negedge reset_n) begin
         if (reg_rd && reg_addr == 5'd2)
             rx_ready <= 1'b0;
 
+        if (hold_end)
+            so <= 1'b1;
+        if (ack_done)
+            rx_ready <= 1'b1;
+
         if (armed) begin
             if (fall) begin
                 so <= shift[31];
@@ -132,8 +154,9 @@ always @(posedge clk or negedge reset_n) begin
                 bits_left <= bits_left - 6'd1;
                 if (bits_left == 6'd1) begin
                     armed <= 1'b0;
-                    rx_ready <= 1'b1;
-                    so <= 1'b1;
+                    rx_ready <= ~ack_on;
+                    if (!hold_last)
+                        so <= 1'b1;
                 end
             end
         end
@@ -165,8 +188,8 @@ if (CABLE != 0) begin : g_cable
     reg [2:0] mode;
     assign {send_sd, use_sd, master} = mode;
     localparam integer W = $clog2(HALF_DIV);
-    localparam [W-1:0] LAST = HALF_DIV - 1;
     reg [W-1:0] div;
+    wire [W-1:0] LAST;
     assign link_si_s = si_l[1];
     assign link_sd_s = sd_l[1];
     assign sck_int   = sck;
@@ -189,11 +212,59 @@ if (CABLE != 0) begin : g_cable
                 div <= div + 1'b1;
         end
     end
+
+    if (CABLE > 1) begin : g_more
+        reg [6:0] more;
+        reg [1:0] ack;
+        reg       held;
+        reg [W-1:0] left;
+        wire [1:0] speed = more[2:1];
+        localparam [W-1:0] D0 = HALF_DIV - 1, D1 = HALF_DIV / 2 - 1, D2 = HALF_DIV / 4 - 1, D3 = HALF_DIV / 8 - 1;
+        assign LAST      = speed[1] ? (speed[0] ? D3 : D2) : (speed[0] ? D1 : D0);
+        assign chained   = more[0];
+        assign so_low    = more[3];
+        assign sd_high   = more[4];
+        assign so_wait   = chained & armed & ~started & ~master & link_si_s;
+        assign hold_last = more[5];
+        assign hold      = held;
+        assign ack_on    = more[6];
+        assign ack_wait  = ack != 2'd0 && !armed;
+        assign ack_high  = ack == 2'd2;
+        assign ack_done  = ack_high && !link_si_s;
+        assign hold_end  = held && left == 0;
+        always @(posedge clk or negedge reset_n) begin
+            if (!reset_n) begin
+                more <= 7'b0; ack <= 2'd0; held <= 1'b0; left <= 0;
+            end else begin
+                if (reg_wr && reg_addr == 5'd0)
+                    more <= reg_wdata[1] ? 7'b0 : reg_wdata[11:5];
+                if (reg_wr && reg_addr == 5'd0 && reg_wdata[1])
+                    ack <= 2'd0;
+                else if (armed)
+                    ack <= {1'b0, ack_on};
+                else if (!held && ack == 2'd1 && link_si_s)
+                    ack <= 2'd2;
+                else if (ack_done)
+                    ack <= 2'd0;
+                if (armed) begin
+                    held <= hold_last;
+                    left <= LAST;
+                end else if (hold_end || (reg_wr && reg_addr == 5'd0 && reg_wdata[1]))
+                    held <= 1'b0;
+                else
+                    left <= left - 1'b1;
+            end
+        end
+    end else begin : g_no_more
+        assign LAST = HALF_DIV - 1;
+        assign {so_low, sd_high, chained, hold, so_wait, hold_last, hold_end, ack_on, ack_wait, ack_high, ack_done} = 11'b0;
+    end
 end else begin : g_no_cable
     assign link_si_s = 1'b0;
     assign link_sd_s = 1'b0;
     assign sck_int   = 1'b1;
     assign {send_sd, use_sd, master} = 3'b0;
+    assign {so_low, sd_high, chained, hold, so_wait, hold_last, hold_end, ack_on, ack_wait, ack_high, ack_done} = 11'b0;
 end
 endgenerate
 

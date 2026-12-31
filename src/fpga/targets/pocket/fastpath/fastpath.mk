@@ -309,6 +309,7 @@ endif
 #   make build VARIANT=os30 OS30_OPTIMIZED=1 AUDIO_BANK=1 FASTPATH=1 SDRAM_158=1 GPU_FLOW=1 BLEND_FLOW=1 ANALOGIZER_VGA=1 \
 #     DOCK_INPUT=1 ANALOGIZER_PS2=1 TEX_BILINEAR=1 LINK_GBA=1
 # LINK_CABLE=1 on top adds what a normal link cable between two Pockets needs: this side can make the clock, data on SD.
+# LINK_CABLE=2: also faster clocks, a ready signal through three and four Pockets, and what a GBA wireless adapter needs.
 # Test: make link-gba in src/fpga/test.
 ifeq ($(LINK_GBA),1)
 ifeq ($(filter os20-158- os25-160- os30-158-1,$(VARIANT)-$(SDRAM_FAST)-$(TEX_BILINEAR)),)
@@ -335,6 +336,10 @@ ifeq ($(LINK_CABLE),1)
 JOB  := $(JOB)-cable
 DEFS += INCLUDE_LINK_CABLE
 endif
-else ifeq ($(LINK_CABLE),1)
-$(error LINK_CABLE=1 needs LINK_GBA=1)
+ifeq ($(LINK_CABLE),2)
+JOB  := $(JOB)-cable2
+DEFS += INCLUDE_LINK_CABLE INCLUDE_LINK_CABLE_FAST
+endif
+else ifneq ($(filter 1 2,$(LINK_CABLE)),)
+$(error LINK_CABLE needs LINK_GBA=1)
 endif

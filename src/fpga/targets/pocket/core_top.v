@@ -3664,7 +3664,7 @@ link_lite #(
 // clock and the SD line for a link cable.
 // HW_FEATURES does not announce it; software finds it by STATUS bit 8.
 link_gba #(
-    .CABLE(`ifdef INCLUDE_LINK_CABLE 1 `else 0 `endif)
+    .CABLE(`ifdef INCLUDE_LINK_CABLE_FAST 2 `elsif INCLUDE_LINK_CABLE 1 `else 0 `endif)
 ) link0 (
     .clk(clk_cpu),
     .reset_n(reset_n_cpu_media),
