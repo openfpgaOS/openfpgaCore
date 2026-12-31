@@ -19,6 +19,7 @@ extern void of_os_timer_hold(void);     /* kernel/syscall.c */
 #define LOOK_US  3000000u       /* so long a ChisLink is looked for before the others get their turn */
 #define TURN_US  2500000u       /* and up to a quarter more: a cable, before an adapter is looked for */
 #define ALONE_US 8000000u       /* nobody there either: the first one may already host */
+#define SOON_US  3000000u       /* the same if the player chose the cable or the adapter */
 #define AGAIN_US 15000000u      /* a ChisLink woke up: leave it the port at least so long */
 
 enum { NONE, CABLE, RADIO };
@@ -26,6 +27,7 @@ static uint8_t carrier;         /* cable.c or radio.c has the port */
 static uint8_t chislink;        /* there was one */
 static uint8_t was_on;          /* the network is there and stays, even with nobody else */
 static uint8_t wanted;          /* an app asked for the network */
+static uint8_t choice;          /* OF_NET_CHISLINK, _CABLE or _WIRELESS: nothing else is looked for */
 static uint32_t looked_at, since, turn_at, turn_us, wait_us = LOOK_US;
 
 static void carrier_tick(void)
@@ -67,6 +69,17 @@ static int carrier_state(void)
  * search for a cable or an adapter goes on here. */
 static void search(uint32_t now)
 {
+    if (choice) {
+        if (carrier == CABLE)
+            was_on |= cable_state() == CABLE_ON ||
+                      (now - since > SOON_US && cable_state() != CABLE_FOREIGN);
+        else if (carrier == RADIO && radio_state() == RADIO_NOTHING && now - turn_at > 500000u)
+            carrier_set(RADIO, now);            /* it may be plugged in later */
+        else if (carrier == RADIO)
+            was_on |= radio_state() == RADIO_ON ||
+                      (now - since > SOON_US && radio_state() == RADIO_ALONE);
+        return;
+    }
     if (carrier) {
         int s = carrier_state();
 
@@ -111,7 +124,32 @@ void net_release(void)
     carrier_set(NONE, 0);
     was_on = 0;
     wanted = 0;
+    choice = 0;
     chislink_stop();
+}
+
+/* The player says what is on the port.  0: this core cannot do it. */
+static int choose(int want)
+{
+    uint32_t now = of_timer_get_us();
+
+    if (want == OF_NET_CABLE ? !cable_possible() : want == OF_NET_WIRELESS && !radio_possible())
+        return 0;
+    was_on = 0;                         /* another network: another address, no sockets */
+    if (carrier)
+        carrier_set(NONE, now);
+    else if (want != OF_NET_CHISLINK)
+        chislink_stop();
+    if (want == OF_NET_CABLE)
+        carrier_set(CABLE, now);
+    else if (want == OF_NET_WIRELESS)
+        carrier_set(RADIO, now);
+    else if (choice || chislink_wifi(0, 0) == OF_WIFI_UNSUPPORTED)
+        chislink_start();
+    choice = (uint8_t)want;
+    since = looked_at = now;
+    wanted = 1;
+    return 1;
 }
 
 int net_wifi(int want, struct of_wifi_info *out)
@@ -119,19 +157,27 @@ int net_wifi(int want, struct of_wifi_info *out)
     struct of_wifi_info i;
     int state;
 
+    if (want > OF_NET_ANY && want != choice &&
+        (want > OF_NET_WIRELESS || !choose(want))) {
+        __builtin_memset(&i, 0, sizeof(i));
+        i.state = OF_WIFI_UNSUPPORTED;
+        if (out)
+            *out = i;
+        return OF_WIFI_UNSUPPORTED;
+    }
     if (!carrier) {
         state = chislink_wifi(want, out);
         if (want && !wanted) {
             since = looked_at = of_timer_get_us();
             wanted = 1;
-            if (cable_possible())
+            if (!choice && cable_possible())
                 of_os_timer_hold();     /* net_tick() searches, and nothing else may run the timer */
         }
         return state;
     }
     __builtin_memset(&i, 0, sizeof(i));
     carrier_tick();
-    if (carrier == CABLE && cable_state() == CABLE_FOREIGN) {
+    if (!choice && carrier == CABLE && cable_state() == CABLE_FOREIGN) {
         carrier_set(NONE, 0);
         since = of_timer_get_us();
         wait_us = AGAIN_US;

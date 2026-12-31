@@ -19,7 +19,8 @@ static int adapter, can = 1, cab, rad, rad_can = 1, resets, held, owner = 1, ok,
 static void check(int good, const char *what) { if (good) ok++; else { failed++; printf("FAIL: %s\n", what); } }
 uint32_t of_timer_get_us(void) { return now; }
 void chislink_tick(void) { }
-void chislink_start(void) { owner = 1; }
+static int starts;
+void chislink_start(void) { owner = 1; starts++; }
 int  chislink_stop(void) { owner = 0; return 0; }
 int  chislink_wifi(int want, struct of_wifi_info *out) { (void)want; if (out) { memset(out, 0, sizeof(*out)); out->state = adapter; } return adapter; }
 int  chislink_udp_open(uint16_t p) { (void)p; return 1; }
@@ -107,10 +108,48 @@ static int without(void)
     return 0;
 }
 
+/* The player chooses. */
+static int pick(int want, int state, int ms)
+{
+    struct of_wifi_info w;
+
+    for (int t = 0; t <= ms; t += 5, now += 5000) {
+        if (net_wifi(t ? 1 : want, &w) == state && w.state == state) return t;
+        ticking = 1; tick();
+    }
+    return -1;
+}
+
+static int chosen(void)
+{
+    struct of_wifi_info w;
+    int t;
+
+    adapter = OF_WIFI_NO_ADAPTER; can = 0; rad_can = 0;
+    check(net_wifi(OF_NET_CABLE, &w) == OF_WIFI_UNSUPPORTED && w.state == OF_WIFI_UNSUPPORTED && owner == 1, "a core without the cable says so");
+    check(net_wifi(OF_NET_WIRELESS, 0) == OF_WIFI_UNSUPPORTED && owner == 1, "a core without wireless says so");
+    can = rad_can = 1; rad = RADIO_NOTHING; cab = CABLE_NOTHING;
+    check(net_wifi(OF_NET_CABLE, &w) == OF_WIFI_NO_ADAPTER && owner == 2, "the cable at once");
+    t = pick(OF_NET_CABLE, OF_WIFI_ON, 10000); check(t >= 2900 && t < 3200, "alone on the cable: a network after 3 s");
+    for (int i = 0; i < 10000; i++, now += 5000) { tick(); if (owner != 2) break; }
+    check(owner == 2, "nothing but the cable is tried");
+    check(net_wifi(OF_NET_WIRELESS, &w) == OF_WIFI_NO_ADAPTER && owner == 3, "then wireless instead");
+    check(pick(OF_NET_WIRELESS, OF_WIFI_ON, 60000) < 0 && owner == 3, "no adapter: no network, and it goes on looking");
+    rad = RADIO_ALONE; check(pick(OF_NET_WIRELESS, OF_WIFI_ON, 4000) >= 0, "the adapter is plugged in later");
+    resets = 0; net_wifi(OF_NET_WIRELESS, 0); net_wifi(1, 0); check(!resets, "the same choice again changes nothing");
+    starts = 0; check(net_wifi(OF_NET_CHISLINK, &w) == OF_WIFI_NO_ADAPTER && owner == 1 && starts == 1, "back to the ChisLink");
+    check(pick(OF_NET_CHISLINK, OF_WIFI_ON, 40000) < 0 && owner == 1 && starts == 1, "and only that");
+    adapter = OF_WIFI_ON; check(net_wifi(1, &w) == OF_WIFI_ON && net_udp_open(5) == 1, "it answers");
+    cab = CABLE_FOREIGN; check(pick(OF_NET_CABLE, OF_WIFI_ON, 20000) < 0 && owner == 2, "something else on the port is not a cable");
+    cab = CABLE_ON; check(pick(OF_NET_CABLE, OF_WIFI_ON, 100) >= 0, "connected at once");
+    net_release(); check(owner == 0, "nobody has the port after the game");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     (void)argv;
-    if (argc > 1) with_chislink(); else without();
+    if (argc > 2) chosen(); else if (argc > 1) with_chislink(); else without();
     printf("=== Results: %d passed, %d failed ===\n", ok, failed);
     return failed != 0;
 }

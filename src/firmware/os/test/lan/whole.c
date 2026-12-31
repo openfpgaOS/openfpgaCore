@@ -10,16 +10,22 @@
 #include "cable.h"
 #include "radio.h"
 #include "of_udp.h"
+#include "host_test.h"
+/* The ChisLink driver is on the port first.  Like the real one it offers a word all the time. */
+static int waits;
+static void idle(uint32_t word) { (void)word; if (waits) link_give(0x10101u); }
 void chislink_tick(void) { }
-void chislink_start(void) { }
-int  chislink_stop(void) { return 0; }
+void chislink_start(void) { link_ctrl(2); link_ctrl(1); chislink_vector_lend(idle); waits = 1; link_give(0x10101u); }
+int  chislink_stop(void) { if (waits) { waits = 0; chislink_vector_lend(0); link_ctrl(2); } return 0; }
+int  whole_choice = 1;
 int  chislink_wifi(int want, struct of_wifi_info *out) { (void)want; if (out) memset(out, 0, sizeof(*out)); return OF_WIFI_NO_ADAPTER; }
 int  chislink_udp_open(uint16_t p) { (void)p; return -1; }
 void chislink_udp_close(int s) { (void)s; }
 int  chislink_udp_send(int s, uint32_t i, uint16_t p, const void *d, uint32_t n) { (void)s; (void)i; (void)p; (void)d; (void)n; return -1; }
 int  chislink_udp_recv(int s, uint32_t *i, uint16_t *p, void *d, uint32_t n) { (void)s; (void)i; (void)p; (void)d; (void)n; return -1; }
 int  chislink_resolve(const char *n, uint32_t *ip) { (void)n; (void)ip; return -1; }
-void whole_start(void) { struct of_wifi_info w; net_wifi(1, &w); }
+void whole_start(void) { struct of_wifi_info w; chislink_start(); net_wifi(whole_choice, &w); }
+int  whole_wifi(void)  { return net_wifi(1, 0); }
 void whole_stop(void)  { net_release(); }
 void whole_tick(void)  { net_tick(); }
 #ifdef ON_AIR

@@ -15,6 +15,6 @@ test:
 	$(CC) $(CF) -rdynamic test.c -ldl -o /tmp/lan_test
 	$(CC) $(CF) -DON_AIR -rdynamic test.c -ldl -o /tmp/radio_test
 	$(CC) -O1 -g -Wall -Wextra -I$(H) -I../../../api port.c $(H)/netport.c -o /tmp/lan_port
-	/tmp/lan_port && /tmp/lan_port chislink
+	/tmp/lan_port && /tmp/lan_port chislink && /tmp/lan_port the choice
 	printf '%s\n' $(RUN) | xargs -P 6 -I{} sh -c '{}'
 .PHONY: test
