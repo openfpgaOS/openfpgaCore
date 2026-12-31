@@ -13,6 +13,9 @@
  * NOPs until the response, header and payload, has come.  The ChisLink does one
  * command at a time and stops the clock while it works on it.
  *
+ * With our own firmware in the ChisLink that is only the beginning: then both
+ * sides push what they have, see chislink/push.h and "pushing" below.
+ *
  * Four users share it.  next_command() picks one whenever the link is free:
  * the controller (a sequence of steps, pad_step), packets to send, a request
  * that an app waits for (request), and looking for packets.
@@ -52,6 +55,7 @@ static inline void irq_restore(uint32_t was)
 #endif
 
 #include "chislink/proto.h"
+#include "chislink/push.h"
 #include "of_input_types.h"
 
 #define LINK_CTRL_ENABLE    1u
@@ -92,6 +96,9 @@ static inline void irq_restore(uint32_t was)
 #define NOPS_MAX   32          /* 3 ms, then twice as long each time: it may only be late */
 #define AGAIN_MAX  6
 #define DRAIN_MAX  600          /* words, more than the longest answer has */
+#define PUSH_REARM_US 10        /* the ChisLink needs that to see that it may be called */
+#define PUSH_TRIES    3
+#define PUSH_LOOK_US  100000    /* nothing to ask for: how often to look whether that is still so */
 
 static uint8_t running;         /* the port is ours */
 static uint8_t online;          /* the ChisLink answers */
@@ -124,9 +131,17 @@ static uint32_t *rsp;           /* where the response goes */
 static uint32_t rsp_max;        /* words; more are dropped */
 static uint32_t rsp_limit;      /* bytes; more are an error */
 static uint16_t seq;
-static enum { NOBODY, HELLO, PAD, SEND, REQUEST, LOOK } user;
+static enum { NOBODY, HELLO, PAD, SEND, REQUEST, LOOK, PUSH } user;
+
+static uint8_t can_push;        /* the ChisLink offers it: how often to try */
+static uint8_t offered;         /* it did since the start: later, a wrong bit must not hide it */
+static uint8_t pushing;
+static uint8_t fresh;           /* since the start it has not pushed yet: close the sockets of the game before */
+static uint32_t cmd_at;
 
 static void done(int status);
+static void push_command(void);
+static uint32_t idle_word(void);
 
 static void give(uint32_t word)
 {
@@ -164,6 +179,10 @@ static void command(int who, uint8_t channel, uint8_t opcode, const uint32_t *pa
                  who == HELLO ? WORD_HELLO_US : WORD_US;
     if (who == REQUEST && opcode == CLP_NET_STATUS)
         word_limit = WORD_JOIN_US;
+    if (pushing) {
+        push_command();
+        return;
+    }
     state = COMMAND;
     give(cmd_header[0]);
 }
@@ -316,6 +335,7 @@ typedef struct {
 
 typedef struct {
     uint32_t bytes;
+    uint32_t sum;                               /* of ip, port and data, see push.h */
     uint32_t words[3 + PACKET_WORDS];           /* socket, ip, port, data */
 } packet_out_t;
 
@@ -381,6 +401,7 @@ static struct {
     uint8_t simple;             /* the older kind of pairing: the ChisLink does not remember
                                  * an Xbox controller then, so only the second try */
     uint8_t ready;              /* reports come */
+    uint8_t gone;               /* pushed: it hung up */
     uint8_t held;               /* 1: makes room for the Wi-Fi, 2: did that in vain */
     uint8_t out;                /* the radio is free */
     uint8_t probe, tries;
@@ -714,6 +735,12 @@ static int pad_step(uint32_t now)
 
     reports:
         pad.heard_at = pad.none_at = pad.moved_at = now;
+        pad.gone = 0;
+        while (pushing) {                       /* push_frame decodes them */
+            SLEEP(PUSH_LOOK_US);
+            if (pad.gone)
+                goto probe;
+        }
         for (;;) {
             pad.cmd[0] = CLP_BLE_SCAN_DATA_MAX_BYTES;
             CMD(CLP_BLE_EVENT_NEXT, 4);
@@ -849,6 +876,7 @@ static void next_command(void)
 {
     uint32_t now = of_timer_get_us();
     int pad_last = user == PAD, sent_last = user == SEND;
+    static uint32_t magic[2];
 
     user = NOBODY;
     if (!online) {
@@ -863,10 +891,21 @@ static void next_command(void)
         }
         return;
     }
+    if (can_push && !pushing) {
+        magic[0] = PUSH_MAGIC;
+        magic[1] = fresh;
+        command(PUSH, CLP_CH_CONTROL, PUSH_OPCODE, magic, 8, pad.rsp, 1, 64);
+        return;
+    }
     /* The controller first, but never twice in a row while others wait: finding
      * out about a new one takes many slow commands. */
     if (!pad_last && start_pad(now))
         return;
+    if (pushing) {                              /* packets come and go by themselves */
+        if (!start_request(now) && pad_last)
+            start_pad(now);
+        return;
+    }
     /* An app that sends more than fits still wants to hear something. */
     if (sent_last && start_look(now))
         return;
@@ -874,6 +913,269 @@ static void next_command(void)
         return;
     if (pad_last)
         start_pad(now);
+}
+
+/* ------------------------------------------------------------------ pushing */
+
+#define NO_PIECE 0xFFFFu        /* the first one was dropped, so drop the rest */
+
+static struct {
+    /* out */
+    const uint32_t *next;
+    uint32_t left;
+    uint32_t lead;              /* a command's number, opcode and channel */
+    uint8_t has_lead, has_command, is_packet;
+    uint8_t quiet;              /* the clock stands, an idle word lies there */
+    uint8_t gave_idle;
+    uint32_t quiet_at;          /* link_clock */
+    /* in */
+    uint32_t header, sum, words, got;
+    uint32_t *to;
+    uint32_t room;              /* words */
+    uint32_t first;             /* of an answer */
+    uint32_t piece;             /* words of the packet that came already */
+    uint32_t report[8];
+    /* The packets that were taken, for the ChisLink: the socket's tail and these. */
+    socket_t *socket[PUSH_SOCKETS];             /* by the ChisLink's handle */
+    uint8_t extra[PUSH_SOCKETS];
+    uint8_t told[PUSH_SOCKETS];                 /* as the last idle word said */
+} push;
+
+/* From here on every word is pushed. */
+static void push_start(void)
+{
+    pushing = 1;
+    fresh = 0;
+    push.left = push.has_lead = push.has_command = 0;
+    push.words = push.piece = 0;
+    for (int i = 0; i < PUSH_SOCKETS; i++) {
+        socket_t *s = push.socket[i];
+
+        /* It counts from 0 again, and packets that the app has not taken still
+         * need their room. */
+        push.extra[i] = s ? (uint8_t)-s->head : 0;
+    }
+    push.quiet = 1;
+    push.quiet_at = link_clock();
+    give(idle_word());
+}
+
+/* What command() left is to go out. */
+static void push_command(void)
+{
+    uint32_t words = (cmd_header[1] + 3) / 4, sum;
+
+    push.lead = seq | (uint32_t)clp_word_opcode(cmd_header[0]) << 16 |
+                (uint32_t)clp_word_channel(cmd_header[0]) << 24;
+    sum = push_sum(0, push.lead);
+    for (uint32_t i = 0; i < words; i++)
+        sum = push_sum(sum, cmd_payload[i]);
+    cmd_header[3] = push_header(PUSH_COMMAND, 0, 4 + cmd_header[1], sum);
+    cmd_at = of_timer_get_us();
+    push.has_command = 1;
+    state = WAIT;
+}
+
+static uint8_t push_taken(int i)
+{
+    return (uint8_t)(push.extra[i] + (push.socket[i] ? push.socket[i]->tail : 0));
+}
+
+static uint32_t idle_word(void)
+{
+    push.gave_idle = 1;
+    push.told[0] = push_taken(0);
+    push.told[1] = push_taken(1);
+    return push_idle(push.told[0], push.told[1]);
+}
+
+/* Without a pause between our packets the ChisLink would never hear that there
+ * is room for its own. */
+static int must_tell(void)
+{
+    return (uint8_t)(push_taken(0) - push.told[0]) >= PUSH_WINDOW / 2 ||
+           (uint8_t)(push_taken(1) - push.told[1]) >= PUSH_WINDOW / 2;
+}
+
+static int push_waits(void)
+{
+    return push.has_command || out_head != out_tail;
+}
+
+static uint32_t push_out(void)
+{
+    packet_out_t *o = &out[out_tail % RING];
+
+    push.gave_idle = 0;
+    if (push.has_lead) {
+        push.has_lead = 0;
+        return push.lead;
+    }
+    if (push.left) {
+        uint32_t word = *push.next++;
+
+        if (!--push.left && push.is_packet)
+            out_tail++;
+        return word;
+    }
+    if (must_tell())
+        return idle_word();
+    if (push.has_command) {
+        push.has_command = push.is_packet = 0;
+        push.has_lead = 1;
+        push.next = cmd_payload;
+        push.left = (cmd_header[1] + 3) / 4;
+        return cmd_header[3];
+    }
+    if (out_head != out_tail) {
+        push.is_packet = 1;
+        push.next = o->words + 1;
+        push.left = (o->bytes - 4 + 3) / 4;
+        return push_header(PUSH_PACKET, o->words[0], o->bytes - 4, o->sum);
+    }
+    return idle_word();
+}
+
+/* Where does this frame go? */
+static void push_frame_begins(void)
+{
+    uint32_t type = PUSH_TYPE(push.header), i = PUSH_SOCK(push.header) - 1;
+
+    push.sum = push.got = push.room = 0;
+    push.words = PUSH_WORDS(push.header);
+    if (type == PUSH_PAD) {
+        push.to = push.report;
+        push.room = sizeof(push.report) / 4;
+    } else if (type == PUSH_ANSWER) {
+        push.to = rsp;
+        push.room = rsp ? rsp_max : 0;
+    } else if ((type == PUSH_PIECE || type == PUSH_PACKET) && i < PUSH_SOCKETS && push.socket[i] &&
+               push.socket[i]->handle && push.socket[i]->head - push.socket[i]->tail < RING &&
+               push.piece + push.words <= 2 + PACKET_WORDS) {
+        push.to = push.socket[i]->in[push.socket[i]->head % RING].words + push.piece;
+        push.room = push.words;
+    }
+}
+
+/* It is there.  Returns 0 if it is damaged: then both start over. */
+static int push_frame_ends(void)
+{
+    uint32_t bytes = PUSH_BYTES(push.header), i = PUSH_SOCK(push.header) - 1;
+
+    if (!push_good(push.header, push.sum))
+        return 0;
+    switch (PUSH_TYPE(push.header)) {
+    case PUSH_PAD:
+        pad_decode((const uint8_t *)push.report, bytes);
+        return 1;
+    case PUSH_GONE:
+        pad.gone = 1;
+        if (pad.ready)
+            pad.due = of_timer_get_us();        /* pad_step is asleep then */
+        return 1;
+    case PUSH_PIECE:
+        push.piece = push.room ? push.piece + push.room : NO_PIECE;
+        return i < PUSH_SOCKETS;
+    case PUSH_PACKET:
+        if (i >= PUSH_SOCKETS)
+            return 0;
+        if (push.room && push.socket[i]) {
+            push.socket[i]->in[push.socket[i]->head % RING].bytes = push.piece * 4 + bytes;
+            __asm__ volatile("" ::: "memory");
+            push.socket[i]->head++;
+        } else {
+            push.extra[i]++;                    /* nobody wants it */
+        }
+        push.piece = 0;
+        return 1;
+    case PUSH_ANSWER:
+        /* One to a command before the link was lost?  Nobody waits for it. */
+        if (state != WAIT || bytes < 4 || (push.first ^ push.lead) & 0xFFFFFFu)
+            return 1;
+        rsp_bytes = bytes - 4 > rsp_limit ? 0 : bytes - 4;
+        if (user == REQUEST && !request.wifi && rsp_bytes >= 4 && rsp[0] - 1 < PUSH_SOCKETS &&
+            (request.opcode == CLP_NET_OPEN || request.opcode == CLP_NET_BIND)) {
+            push.socket[rsp[0] - 1] = 0;        /* packets may follow before the app knows */
+            push.extra[rsp[0] - 1] = 0;
+        }
+        done((int)(push.first >> 24));
+        return 1;
+    }
+    return 0;                                   /* also PUSH_BAD */
+}
+
+/* One word came in for the one that was given. */
+static void push_word(uint32_t word)
+{
+    int good = 1;
+
+    if (push.words) {
+        if (PUSH_TYPE(push.header) == PUSH_ANSWER) {
+            if (!push.got)
+                push.first = word;
+            else if (push.got - 1 < push.room)
+                push.to[push.got - 1] = word;
+        } else if (push.got < push.room) {
+            push.to[push.got] = word;
+        }
+        push.got++;
+        push.sum = push_sum(push.sum, word);
+        if (!--push.words)
+            good = push_frame_ends();
+    } else if (PUSH_IS_HEADER(word)) {
+        push.header = word;
+        push_frame_begins();
+        if (!push.words)
+            good = push_frame_ends();
+    } else if (word != PUSH_IDLE) {
+        odd_word = word;
+        good = 0;
+    } else if (push.gave_idle) {
+        push.quiet = 1;
+        push.quiet_at = link_clock();
+        give(idle_word());
+        return;
+    }
+    if (!good) {
+        slips++;
+        done(ST_LOST);
+        return;
+    }
+    push.quiet = 0;
+    give(push_out());
+}
+
+/* Takes the idle word back and gives the first one of a frame.  With
+ * interrupts off. */
+static void push_call(void)
+{
+    uint32_t t;
+
+    /* It has begun a word: that one's interrupt goes on from there. */
+    if (!pushing || !push.quiet || !push_waits() || link_clock() - push.quiet_at < LINK_CLOCKS(PUSH_REARM_US) ||
+        LINK_STATUS & LINK_STATUS_RX_READY || (LINK_STATUS >> 16 & 63u) != 32)
+        return;
+    LINK_CTRL = LINK_CTRL_RESET;
+    LINK_CTRL = LINK_CTRL_ENABLE;
+    for (t = link_clock(); link_clock() - t < LINK_CLOCKS(PUSH_KICK_US); ) { }
+    push.quiet = 0;
+    give(push_out());
+}
+
+static void push_tick(uint32_t now)
+{
+    if (gives_seen != gives) {
+        gives_seen = gives;
+        word_at = now;
+        if (pad.ready)
+            pad.heard_at = now;
+    }
+    if (!(LINK_STATUS & LINK_STATUS_RX_READY) &&
+        (now - word_at > WORD_US || (state != IDLE && now - cmd_at > word_limit)))
+        done(ST_SILENT);
+    else if (state == IDLE)
+        next_command();
+    push_call();
 }
 
 /* The response is complete, or the link failed. */
@@ -885,6 +1187,7 @@ static void done(int status)
     if (status < 0 && online) {
         /* Both sides may disagree about where a command starts. */
         online = 0;
+        pushing = 0;
         losses++;
         last_loss = clp_word_opcode(cmd_header[0]) | (uint32_t)clp_word_channel(cmd_header[0]) << 8 |
                     lost_in << 16 | (uint32_t)-status << 24;
@@ -905,6 +1208,9 @@ static void done(int status)
             hello_tries = 0;
             has_net = (pad.rsp[0] & CLP_CAP_NET) != 0;
             has_ble = (pad.rsp[0] & CLP_CAP_BLE) != 0;
+            if (has_net && has_ble && (pad.rsp[0] & PUSH_CAP))
+                offered = 1;
+            can_push = offered ? PUSH_TRIES : 0;
             if (first) {
                 first = has_net ? 2 : 0;
                 first_since = of_timer_get_us();
@@ -951,6 +1257,12 @@ static void done(int status)
             looking->empty_at = of_timer_get_us();
         }
         break;
+    case PUSH:
+        if (status == CLP_STATUS_OK && rsp_bytes == 4 && pad.rsp[0] == PUSH_MAGIC)
+            push_start();
+        else if (status >= 0)
+            can_push--;                 /* or was the word damaged?  After a few times the old way */
+        break;
     case NOBODY:
         break;
     }
@@ -961,10 +1273,14 @@ static void (*lent)(uint32_t word);     /* cable.c has the port */
 
 static void link_isr(uint32_t word)
 {
-    if (running)
+    if (!running) {
+        if (lent)
+            lent(word);
+    } else if (pushing) {
+        push_word(word);
+    } else {
         link_word(word);
-    else if (lent)
-        lent(word);
+    }
 }
 
 /* A word is an interrupt, and there are thousands per second.  The way through
@@ -1091,7 +1407,9 @@ void chislink_tick(void)
     if (!running)
         return;
     irq = irq_off();
-    if (state == IDLE) {
+    if (pushing) {
+        push_tick(of_timer_get_us());
+    } else if (state == IDLE) {
         next_command();
     } else {
         uint32_t t = of_timer_get_us(), late;
@@ -1120,11 +1438,15 @@ void chislink_start(void)
     irq = irq_off();
     state = IDLE;
     user = NOBODY;
-    online = 0;
+    online = pushing = 0;
+    fresh = 1;
+    offered = 0;
     hello_tries = 0;
     lost_at = of_timer_get_us() - RETRY_US;
     for (int i = 0; i < OF_UDP_SOCKETS; i++)
         sockets[i].handle = 0;
+    for (int i = 0; i < PUSH_SOCKETS; i++)
+        push.socket[i] = 0;
     out_tail = out_head;
     request.state = 0;
     wifi_wanted = 0;
@@ -1151,7 +1473,7 @@ int chislink_stop(void)
         return 0;
     irq = irq_off();
     running = 0;
-    online = 0;
+    online = pushing = 0;
     state = IDLE;
     pad_let_go();
     pad.ready = 0;
@@ -1250,6 +1572,9 @@ int chislink_udp_open(uint16_t port)
         s->asked = s->was_empty = 0;
         __asm__ volatile("" ::: "memory");
         s->handle = request.answer;
+        __asm__ volatile("" ::: "memory");
+        if (request.answer <= PUSH_SOCKETS)
+            push.socket[request.answer - 1] = s;
         return i + 1;
     }
     return -1;
@@ -1266,6 +1591,8 @@ void chislink_udp_close(int sock)
     while (out_head != out_tail && of_timer_get_us() - t0 < 1000000u)
         chislink_tick();
     request.words[0] = s->handle;
+    if (s->handle <= PUSH_SOCKETS)
+        push.socket[s->handle - 1] = 0;
     s->handle = 0;
     if (online)
         ask(CLP_NET_CLOSE, 4);
@@ -1286,6 +1613,11 @@ int chislink_udp_send(int sock, uint32_t ip, uint16_t port, const void *data, ui
     o->words[2] = port;
     o->words[2 + (len + 3) / 4] = 0;            /* the rest of the last word */
     __builtin_memcpy(o->words + 3, data, len);
+    if (can_push) {
+        o->sum = 0;
+        for (uint32_t i = 1; i < 3 + (len + 3) / 4; i++)
+            o->sum = push_sum(o->sum, o->words[i]);
+    }
     __asm__ volatile("" ::: "memory");
     out_head++;
     s->was_empty = 0;                           /* an answer may follow soon */
