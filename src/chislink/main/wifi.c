@@ -20,10 +20,23 @@ static volatile uint32_t ip, gateway, attempts;
 static volatile int error;
 static esp_timer_handle_t again;
 
+/* In 0.25 dBm. The maker's firmware sends with 14 dBm and wifi_max_power_adjust. At Espressif's 20 dBm the access point
+ * did not answer the login on a real ChisLink. If it does not answer at 14 either, less may help: 11, 8.5, and again. */
+static const int8_t powers[] = { 56, 44, 34 };
+static unsigned power;
+
+static void set_power(void)
+{
+    int p = powers[power] + (int)conf.power;
+
+    esp_wifi_set_max_tx_power(p < 8 ? 8 : p > 80 ? 80 : p);
+}
+
 static void join(void *arg)
 {
     if (on || scanning) return;
     attempts++;
+    set_power();
     esp_wifi_connect();
 }
 
@@ -32,10 +45,12 @@ static void event(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         join(0);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        error = ((wifi_event_sta_disconnected_t *)data)->reason;
+        wifi_event_sta_disconnected_t *off = data;
+        error = off->reason;
+        ESP_LOGW("wifi", "off, reason %d, signal %d, power %d", error, off->rssi, powers[power] + (int)conf.power);
+        if (!on) power = (power + 1) % (sizeof(powers) / sizeof(*powers));
         on = false;
         ip = gateway = 0;
-        ESP_LOGW("wifi", "off, reason %d", error);
         esp_timer_stop(again);
         esp_timer_start_once(again, AGAIN_US);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -44,7 +59,7 @@ static void event(void *arg, esp_event_base_t base, int32_t id, void *data)
         gateway = esp_netif_htonl(got->ip_info.gw.addr);
         error = 0;
         on = true;
-        ESP_LOGI("wifi", "on, %u bytes free, largest block %u", (unsigned)esp_get_free_heap_size(),
+        ESP_LOGI("wifi", "on, power %d, %u bytes free, largest block %u", powers[power] + (int)conf.power, (unsigned)esp_get_free_heap_size(),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     }
 }
