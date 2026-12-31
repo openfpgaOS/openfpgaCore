@@ -319,6 +319,12 @@ BITSTREAM   := $(VARIANT)$(if $(filter 1,$(BLIT2D)),b)l
 SEED_FILE   := seeds/$(JOB).seed
 PROFILE_QSF += fastpath/link-gba.qsf
 DEFS += INCLUDE_LINK_GBA
+ifeq ($(VARIANT),os25)
+# Seed 88 met setup and missed hold by 8 ps on one path, to the picture settings on the SDRAM clock. The fitter aims for a
+# little more there; the timing report checks the real numbers.
+LINK_FIT ?= FIT_SCAN_HOLD_PS=50
+DEFS += $(LINK_FIT)
+endif
 ifeq ($(LINK_CABLE),1)
 JOB  := $(JOB)-cable
 DEFS += INCLUDE_LINK_CABLE

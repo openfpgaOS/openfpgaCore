@@ -43,6 +43,8 @@ set os30_fast_clkout 2
 set os30_fast_rd_half 1
 set os30_fast_mhz 133
 set os30_fast_phase_ps 0
+set fit_scan_hold 0
+set fit_cross_hold 0
 set os30_fit_margin 0
 set os30_fit_margin_cpu -1
 set os30_fit_hold {0.040 0}
@@ -59,6 +61,9 @@ foreach_in_collection assignment [get_all_global_assignments -name VERILOG_MACRO
     regexp {^OS30_FIT_MARGIN_CPU_PS=(\d+)$} $macro -> os30_fit_margin_cpu
     # Hold: from the CPU clock to the SDRAM clock, and inside the CPU clock.
     if {[regexp {^OS30_FIT_HOLD_PS=(\d+)$} $macro -> hold]} { set os30_fit_hold [list 0.100 [expr {$hold/1000.0}]] }
+    # Hold, for the fitter only, from the CPU clock to the SDRAM clock: to the picture settings (scan_cfg) alone, or everywhere.
+    if {[regexp {^FIT_SCAN_HOLD_PS=(\d+)$} $macro -> hold]} { set fit_scan_hold $hold }
+    if {[regexp {^FIT_CROSS_HOLD_PS=(\d+)$} $macro -> hold]} { set fit_cross_hold $hold }
     if {[regexp {^INCLUDE_SDRAM_SHORT4(=1)?$} $macro]} { set ratio_head 1 }
     if {[regexp {^INCLUDE_TIMING_158(=1)?$} $macro]} { set head_no_hold 1 }
 }
@@ -249,6 +254,15 @@ if {$os30_fast_mhz in {142 152 158 160 166}} {
     if {[info exists ::quartus(nameofexecutable)] && $::quartus(nameofexecutable) eq "quartus_fit"} {
         set_false_path -from [get_ports {dram_dq[*]}]
         set_false_path -to [get_ports {dram_a[*] dram_ba[*] dram_dq[*] dram_dqm[*] dram_ras_n dram_cas_n dram_we_n dram_cke}]
+        if {$fit_scan_hold > 0} {
+            set_min_delay -from [get_clocks $cpu_clock_pin] -to [get_keepers {*|scan_cfg[*]}] [expr {$fit_scan_hold/1000.0}]
+            post_message -type info "FIT_SCAN_HOLD $fit_scan_hold ps, [get_collection_size [get_keepers {*|scan_cfg[*]}]] registers"
+        }
+        if {$fit_cross_hold > 0} {
+            set_clock_uncertainty -add -hold -from [get_clocks $cpu_clock_pin] \
+                -to [get_clocks {ic|mp_ram|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}] [expr {$fit_cross_hold/1000.0}]
+            post_message -type info "FIT_CROSS_HOLD $fit_cross_hold ps"
+        }
         # The fitter aims for this much more room inside the two clocks than the timing report asks for.
         if {$os30_fit_margin > 0} {
             set fit_ram [get_clocks {ic|mp_ram|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}]
