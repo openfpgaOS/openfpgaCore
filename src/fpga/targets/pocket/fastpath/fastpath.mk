@@ -327,6 +327,10 @@ DEFS += INCLUDE_SCAN_CALC_PIPE2 INCLUDE_MIX_GAIN_STEP INCLUDE_GPU_LINK_QUEUE INC
 # Room that the fitter aims for (core_constraints.sdc), for example LINK_FIT="OS30_FIT_MARGIN_PS=200 OS30_FIT_HOLD_PS=40".
 DEFS += $(LINK_FIT)
 endif
+# The Diablo image has no GPU and already has the longer picture address: it takes the other two.
+ifeq ($(VARIANT)$(filter 1,$(BLIT2D)),os201)
+DEFS += INCLUDE_MIX_GAIN_STEP INCLUDE_SDRAM_SHORT4
+endif
 ifeq ($(LINK_CABLE),1)
 JOB  := $(JOB)-cable
 DEFS += INCLUDE_LINK_CABLE
