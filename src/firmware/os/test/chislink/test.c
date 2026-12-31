@@ -17,8 +17,11 @@
 /* The machine: every look at the clock takes 1 us. */
 static struct {
     int noport, empty, noble, needs, bonded, connect_us, refuse_net;
-    int shy;                    /* no Wi-Fi: 1 while a controller is there, 2 ever */
+    int shy;                    /* no Wi-Fi: 1 while a controller is there, 2 ever, 3 once Bluetooth was used */
+    int nowifi;                 /* never, and it says so */
     int deaf_us;                /* the first look at the Wi-Fi takes this long */
+    int pause;                  /* 30 ms in the middle of long answers, 400 ms before every 50th */
+    int old_news;               /* tells of a disconnect that is long over */
     int slow;                   /* 130 ms between words until it was greeted */
 } cfg;
 static uint32_t now, due, rx, words, commands, held, tick_at, in_isr, ie = 8;
@@ -28,6 +31,7 @@ static uint32_t in[600], out[600], nin, nout, pout;
 
 /* The ChisLink */
 static int scanning, connected, encrypted, described, on, kind, hung, pad_away, connects;
+static int ble_used;
 static uint32_t last_report, report_gap, report_seq, scans;
 static uint8_t report[16];
 static struct { uint8_t data[1500]; uint32_t len, from, ip, port, at; } echo[64];
@@ -126,6 +130,7 @@ static uint32_t ble(const clp_header_t *q)
             else event(q, CLP_BLE_EVENT_SCAN_RESULT, 1, adv, sizeof(adv));
             return 0;
         }
+        if (cfg.old_news && connected) { cfg.old_news--; event(q, CLP_BLE_EVENT_DISCONNECT, 1, r, 0); return 0; }
         if (on && now - last_report >= report_gap) { last_report = now; event(q, CLP_BLE_EVENT_GATT_DATA, 34, report, 16); return 0; }
         event(q, CLP_BLE_EVENT_NONE, 0, r, 0); return 0;
     }
@@ -139,9 +144,11 @@ static uint32_t do_command(void)
 
     commands++;
     if (h.channel == CLP_CH_CONTROL) { r[0] = CLP_CAP_NET | (cfg.noble ? 0 : CLP_CAP_BLE); answer(&h, 0, r, 16); return 0; }
-    if (h.channel == CLP_CH_BLE) return ble(&h);
+    if (h.channel == CLP_CH_BLE) { ble_used = 1; return ble(&h); }
     switch (h.opcode) {
     case CLP_NET_STATUS:
+        if (cfg.nowifi) { r[0] = CLP_NET_STATUS_FLAG_DISABLED; answer(&h, 0, r, 60); return 0; }
+        if (cfg.shy == 3 && ble_used && status_asked < 4) { r[14] = 201; answer(&h, 0, r, 60); return 0; }
         if (cfg.shy != 2 && !(a[0] & CLP_NET_STATUS_CONNECT_IF_NEEDED) && status_asked < 4) { answer(&h, 0, r, 60); return 0; }
         if ((a[0] & CLP_NET_STATUS_CONNECT_IF_NEEDED) && (connected || scanning)) { puts("Wi-Fi asked beside a controller"); exit(1); }
         if (cfg.shy == 2 || (cfg.shy && (connected || scanning))) { r[14] = 201; answer(&h, 0, r, 60); return 0; }
@@ -183,6 +190,8 @@ void link_give(uint32_t w)
         in[nin++] = w;
         if (nin >= 4 && nin == 4 + (in[1] + 3) / 4) { slow = do_command(); nin = 0; }
     }
+    if (cfg.pause && nout > 12 && pout == 9) slow += 30000;
+    if (cfg.pause && nout && pout == 1 && commands % 50 == 0) slow += 400000;
     if (commands && pout == nout) cfg.slow = 0;
     due = now + 83 + slow + (cfg.slow ? 130000 : 0);
 }
@@ -199,7 +208,7 @@ static void scene(const char *name)
     due = nin = nout = pout = words = commands = held = irqs = 0;
     scanning = connected = encrypted = on = hung = pad_away = connects = 0;
     report_gap = 50000; echo_in = echo_out = net_socks = status_asked = sent_seen = scans = 0;
-    memset(report, 0, 16);
+    ble_used = 0; memset(report, 0, 16);
     report[1] = report[3] = report[5] = report[7] = 0x80;
     chislink_pad_read(&p);
 }
@@ -266,7 +275,7 @@ int main(void)
     chislink_pad_read(&p); CHECK(p.buttons && !p.pressed);
     memset(report + 8, 0, 8); run(20000); report[13] = 2; run(20000); report[13] = 0; run(20000);
     chislink_pad_read(&p); CHECK(!p.buttons && (p.pressed & OF_BTN_B) && (p.released & OF_BTN_B) && (p.released & OF_BTN_A));
-    chislink_wifi(0, &w); CHECK(w.state == OF_WIFI_OFF && w.pad == 1 && status_asked == 0);
+    chislink_wifi(0, &w); CHECK(w.state == OF_WIFI_ON && (w.pad & 1) && w.pad >> 16 > 5 && status_asked == 4);
     { uint32_t i0 = irqs, t0 = now; run(10000000); printf("  controller alone: %u interrupts a second\n", (irqs - i0) / ((now - t0) / 1000000)); }
 
     printf("- it goes away and comes back\n");
@@ -309,8 +318,18 @@ int main(void)
     traffic(s, 10000000, 200, &n, &back, &worst, &pw, 16667);
     CHECK(n > 570 && back + 2 >= n && worst < 40000 && pw < 40000);
     printf("  %u of %u packets back, worst %u us; a button takes %u us at worst\n", back, n, worst, pw);
-    scene("no Wi-Fi while a controller is there"); cfg.shy = 1;
-    chislink_start(); CHECK(wait_pad(5000000)); run(20000000); CHECK(connects == 1);
+    scene("the Wi-Fi does not come on once Bluetooth was used"); cfg.shy = 3;
+    chislink_start(); CHECK(wait_pad(5000000)); CHECK(wait_wifi()); run(100000); CHECK(chislink_pad_read(&p) && connects == 1);
+    scene("the Wi-Fi is switched off, a controller"); cfg.nowifi = 1; chislink_start(); CHECK(wait_pad(3000000));
+    scene("both, and it pauses in long answers"); cfg.pause = 1;
+    chislink_start(); CHECK(wait_pad(5000000)); CHECK(wait_wifi()); CHECK(wait_pad(20000000)); s = chislink_udp_open(0);
+    traffic(s, 10000000, 200, &n, &back, &worst, &pw, 100000); CHECK(n > 90 && back + 6 >= n);
+    chislink_wifi(1, &w); CHECK(w.losses == 0 && w.lost == 0);
+    scene("news of an old disconnect"); cfg.old_news = 1;
+    chislink_start(); CHECK(wait_pad(5000000) && connects == 1);
+    cfg.old_news = 1; run(200000); report[13] = 1; run(100000); CHECK(chislink_pad_read(&p) && (p.buttons & OF_BTN_A) && connects == 1);
+    scene("no Wi-Fi while a controller is there"); cfg.shy = 2;
+    chislink_start(); CHECK(wait_pad(15000000)); cfg.shy = 1; run(20000000); CHECK(connects == 1);
     { uint32_t t0 = now; while (chislink_wifi(1, &w) != OF_WIFI_ON && now - t0 < 60000000) run(5000);
       CHECK(w.state == OF_WIFI_ON); printf("  Wi-Fi on after %u ms", (now - t0) / 1000);
       CHECK(wait_pad(5000000)); printf(", controller back after %u ms\n", (now - t0) / 1000); CHECK(connects == 2 && now - t0 < 12000000); }
@@ -318,13 +337,13 @@ int main(void)
     traffic(s, 5000000, 60, &n, &back, &worst, &pw, 16667); CHECK(back + 2 >= n && pw < 40000);
 
     scene("no Wi-Fi at all, and a controller"); cfg.shy = 2;
-    chislink_start(); CHECK(wait_pad(5000000));
+    chislink_start(); CHECK(wait_pad(15000000));
     { uint32_t t0 = now; while (now - t0 < 60000000) { chislink_wifi(1, &w); run(5000); }
-      CHECK(w.state == OF_WIFI_JOINING && w.error == 201 && w.pad && connects == 2 && w.losses == 0); }
+      CHECK(w.state == OF_WIFI_JOINING && w.error == 201 && (w.pad & 1) && connects == 2 && w.losses == 0); }
     run(3000000); cfg.shy = 0; CHECK(wait_wifi()); CHECK(wait_pad(5000000) && connects == 3);
 
     scene("the ChisLink is deaf for 20 s while it joins"); cfg.deaf_us = 20000000;
-    chislink_start(); CHECK(wait_pad(5000000));
+    chislink_start(); CHECK(wait_pad(25000000));
     { uint32_t t0 = now; while (chislink_wifi(1, &w) != OF_WIFI_ON && now - t0 < 60000000) run(5000);
       CHECK(w.state == OF_WIFI_ON && w.losses == 0); CHECK(wait_pad(8000000)); }
 

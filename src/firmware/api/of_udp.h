@@ -48,7 +48,11 @@ typedef struct of_wifi_info {
     uint32_t losses;            /* how often the ChisLink stopped answering.  If
                                  * it restarted, its sockets are gone: open new
                                  * ones when a connection dies after a loss. */
-    uint32_t pad;               /* 1: a Bluetooth controller is connected */
+    uint32_t pad;               /* bit 0: a Bluetooth controller is connected.
+                                 * To find faults: bits 1-15 where the driver is
+                                 * with it, 16-31 how many reports it sent. */
+    uint32_t lost;              /* the last of the losses: opcode, channel, state
+                                 * and kind of failure, a byte each */
 } of_wifi_info_t;
 
 #include "of_services.h"     /* without a table, as on a PC, all of this fails politely */
@@ -56,7 +60,7 @@ typedef struct of_wifi_info {
 /* Never waits.  want = 1 turns the Wi-Fi on.  Returns the state. */
 static inline int of_wifi(int want, of_wifi_info_t *out)
 {
-    of_wifi_info_t none = { OF_WIFI_UNSUPPORTED, 0, 0, 0, 0, 0 };
+    of_wifi_info_t none = { OF_WIFI_UNSUPPORTED, 0, 0, 0, 0, 0, 0 };
 
     if (OF_SVC_HAS(wifi))
         return OF_SVC->wifi(want, out);

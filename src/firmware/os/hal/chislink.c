@@ -53,17 +53,20 @@ static inline void irq_restore(uint32_t was)
 #define LINK_STATUS_GBA     (1u << 8)   /* link_gba.v, not link_lite.v */
 
 /* Microseconds */
-#define WORD_US       100000    /* longest wait for a word */
+#define WORD_US       2000000   /* longest wait for a word: it also has its radio to look after */
 #define WORD_HELLO_US 250000    /* just switched on, it offers a GBA a program first, slowly */
 #define WORD_SLOW_US  12000000  /* the ChisLink connects, asks a name server, ... */
 #define WORD_JOIN_US  30000000  /* it may not listen while it joins the Wi-Fi */
 #define HOLD_US       45000000  /* the controller waits outside for that, at most this long */
-#define STALL_US      8000      /* a pause in a payload after which it is not trusted */
+#define FIRST_US      12000000  /* the Wi-Fi goes first, the controller waits at most this long */
+#define STALL_US      8000      /* interrupts off for so long in a payload: it is not trusted */
 #define RETRY_US      1000000   /* between two calls into nothing */
 #define EMPTY_GAP_US  4000      /* after "no packet there", look again no sooner */
 #define ASKED_US      1000000   /* look for packets only if the app wanted some lately */
 #define PAD_GAP_US    4000      /* after "no report there" */
 #define SCAN_GAP_US   8000      /* after "no device heard" */
+#define SCAN_EVERY_US 60000     /* beside the Wi-Fi, listen for controllers only now and then: */
+#define SCAN_FOR_US   15000     /* there is one radio, and packets would get lost */
 #define PAD_OLD_US    300000    /* no word of the controller: let go of all buttons */
 #define PAIR_US       10000000
 #define SHUN_US       60000000  /* leave a device alone that would not pair */
@@ -78,11 +81,13 @@ static uint8_t hello_tries;
 static uint8_t has_net, has_ble;
 static uint32_t lost_at;
 static uint32_t losses;
+static uint32_t last_loss;      /* see of_wifi_info.lost */
 
 /* ----------------------------------------------------------------- the link */
 
 static enum { IDLE, COMMAND, WAIT, HEADER, DATA } state;
 static uint32_t word_at;        /* when the last word was given */
+static uint32_t none_at;        /* when there was no answer to it yet, seen by the tick */
 static uint32_t word_limit;
 static uint32_t cmd_header[4];
 static const uint32_t *cmd_next;
@@ -101,7 +106,7 @@ static void done(int status);
 
 static void give(uint32_t word)
 {
-    word_at = of_timer_get_us();
+    word_at = none_at = of_timer_get_us();
     link_give(word);
 }
 
@@ -202,8 +207,9 @@ static void link_word(uint32_t word)
 
     case DATA:
         /* Interrupts were off for long, during a file access for example.  The
-         * ChisLink may have gone on without us. */
-        if (user != HELLO && of_timer_get_us() - word_at > STALL_US)
+         * ChisLink may have gone on without us.  Its own pauses are fine: the
+         * tick saw then that there was no word. */
+        if (user != HELLO && of_timer_get_us() - none_at > STALL_US)
             break;
         if (got < rsp_max)
             rsp[got] = word;
@@ -258,6 +264,8 @@ static volatile uint32_t join_seen, join_since;         /* an app waits for the 
 static volatile uint8_t joining;
 static uint8_t wifi_off;        /* the ChisLink said so */
 static uint32_t wifi_words[15];
+static uint8_t first;           /* 1: the Wi-Fi comes before any use of Bluetooth, 2: at it */
+static uint32_t first_since;
 static volatile uint32_t wifi_ip, wifi_gateway, wifi_error;
 
 /* What an app waits for: open, close, name.  Also the Wi-Fi's status. */
@@ -304,6 +312,7 @@ static struct {
     struct { uint8_t addr[6], used; uint32_t at; } shun[4];
     uint8_t shun_next;
     uint32_t heard_at;
+    uint32_t reports;
     uint32_t buttons, pressed, released;
     int16_t axis[4];
     uint16_t trigger[2];
@@ -340,6 +349,7 @@ static void pad_decode(const uint8_t *d, uint32_t len)
     pad.pressed |= b & ~pad.buttons;
     pad.released |= pad.buttons & ~b;
     pad.buttons = b;
+    pad.reports++;
 }
 
 static void pad_let_go(void)
@@ -464,6 +474,7 @@ static int pad_step(uint32_t now)
         goto scan;
 
     case 0:
+    probe:
         /* The app before this one, or a link that was lost for a moment, may
          * have left a controller connected.  It does not advertise then. */
         for (pad.probe = 1; pad.probe <= 4; pad.probe++) {
@@ -490,9 +501,15 @@ static int pad_step(uint32_t now)
                      (CLP_BLE_SECURITY_KEY_DIST_ENC | CLP_BLE_SECURITY_KEY_DIST_ID) * 0x01010000u;
         pad.cmd[1] = 0;                         /* no keyboard and no screen; remember it */
         CMD(CLP_BLE_SECURITY_CONFIG, 8);
-        pad.cmd[0] = pad.cmd[1] = pad.cmd[2] = 0;       /* for ever, the usual rhythm */
+        pad.cmd[0] = 0;                         /* for ever */
+        pad.cmd[1] = wifi_ip ? SCAN_EVERY_US : 0;       /* 0: the usual rhythm */
+        pad.cmd[2] = wifi_ip ? SCAN_FOR_US : 0;
         pad.cmd[3] = CLP_BLE_SCAN_FLAG_ACTIVE;
         CMD(CLP_BLE_SCAN_START, 16);
+        if (pad.status != CLP_STATUS_OK && pad.cmd[1]) {
+            pad.cmd[1] = pad.cmd[2] = 0;
+            CMD(CLP_BLE_SCAN_START, 16);
+        }
         if (pad.status != CLP_STATUS_OK) {
             SLEEP(RETRY_US);
             goto scan;
@@ -529,23 +546,24 @@ static int pad_step(uint32_t now)
         pad.cmd[1] = 3u | 1u << 8;
         CMD(CLP_BLE_PAIR, 6);
         if (pad.status != CLP_STATUS_OK)
-            goto give_up;
+            goto refused;
         for (pad.since = now; ; ) {
             pad.cmd[0] = CLP_BLE_SCAN_DATA_MAX_BYTES;
             CMD(CLP_BLE_EVENT_NEXT, 4);
-            if (OK(CLP_BLE_EVENT_HEADER_BYTES) && event[0] != CLP_BLE_EVENT_NONE) {
-                if (event[0] == CLP_BLE_EVENT_DISCONNECT) {
-                    pad.conn = 0;
-                    goto give_up;
-                }
+            /* A disconnect may be old news, of the connection before. */
+            if (OK(CLP_BLE_EVENT_HEADER_BYTES) && event[0] != CLP_BLE_EVENT_NONE &&
+                event[0] != CLP_BLE_EVENT_DISCONNECT)
                 continue;
-            }
             pad.cmd[0] = pad.conn;
             CMD(CLP_BLE_CONN_INFO, 4);
-            if (OK(CLP_BLE_CONN_INFO_RESPONSE_BYTES) && (pad.rsp[0] & CLP_BLE_CONN_FLAG_ENCRYPTED))
+            if (!OK(CLP_BLE_CONN_INFO_RESPONSE_BYTES) || !(pad.rsp[0] & CLP_BLE_CONN_FLAG_CONNECTED)) {
+                pad.conn = 0;
+                goto refused;
+            }
+            if (pad.rsp[0] & CLP_BLE_CONN_FLAG_ENCRYPTED)
                 break;
             if (now - pad.since > PAIR_US)
-                goto give_up;
+                goto refused;
             SLEEP(50000);
         }
 
@@ -624,16 +642,17 @@ static int pad_step(uint32_t now)
             if (event[0] == CLP_BLE_EVENT_GATT_DATA && (event[4] | event[5] << 8) == (int)pad.value)
                 pad_decode(event + CLP_BLE_EVENT_HEADER_BYTES, len);
             if (event[0] == CLP_BLE_EVENT_DISCONNECT)
-                goto scan;
+                goto probe;                     /* if it is still there, that was old news */
         }
 
+    refused:
+        /* Controllers differ in the kind of pairing they accept. */
+        pad.simple ^= 1;
     give_up:
         if (pad.conn) {
             pad.cmd[0] = pad.conn;
             CMD(CLP_BLE_DISCONNECT, 4);
         }
-        /* Controllers differ in the kind of pairing they accept. */
-        pad.simple ^= 1;
         if (++pad.tries >= 4) {
             shun(pad.addr, now);
             pad.tries = 0;
@@ -687,10 +706,11 @@ static int start_request(uint32_t now)
         return 1;
     }
     /* Is it on?  Joins it when nothing is in the way. */
-    if (wifi_wanted && has_net && (!wifi_asked || now - wifi_at > (wifi_ip ? 5000000u : 250000u))) {
+    if ((wifi_wanted || first) && has_net && (!wifi_asked || now - wifi_at > (wifi_ip ? 5000000u : 250000u))) {
         request.wifi = 1;
+        /* First only ask: after another game it is on already. */
+        wifi_words[0] = !has_ble || (first && wifi_asked) || (pad.out && join_needs_room(now)) ? CLP_NET_STATUS_CONNECT_IF_NEEDED : 0;
         wifi_asked = 1;
-        wifi_words[0] = !has_ble || (pad.out && join_needs_room(now)) ? CLP_NET_STATUS_CONNECT_IF_NEEDED : 0;
         command(REQUEST, CLP_CH_NET, CLP_NET_STATUS, wifi_words, 4, wifi_words, 15, 256);
         return 1;
     }
@@ -719,6 +739,12 @@ static int start_pad(uint32_t now)
 {
     if (!has_ble)
         return 0;
+    /* Once Bluetooth was used, the real ChisLink did not get onto the Wi-Fi any
+     * more, not even with the controller gone again.  So the Wi-Fi goes first,
+     * also when no app wants it yet. */
+    if (first == 2 && !wifi_ip && now - first_since < FIRST_US)
+        return 0;
+    first = 0;
     if (!pad.held && join_needs_room(now)) {
         pad.held = 1;
         pad.step = STEP_MAKE_ROOM;
@@ -764,11 +790,15 @@ static void next_command(void)
 /* The response is complete, or the link failed. */
 static void done(int status)
 {
+    uint32_t lost_in = state;
+
     state = IDLE;
     if (status < 0 && online) {
         /* Both sides may disagree about where a command starts. */
         online = 0;
         losses++;
+        last_loss = clp_word_opcode(cmd_header[0]) | (uint32_t)clp_word_channel(cmd_header[0]) << 8 |
+                    lost_in << 16 | (uint32_t)-status << 24;
         hello_tries = 0;
         lost_at = of_timer_get_us();
         if (status != ST_SILENT)
@@ -786,8 +816,13 @@ static void done(int status)
             hello_tries = 0;
             has_net = (pad.rsp[0] & CLP_CAP_NET) != 0;
             has_ble = (pad.rsp[0] & CLP_CAP_BLE) != 0;
+            if (first) {
+                first = has_net ? 2 : 0;
+                first_since = of_timer_get_us();
+            }
             of_os_timer_hold();
         } else if (status == ST_SILENT) {
+            first = 1;                  /* it was off: a fresh start */
             hello_tries = 0;
             lost_at = of_timer_get_us();
         }
@@ -808,6 +843,8 @@ static void done(int status)
                 wifi_gateway = wifi_words[3];
                 wifi_ip = wifi_words[0] & CLP_NET_STATUS_FLAG_CONNECTED ? wifi_words[2] : 0;
                 wifi_off = !wifi_ip;
+                if (wifi_words[0] & CLP_NET_STATUS_FLAG_DISABLED)
+                    first = 0;
             }
         } else {
             request.status = status;
@@ -847,7 +884,10 @@ void chislink_tick(void)
     if (state == IDLE) {
         next_command();
     } else {
-        uint32_t late = of_timer_get_us() - word_at;
+        uint32_t t = of_timer_get_us(), late = t - word_at;
+
+        if (!(LINK_STATUS & LINK_STATUS_RX_READY))
+            none_at = t;
 
         /* An answered word is not late, only its interrupt is. */
         if (late > word_limit && (!(LINK_STATUS & LINK_STATUS_RX_READY) || late > word_limit * 2))
@@ -875,6 +915,8 @@ void chislink_start(void)
     wifi_wanted = 0;
     joining = 0;
     wifi_off = 0;
+    wifi_asked = 0;
+    first = 1;
     pad.held = 0;
     wifi_ip = 0;
     pad.ready = 0;
@@ -906,7 +948,7 @@ int chislink_stop(void)
 
 int chislink_wifi(int want, struct of_wifi_info *info)
 {
-    struct of_wifi_info i = { OF_WIFI_UNSUPPORTED, 0, 0, 0, 0, 0 };
+    struct of_wifi_info i = { OF_WIFI_UNSUPPORTED, 0, 0, 0, 0, 0, 0 };
 
     if (running) {
         if (want) {
@@ -928,7 +970,8 @@ int chislink_wifi(int want, struct of_wifi_info *info)
         i.gateway = wifi_ip ? wifi_gateway : 0;
         i.error = wifi_error;
         i.losses = losses;
-        i.pad = pad.ready;
+        i.pad = pad.ready | (uint32_t)pad.step << 1 | pad.reports << 16;
+        i.lost = last_loss;
     }
     if (info)
         *info = i;
