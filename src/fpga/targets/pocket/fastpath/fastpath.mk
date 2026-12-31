@@ -320,9 +320,11 @@ SEED_FILE   := seeds/$(JOB).seed
 PROFILE_QSF += fastpath/link-gba.qsf
 DEFS += INCLUDE_LINK_GBA
 ifeq ($(VARIANT),os25)
-# Seed 88 met setup and missed hold by 8 ps on one path, to the picture settings on the SDRAM clock. The fitter aims for a
-# little more there; the timing report checks the real numbers.
-LINK_FIT ?= FIT_SCAN_HOLD_PS=50
+# None of 99 layouts of os25 with the port met timing. Timing only, same results: the picture address (one clock more per line),
+# volume times gain in the mixer (one clock more per voice), the lengths of the GPU's write bursts, and the queues and compares
+# in front of the SDRAM controller, as on os30.
+DEFS += INCLUDE_SCAN_CALC_PIPE2 INCLUDE_MIX_GAIN_STEP INCLUDE_GPU_LINK_QUEUE INCLUDE_SDRAM_SHORT4
+# Room that the fitter aims for (core_constraints.sdc), for example LINK_FIT="OS30_FIT_MARGIN_PS=200 OS30_FIT_HOLD_PS=40".
 DEFS += $(LINK_FIT)
 endif
 ifeq ($(LINK_CABLE),1)

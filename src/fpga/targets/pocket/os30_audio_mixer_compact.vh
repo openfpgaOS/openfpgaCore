@@ -596,6 +596,12 @@ reg [7:0]  cur_vol_rate;
  * available headroom also depends on SDRAM latency and active voice count. */
 reg [7:0]  vol_raw_l_r, vol_raw_r_r;
 wire [7:0] tgt_l_r = vol_raw_l_r, tgt_r_r = vol_raw_r_r;
+`ifdef INCLUDE_MIX_GAIN_STEP
+// Timing: the products of volume and gain get a register of their own, one clock more per voice.
+localparam S_WR_VOL_GAIN = 6'd46;
+reg  [15:0] gain_l, gain_r;
+always @(posedge clk) begin gain_l <= vol_raw_l_r * cur_gxm_r; gain_r <= vol_raw_r_r * cur_gxm_r; end
+`endif
 // Ramped samples replace cur_vol_l/r after the current sample is mixed.
 
 wire cur_stereo = cur_ctrl[1];
@@ -1381,6 +1387,13 @@ always @(posedge clk) begin
         // app's programmed VOL_TARGET untouched in storage.
         vol_raw_l_r <= stream_quiet ? 8'd0 : vtbl_cpu_q[7:0];
         vol_raw_r_r <= stream_quiet ? 8'd0 : vtbl_cpu_q[15:8];
+`ifdef INCLUDE_MIX_GAIN_STEP
+        state       <= S_WR_VOL_GAIN;
+    end
+
+    // The product goes into gain_l/gain_r, S_WR_VOL_MULT takes it from there.
+    S_WR_VOL_GAIN: begin
+`endif
         state       <= S_WR_VOL_MULT;
     end
 
@@ -1391,8 +1404,13 @@ always @(posedge clk) begin
             // Only thing we do here is the 8x8 multiply against the registered
             // cur_gxm_r — DSP block in isolation, no downstream logic
             // on the same cycle.
+`ifdef INCLUDE_MIX_GAIN_STEP
+            tgt_l_x = gain_l;
+            tgt_r_x = gain_r;
+`else
             tgt_l_x = vol_raw_l_r * cur_gxm_r;
             tgt_r_x = vol_raw_r_r * cur_gxm_r;
+`endif
             tgt_l_b = tgt_l_x[15:8];
             tgt_r_b = tgt_r_x[15:8];
             vol_raw_l_r <= tgt_l_b;

@@ -4970,26 +4970,59 @@ wire [3:0] fbwq_rd_ptr_3 = fbwq_rd_ptr + 4'd3;
 wire [3:0] fbwq_rd_ptr_4 = fbwq_rd_ptr + 4'd4;
 wire [3:0] fbwq_rd_ptr_5 = fbwq_rd_ptr + 4'd5;
 wire [3:0] fbwq_rd_ptr_6 = fbwq_rd_ptr + 4'd6;
+`ifdef INCLUDE_GPU_LINK_QUEUE
+// Timing: the link bits in the order of the queue, [0] = the entry at the head. They move with every pop, so the burst length
+// needs no 16:1 choice by the read pointer in front of it. Bits past fbwq_count mean nothing, as in fbwq_link_next.
+reg  [15:0] fbwq_links;
+wire        fbwq_links_push = fbwq_swap_now || fbwq_stage_drain_now;
+wire        fbwq_links_new  = fbwq_swap_now || fbwq_stage_link_tail;   // the last entry links the new one
+reg  [15:0] fbwq_links_stay, fbwq_links_move;
+integer fbwq_li;
+always @(*) begin
+    for (fbwq_li = 0; fbwq_li < 16; fbwq_li = fbwq_li + 1) begin
+        fbwq_links_stay[fbwq_li] = fbwq_links[fbwq_li];
+        fbwq_links_move[fbwq_li] = (fbwq_li < 15) ? fbwq_links[(fbwq_li + 1) & 15] : 1'b0;
+        if (fbwq_links_push) begin
+            if (fbwq_count == fbwq_li)     fbwq_links_stay[fbwq_li] = 1'b0;
+            if (fbwq_count == fbwq_li + 1) fbwq_links_stay[fbwq_li] = fbwq_links_new;
+            if (fbwq_count == fbwq_li + 1) fbwq_links_move[fbwq_li] = 1'b0;
+            if (fbwq_count == fbwq_li + 2) fbwq_links_move[fbwq_li] = fbwq_links_new;
+        end
+    end
+end
+always @(posedge clk) fbwq_links <= fbwq_pop_now ? fbwq_links_move : fbwq_links_stay;
+`define FBWQ_LINK0   fbwq_links[0]
+`define FBWQ_LINK(n) fbwq_links[n]
+`ifdef VERILATOR
+integer fbwq_lc;
+always @(posedge clk) if (reset_n && !soft_reset)
+    for (fbwq_lc = 0; fbwq_lc + 1 < fbwq_count; fbwq_lc = fbwq_lc + 1)
+        if (fbwq_links[fbwq_lc] != fbwq_link_next[(fbwq_rd_ptr + fbwq_lc) & 15]) $fatal(1, "MISMATCH fbwq_links");
+`endif
+`else
+`define FBWQ_LINK0   fbwq_link_next[fbwq_rd_ptr]
+`define FBWQ_LINK(n) fbwq_link_next[fbwq_rd_ptr_``n]
+`endif
 wire fbwq_burst2_ok = (fbwq_count >= 5'd2)
-                    && fbwq_link_next[fbwq_rd_ptr];
+                    && `FBWQ_LINK0;
 wire fbwq_burst3_ok = (fbwq_count >= 5'd3)
                     && fbwq_burst2_ok
-                    && fbwq_link_next[fbwq_rd_ptr_1];
+                    && `FBWQ_LINK(1);
 wire fbwq_burst4_ok = (fbwq_count >= 5'd4)
                     && fbwq_burst3_ok
-                    && fbwq_link_next[fbwq_rd_ptr_2];
+                    && `FBWQ_LINK(2);
 wire fbwq_burst5_ok = (fbwq_count >= 5'd5)
                     && fbwq_burst4_ok
-                    && fbwq_link_next[fbwq_rd_ptr_3];
+                    && `FBWQ_LINK(3);
 wire fbwq_burst6_ok = (fbwq_count >= 5'd6)
                     && fbwq_burst5_ok
-                    && fbwq_link_next[fbwq_rd_ptr_4];
+                    && `FBWQ_LINK(4);
 wire fbwq_burst7_ok = (fbwq_count >= 5'd7)
                     && fbwq_burst6_ok
-                    && fbwq_link_next[fbwq_rd_ptr_5];
+                    && `FBWQ_LINK(5);
 wire fbwq_burst8_ok = (fbwq_count >= 5'd8)
                     && fbwq_burst7_ok
-                    && fbwq_link_next[fbwq_rd_ptr_6];
+                    && `FBWQ_LINK(6);
 wire [3:0] fbwq_start_burst_words =
       fbwq_burst8_ok ? 4'd8
     : fbwq_burst7_ok ? 4'd7
