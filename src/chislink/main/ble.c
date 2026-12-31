@@ -21,6 +21,10 @@
 #include "nimble/nimble_port_freertos.h"
 #include "pocketlink.h"
 
+#if !defined(HOST_TEST) && !defined(CONFIG_BT_NIMBLE_GATT_SERVER)
+#error "Without its GATT server NimBLE knows no notifications, never frees them, and Bluetooth hangs after 24 of them."
+#endif
+
 #define EVENTS        16
 #define EVENT_DATA    CLP_BLE_SCAN_DATA_MAX_BYTES
 #define SCAN_EVERY    160               /* 0.625 ms: beside the Wi-Fi, 30 ms of every 100 ms */
@@ -70,6 +74,17 @@ static void keep(const event_t *e)
     }
     events[count++] = *e;
 out:
+    portEXIT_CRITICAL(&lock);
+}
+
+/* What a search heard is of no use any more once a connection begins. */
+static void forget_scan(void)
+{
+    unsigned n = 0;
+
+    portENTER_CRITICAL(&lock);
+    for (unsigned i = 0; i < count; i++) if (events[i].type != CLP_BLE_EVENT_SCAN_RESULT) events[n++] = events[i];
+    count = n;
     portEXIT_CRITICAL(&lock);
 }
 
@@ -353,6 +368,7 @@ static int connect_to(cmd_t *c)
     memcpy(to.val, c->in, 6);
     to.type = c->in[6];
     if (ble_gap_disc_active()) ble_gap_disc_cancel();
+    forget_scan();
     if (!ble_gap_conn_find_by_addr(&to, &d)) {          /* it is there already */
         put32(c, d.conn_handle + 1u);
         return CLP_STATUS_OK;
@@ -516,22 +532,24 @@ static int tell(const char *what, uint32_t opcode, const void *in, uint32_t len)
     return status;
 }
 
-static void count_reports(const char *what)
+static void count_reports(const char *what, uint16_t conn)
 {
     unsigned n = 0, gone = 0, other = 0;
     int64_t from = esp_timer_get_time(), last = from, gap = 0;
-    event_t e;
+    struct ble_gap_conn_desc d = { 0 };
 
+    ble_gap_conn_find(conn, &d);
+    ESP_LOGI("check", "speaks every %u.%02u ms", d.conn_itvl * 125u / 100, d.conn_itvl * 125u % 100);
     while (esp_timer_get_time() - from < 8000000 && !gone) {
-        cmd_t c = { .opcode = CLP_BLE_EVENT_NEXT, .in = check_in, .in_len = 4, .out = (uint8_t *)&e };
+        cmd_t c = { .opcode = CLP_BLE_EVENT_NEXT, .in = check_in, .in_len = 4, .out = check_out };
         memcpy(check_in, &(uint32_t){ EVENT_DATA }, 4);
         ble_command(&c);
-        if (e.type == CLP_BLE_EVENT_GATT_DATA) {
+        if (check_out[0] == CLP_BLE_EVENT_GATT_DATA) {
             int64_t now = esp_timer_get_time();
             if (n++ && now - last > gap) gap = now - last;
             last = now;
-        } else if (e.type == CLP_BLE_EVENT_DISCONNECT) gone = 1;
-        else if (e.type) other++;
+        } else if (check_out[0] == CLP_BLE_EVENT_DISCONNECT) gone = 1;
+        else if (check_out[0]) other++;
         else vTaskDelay(pdMS_TO_TICKS(2));
     }
     ESP_LOGI("check", "%s: %u reports, longest pause %u ms, %u other events%s, Wi-Fi %s, %u bytes free, largest block %u", what, n,
@@ -564,9 +582,13 @@ static void check_pad(void)
         tell("read report", CLP_BLE_GATT_READ, (uint32_t[]){ conn, chr, 32 }, 12);
         if (tell("find switch", CLP_BLE_GATT_FIND_DESC, (uint32_t[]){ conn, to << 16 | chr, 0x2902 }, 12)) goto done;
         tell("switch on", CLP_BLE_GATT_WRITE, (uint32_t[]){ conn, get16(check_out), 1 }, 10);
-        count_reports("reports");
+        count_reports("reports", (uint16_t)(conn - 1));
         tell("11 ms", CLP_BLE_CONN_UPDATE, (uint32_t[]){ conn, 9u << 16 | 9, 400u << 16 }, 12);
-        count_reports("reports at 11 ms");
+        vTaskDelay(pdMS_TO_TICKS(500));
+        count_reports("reports at 11 ms", (uint16_t)(conn - 1));
+        tell("30 ms", CLP_BLE_CONN_UPDATE, (uint32_t[]){ conn, 24u << 16 | 24, 400u << 16 }, 12);
+        vTaskDelay(pdMS_TO_TICKS(500));
+        count_reports("reports at 30 ms", (uint16_t)(conn - 1));
         break;
     }
 done:
