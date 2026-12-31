@@ -185,3 +185,4 @@ src/fpga/targets/mister/build_id.v
 # Superseded targeted-fit raw timing remains local; its receipt remains visible.
 /tools/experiments/quake2_tiny_audio_timing_20261013/timing/chosen/*
 !/tools/experiments/quake2_tiny_audio_timing_20261013/timing/chosen/receipt.json
+src/firmware/apps/*/*.elf
