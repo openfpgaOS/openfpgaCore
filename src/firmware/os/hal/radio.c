@@ -116,7 +116,7 @@ static const uint32_t name[6] = { 0x464F4F46u, 0x6E65706Fu, 0x67706620u, 0x00534
 #define DROP_US    3000000u             /* host: a client that says nothing */
 #define LOAD_US    1000000u             /* the load is looked at so often */
 #define LOAD_FULL  700u                 /* of the about 1000 ticks in it the client could not keep up */
-#define LOAD_HOST  400u                 /* words a second that a client could say as well */
+#define LOAD_HOST  700u                 /* words a second that a client could say as well */
 #define STAY_US    10000000u            /* before a host gives its place away */
 #define FAREWELLS  12                   /* frames that say it */
 #define WAIT_US    4000000u             /* for the new host, before anybody else is one */

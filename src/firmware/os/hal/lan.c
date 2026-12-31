@@ -25,7 +25,10 @@
 #define OUT_WORDS 2048u                 /* per slot, a power of two */
 #define IN_WORDS  2048u                 /* per socket */
 #define MAX_WORDS ((OF_UDP_MAX + 3u) / 4u)
-#define OLD_US    400000u               /* a packet that waited so long is of no use to a game */
+#define OLD_US    1500000u              /* a packet that waited so long is of no use to a game */
+#define QUEUE_US  150000u               /* what would wait for longer is refused, so that the game waits instead */
+#define RATE_US   100000u               /* the speed is measured over so long */
+#define ROOM_MIN  64u                   /* words */
 
 #define BARRIER() __asm__ volatile("" ::: "memory")
 
@@ -33,6 +36,8 @@
 typedef struct {
     volatile uint32_t ip;               /* 0: nobody */
     volatile uint32_t head, tail;
+    volatile uint32_t room;             /* words that go out in QUEUE_US */
+    uint32_t rate_at, rate_n;           /* since when there is always something to pull, words since */
     uint32_t left;                      /* words of the packet that is being pulled */
     uint32_t got, need;                 /* words of the packet that is being pushed */
     uint32_t in[2 + MAX_WORDS];
@@ -99,6 +104,8 @@ void lan_slot(int slot, uint32_t ip)
     s->ip = ip;
     s->tail = s->head;
     s->left = 0;
+    s->rate_n = 0;
+    s->room = OUT_WORDS;                /* not known yet */
     s->got = 0;
 }
 
@@ -112,18 +119,19 @@ int lan_waiting(int slot)
 uint32_t lan_pull(int slot, uint32_t *words, uint32_t max)
 {
     slot_t *s = &slots[slot];
-    uint32_t n = 0, now = 0;
+    uint32_t n = 0, now;
 
-    if (!s->ip)
+    if (!s->ip || !lan_waiting(slot))
         return 0;
+    now = of_timer_get_us();
+    if (!s->rate_n)
+        s->rate_at = now;
     while (n < max) {
         if (!s->left) {
             uint32_t len, at;
 
             if (s->head == s->tail)
                 break;
-            if (!now)
-                now = of_timer_get_us();
             at = s->ring[s->tail % OUT_WORDS];
             len = 2 + ((s->ring[(s->tail + 1) % OUT_WORDS] & 0xffffu) + 3) / 4;
             if (now - at > OLD_US) {
@@ -138,6 +146,15 @@ uint32_t lan_pull(int slot, uint32_t *words, uint32_t max)
         s->tail++;
         s->left--;
     }
+    s->rate_n += n;
+    if (now - s->rate_at > RATE_US) {
+        uint32_t room = s->rate_n * (QUEUE_US / 1000u) / ((now - s->rate_at) / 1000u);
+
+        s->room = room < ROOM_MIN ? ROOM_MIN : room;
+        s->rate_n = 0;
+    }
+    if (!lan_waiting(slot))
+        s->rate_n = 0;
     return n;
 }
 
@@ -237,7 +254,7 @@ static int put(slot_t *s, uint32_t ports, const void *data, uint32_t len)
     uint32_t words = (len + 3) / 4, h = s->head;
     const uint8_t *d = data;
 
-    if (OUT_WORDS - (h - s->tail) < 3 + words)
+    if (OUT_WORDS - (h - s->tail) < 3 + words || (h != s->tail && h - s->tail + 3 + words > s->room))
         return 0;
     s->ring[h++ % OUT_WORDS] = of_timer_get_us();
     s->ring[h++ % OUT_WORDS] = MAGIC << 16 | len;

@@ -215,6 +215,7 @@ static void hear(unit *p)
         if (lat > p->lat_max[f] && lat < 0x80000000u) p->lat_max[f] = lat;
     }
 }
+static void (*other_app)(unit *p);
 static void body(void)
 {
     unit *p = cur;
@@ -226,6 +227,7 @@ static void body(void)
         if (cfg.irqs_off && one_in((uint32_t)cfg.irqs_off)) { p->ie = 0; spend((rnd() % 8000) * US); p->ie = 8; }
         if (p->state() == D_ON && !p->sock) { p->sock = p->open(6112); p->on_at = p->t; p->next_a = p->next_b = p->t; }
         if (!p->sock) continue;
+        if (other_app) { other_app(p); continue; }
         hear(p);
         if (p->id == app.host && app.down && p->t >= p->next_a) {
             p->next_a += app.down_us * US;
@@ -325,7 +327,9 @@ static int arrived(double share)
     return 1;
 }
 
-#ifdef ON_AIR
+#ifdef MAIN
+#include MAIN
+#elif defined ON_AIR
 #include "radio_main.h"
 #else
 int main(int argc, char **argv)
