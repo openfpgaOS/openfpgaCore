@@ -14,12 +14,17 @@
 #include "chislink/proto.h"
 #include "of_input_types.h"
 
+#ifndef SEED
+#define SEED 1u
+#endif
+
 /* The machine: every look at the clock takes 1 us. */
 static struct {
     int noport, empty, noble, needs, bonded, connect_us, refuse_net;
     int shy;                    /* no Wi-Fi: 1 while a controller is there, 2 ever, 3 once Bluetooth was used */
     int drop;                   /* it forgets every n-th command */
-    int late;                   /* 60 NOPs before every n-th answer */
+    int late;                   /* 60 NOPs before one in n answers, at random: with every
+                                 * n-th it depends on the order of commands whose they are */
     int error;                  /* it answers every n-th command with an error word */
     int nowifi;                 /* never, and it says so */
     int deaf_us;                /* the first look at the Wi-Fi takes this long */
@@ -39,6 +44,13 @@ static uint32_t last_report, report_gap, report_seq, scans;
 static uint8_t report[16];
 static struct { uint8_t data[1500]; uint32_t len, from, ip, port, at; } echo[64];
 static uint32_t echo_in, echo_out, net_socks, status_asked, sent_seen;
+
+static int one_in(int n)
+{
+    static uint32_t r = SEED;
+    r = r * 1103515245u + 12345u;
+    return (r >> 16) % (uint32_t)n == 0;
+}
 
 static void step(uint32_t us)
 {
@@ -192,7 +204,7 @@ void link_give(uint32_t w)
     rx = pout < nout ? out[pout++] : clp_make_word(CLP_TYPE_NOP, 0, 0, 0);
     if (nin || (clp_word_version(w) == CLP_VERSION && clp_word_type(w) == CLP_TYPE_COMMAND)) {
         in[nin++] = w;
-        if (nin >= 4 && nin == 4 + (in[1] + 3) / 4) { if (cfg.drop && commands && ++dropped % (uint32_t)cfg.drop == 0) nout = pout = 0; else if (cfg.error && commands && ++dropped % (uint32_t)cfg.error == 0) { out[0] = clp_make_word(CLP_TYPE_ERROR, 0, 0, 2); nout = 1; pout = 0; } else { slow = do_command(); if (cfg.late && ++dropped % (uint32_t)cfg.late == 0 && nout) { memmove(out + 60, out, nout * 4); memset(out, 0, 240); nout += 60; } } nin = 0; }
+        if (nin >= 4 && nin == 4 + (in[1] + 3) / 4) { if (cfg.drop && commands && ++dropped % (uint32_t)cfg.drop == 0) nout = pout = 0; else if (cfg.error && commands && ++dropped % (uint32_t)cfg.error == 0) { out[0] = clp_make_word(CLP_TYPE_ERROR, 0, 0, 2); nout = 1; pout = 0; } else { slow = do_command(); if (cfg.late && one_in(cfg.late) && nout) { memmove(out + 60, out, nout * 4); memset(out, 0, 240); nout += 60; } } nin = 0; }
     }
     if (cfg.pause && nout > 12 && pout == 9) slow += 30000;
     if (cfg.pause && nout && pout == 1 && commands % 50 == 0) slow += 400000;
@@ -338,7 +350,7 @@ int main(void)
     chislink_start(); CHECK(wait_wifi()); CHECK(wait_pad(8000000)); s = chislink_udp_open(0); CHECK(s > 0);
     traffic(s, 10000000, 200, &n, &back, &worst, &pw, 16667); CHECK(n > 570 && back + 3 >= n && pw < 60000);
     chislink_wifi(1, &w); CHECK(w.losses == 0 && w.slips > 100 && w.odd >> 24 && connects == 1);
-    scene("both, and every 9th answer is late"); cfg.late = 9;
+    scene("both, and one in 9 answers is late"); cfg.late = 9;
     chislink_start(); CHECK(wait_wifi()); CHECK(wait_pad(8000000)); s = chislink_udp_open(0); CHECK(s > 0);
     traffic(s, 10000000, 200, &n, &back, &worst, &pw, 16667); CHECK(n > 570 && back + 30 >= n && pw < 60000);
     chislink_wifi(1, &w); CHECK(w.losses == 0 && w.slips > 100 && connects == 1);

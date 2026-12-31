@@ -28,6 +28,12 @@
 #include "../kernel/irq.h"
 /* Policy of the shared machine timer (kernel/syscall.c). */
 extern void of_os_timer_hold(void);
+/* Only for differences: of_timer_get_us divides, too much for every word. */
+static inline uint32_t link_clock(void)
+{
+    return SYS_CYCLE_LO;
+}
+#define LINK_CLOCKS(us) ((us) * (CPU_FREQ_HZ / 1000000u))
 static inline void link_give(uint32_t word)
 {
     LINK_TX_DATA = word;
@@ -64,7 +70,11 @@ static inline void irq_restore(uint32_t was)
 #define EMPTY_GAP_US  4000      /* after "no packet there", look again no sooner */
 #define ASKED_US      1000000   /* look for packets only if the app wanted some lately */
 #define PAD_GAP_US    4000      /* after "no report there" */
-#define SCAN_GAP_US   8000      /* after "no device heard" */
+#define PAD_CALM_US   8000      /* the same, when nothing on the controller has moved for PAD_BUSY_US */
+#define PAD_BUSY_US   100000
+#define PAD_NEXT_US   7000      /* after a report: the next one takes 11.25 ms */
+#define PAD_BEHIND_US 40000     /* always a report there for so long: old ones wait, get them all */
+#define SCAN_GAP_US   8000      /* after a device or none: with many around there is always one */
 #define SCAN_EVERY    160       /* in 0.625 ms. Beside the Wi-Fi, listen for controllers only now and then: */
 #define SCAN_FOR      48        /* there is one radio, and packets would get lost. 30 of every 100 ms */
 #define PAD_OLD_US    300000    /* no word of the controller: let go of all buttons */
@@ -94,8 +104,9 @@ static uint32_t last_loss;      /* see of_wifi_info.lost */
 /* ----------------------------------------------------------------- the link */
 
 static enum { IDLE, COMMAND, WAIT, HEADER, DATA, DRAIN } state;
-static uint32_t word_at;        /* when the last word was given */
-static uint32_t none_at;        /* when there was no answer to it yet, seen by the tick */
+static uint32_t gives, gives_seen;      /* words given, and how many of them the tick knows of */
+static uint32_t word_at;        /* when the tick first saw the last one */
+static uint32_t none_at;        /* link_clock when there was no answer to it yet, seen by the tick */
 static uint32_t word_limit;
 static uint32_t cmd_header[4];
 static const uint32_t *cmd_next, *cmd_payload;
@@ -119,7 +130,8 @@ static void done(int status);
 
 static void give(uint32_t word)
 {
-    word_at = none_at = of_timer_get_us();
+    gives++;
+    none_at = link_clock();
     link_give(word);
 }
 
@@ -247,7 +259,7 @@ static void link_word(uint32_t word)
         /* Interrupts were off for long, during a file access for example.  The
          * ChisLink may have gone on without us.  Its own pauses are fine: the
          * tick saw then that there was no word. */
-        if (user != HELLO && of_timer_get_us() - none_at > STALL_US)
+        if (user != HELLO && link_clock() - none_at > LINK_CLOCKS(STALL_US))
             goto garbled;
         if (got < rsp_max)
             rsp[got] = word;
@@ -380,6 +392,7 @@ static struct {
     struct { uint8_t addr[6], used; uint32_t at; } shun[4];
     uint8_t shun_next;
     uint32_t heard_at;
+    uint32_t none_at, moved_at; /* last "no report there", last report */
     uint32_t reports;
     uint32_t buttons, pressed, released;
     int16_t axis[4];
@@ -594,6 +607,7 @@ static int pad_step(uint32_t now)
             if (event[0] == CLP_BLE_EVENT_SCAN_RESULT &&
                 adv_is_pad(event + CLP_BLE_EVENT_HEADER_BYTES, len) && !shunned(event + 4, now))
                 break;
+            SLEEP(SCAN_GAP_US);
         }
         if (!same_addr(pad.addr, event + 4))
             pad.tries = 0;
@@ -699,17 +713,23 @@ static int pad_step(uint32_t now)
         pad.tries = 0;
 
     reports:
-        pad.heard_at = now;
+        pad.heard_at = pad.none_at = pad.moved_at = now;
         for (;;) {
             pad.cmd[0] = CLP_BLE_SCAN_DATA_MAX_BYTES;
             CMD(CLP_BLE_EVENT_NEXT, 4);
             pad.heard_at = now;
             if (!OK(CLP_BLE_EVENT_HEADER_BYTES) || event[0] == CLP_BLE_EVENT_NONE) {
-                SLEEP(PAD_GAP_US);
+                pad.none_at = now;
+                SLEEP(now - pad.moved_at < PAD_BUSY_US ? PAD_GAP_US : PAD_CALM_US);
                 continue;
             }
-            if (event[0] == CLP_BLE_EVENT_GATT_DATA && (event[4] | event[5] << 8) == (int)pad.value)
+            if (event[0] == CLP_BLE_EVENT_GATT_DATA && (event[4] | event[5] << 8) == (int)pad.value) {
                 pad_decode(event + CLP_BLE_EVENT_HEADER_BYTES, len);
+                pad.moved_at = now;
+                if (now - pad.none_at < PAD_BEHIND_US)
+                    SLEEP(PAD_NEXT_US);
+                continue;
+            }
             if (event[0] == CLP_BLE_EVENT_DISCONNECT)
                 goto probe;                     /* if it is still there, that was old news */
         }
@@ -943,6 +963,113 @@ static void link_isr(uint32_t word)
         link_word(word);
 }
 
+/* A word is an interrupt, and there are thousands per second.  The way through
+ * the boot ROM saves all 64 registers in uncached block RAM, about 9 us each
+ * time.  This one saves the 16 that C code may change, in cached memory.  It
+ * takes only the link's interrupt.  For everything else it does what the first
+ * instructions of the ROM's _trap_entry (boot/start.S) do, and goes on behind
+ * them.  They must be the same in both, link_vector() compares them. */
+#ifndef HOST_TEST
+__attribute__((used)) static uint32_t vector_stack[512] __attribute__((aligned(64)));
+__attribute__((used)) static uint32_t vector_rom;       /* _trap_entry, behind the copy */
+__attribute__((used, noinline)) static void vector_word(void)
+{
+    link_isr(LINK_RX_DATA);             /* read clears rx_ready and the interrupt */
+}
+
+__asm__(
+"   .section .text.chislink_vector, \"ax\", @progbits\n"
+"   .balign 64\n"
+"chislink_vector:\n"
+"   fence\n"                           /* as in the ROM: the game's stores first */
+"   csrw  mscratch, sp\n"
+"   la    sp, vector_stack + 2048 - 64\n"
+"   sw    t0, 0(sp)\n"
+"   sw    t1, 4(sp)\n"
+"   csrr  t0, mcause\n"
+"   li    t1, 0x8000000B\n"            /* external interrupt */
+"   bne   t0, t1, 1f\n"
+"   li    t0, 0x4D000000\n"            /* LINK_STATUS */
+"   lw    t0, 0(t0)\n"
+"   andi  t0, t0, 0x20\n"              /* RX_READY */
+"   beqz  t0, 1f\n"
+"   sw    ra, 8(sp)\n"
+"   sw    t2, 12(sp)\n"
+"   sw    a0, 16(sp)\n"
+"   sw    a1, 20(sp)\n"
+"   sw    a2, 24(sp)\n"
+"   sw    a3, 28(sp)\n"
+"   sw    a4, 32(sp)\n"
+"   sw    a5, 36(sp)\n"
+"   sw    a6, 40(sp)\n"
+"   sw    a7, 44(sp)\n"
+"   sw    t3, 48(sp)\n"
+"   sw    t4, 52(sp)\n"
+"   sw    t5, 56(sp)\n"
+"   sw    t6, 60(sp)\n"
+"   call  vector_word\n"
+"   lw    ra, 8(sp)\n"
+"   lw    t2, 12(sp)\n"
+"   lw    a0, 16(sp)\n"
+"   lw    a1, 20(sp)\n"
+"   lw    a2, 24(sp)\n"
+"   lw    a3, 28(sp)\n"
+"   lw    a4, 32(sp)\n"
+"   lw    a5, 36(sp)\n"
+"   lw    a6, 40(sp)\n"
+"   lw    a7, 44(sp)\n"
+"   lw    t3, 48(sp)\n"
+"   lw    t4, 52(sp)\n"
+"   lw    t5, 56(sp)\n"
+"   lw    t6, 60(sp)\n"
+"   lw    t1, 4(sp)\n"
+"   lw    t0, 0(sp)\n"
+"   csrr  sp, mscratch\n"
+"   fence\n"
+"   mret\n"
+"1: lw    t1, 4(sp)\n"
+"   lw    t0, 0(sp)\n"
+"   csrr  sp, mscratch\n"
+"   .balign 4\n"
+"chislink_vector_copy:\n"
+"   fence\n"
+"   csrw  mscratch, sp\n"
+"   lui   sp, %hi(_stack_top)\n"
+"   addi  sp, sp, %lo(_stack_top)\n"
+"   addi  sp, sp, -272\n"
+"   sw    x1, 4(sp)\n"
+"   sw    x5, 20(sp)\n"
+"chislink_vector_copy_end:\n"
+"   lui   t0, %hi(vector_rom)\n"
+"   lw    t0, %lo(vector_rom)(t0)\n"
+"   jr    t0\n"
+"   .text\n");
+
+extern const uint16_t chislink_vector[], chislink_vector_copy[], chislink_vector_copy_end[];
+
+static void link_vector(int on)
+{
+    static uint32_t rom;                /* its _trap_entry, 0: not ours to change */
+    uint32_t now, words = (uint32_t)(chislink_vector_copy_end - chislink_vector_copy);
+
+    __asm__ volatile("csrr %0, mtvec" : "=r"(now));
+    if (on && now != (uint32_t)chislink_vector) {
+        const uint16_t *p = (const uint16_t *)now;
+
+        for (uint32_t i = 0; i < words; i++)
+            if (p[i] != chislink_vector_copy[i])
+                return;                 /* another ROM: slower, but right */
+        rom = now;
+        vector_rom = now + 2 * words;
+        __asm__ volatile("fence; csrw mtvec, %0" :: "r"(chislink_vector) : "memory");
+    } else if (!on && rom && now == (uint32_t)chislink_vector) {
+        __asm__ volatile("csrw mtvec, %0" :: "r"(rom) : "memory");
+    }
+}
+#else
+static void link_vector(int on) { (void)on; }
+#endif
+
 void chislink_tick(void)
 {
     uint32_t irq;
@@ -953,10 +1080,15 @@ void chislink_tick(void)
     if (state == IDLE) {
         next_command();
     } else {
-        uint32_t t = of_timer_get_us(), late = t - word_at;
+        uint32_t t = of_timer_get_us(), late;
 
+        if (gives_seen != gives) {
+            gives_seen = gives;
+            word_at = t;
+        }
+        late = t - word_at;
         if (!(LINK_STATUS & LINK_STATUS_RX_READY))
-            none_at = t;
+            none_at = link_clock();
 
         /* An answered word is not late, only its interrupt is. */
         if (late > word_limit && (!(LINK_STATUS & LINK_STATUS_RX_READY) || late > word_limit * 2))
@@ -992,6 +1124,7 @@ void chislink_start(void)
     pad_restart();
     running = 1;
     of_irq_register_link_rx(link_isr);
+    link_vector(1);
     irq_restore(irq);
     chislink_tick();
 }
@@ -1008,6 +1141,7 @@ int chislink_stop(void)
     state = IDLE;
     pad_let_go();
     pad.ready = 0;
+    link_vector(0);
     of_irq_register_link_rx(0);         /* its settings are the next user's business */
     irq_restore(irq);
     return 1;
