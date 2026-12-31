@@ -93,6 +93,7 @@ static uint32_t ble(const clp_header_t *q)
     switch (q->opcode) {
     case CLP_BLE_SECURITY_CONFIG: kind = b[1] & CLP_BLE_SECURITY_SC ? 2 : 1; answer(q, 0, 0, 0); return 0;
     case CLP_BLE_SCAN_START: if (connected) { puts("scan while connected"); exit(1); }
+        if ((a[1] || a[2]) && (a[1] > 0x4000 || a[2] < 4 || a[2] > a[1])) { puts("bad scan rhythm"); exit(1); }
         scanning = 1; scans++; answer(q, 0, 0, 0); return 0;
     case CLP_BLE_SCAN_STOP: scanning = 0; answer(q, 0, 0, 0); return 0;
     case CLP_BLE_CONNECT:
@@ -102,7 +103,7 @@ static uint32_t ble(const clp_header_t *q)
     case CLP_BLE_PAIR:
         if (cfg.needs & kind || cfg.bonded) { encrypted = 1; cfg.bonded = 1; } else hung = 1;
         answer(q, 0, 0, 0); return 0;
-    case CLP_BLE_CONN_UPDATE: if (a[0] != 1 || a[1] != (6 | 9 << 16) || a[2] != 300 << 16) break;
+    case CLP_BLE_CONN_UPDATE: if (a[0] != 1 || a[1] != (9 | 9 << 16) || a[2] != 300 << 16) break;
         report_gap = 11250; answer(q, 0, 0, 0); return 0;
     case CLP_BLE_CONN_INFO:
         if (a[0] != 1 || !connected) { refuse(q, CLP_STATUS_NOT_FOUND); return 0; }

@@ -65,8 +65,8 @@ static inline void irq_restore(uint32_t was)
 #define ASKED_US      1000000   /* look for packets only if the app wanted some lately */
 #define PAD_GAP_US    4000      /* after "no report there" */
 #define SCAN_GAP_US   8000      /* after "no device heard" */
-#define SCAN_EVERY_US 60000     /* beside the Wi-Fi, listen for controllers only now and then: */
-#define SCAN_FOR_US   15000     /* there is one radio, and packets would get lost */
+#define SCAN_EVERY    160       /* in 0.625 ms. Beside the Wi-Fi, listen for controllers only now and then: */
+#define SCAN_FOR      48        /* there is one radio, and packets would get lost. 30 of every 100 ms */
 #define PAD_OLD_US    300000    /* no word of the controller: let go of all buttons */
 #define PAIR_US       10000000
 #define SHUN_US       60000000  /* leave a device alone that would not pair */
@@ -570,8 +570,8 @@ static int pad_step(uint32_t now)
         pad.cmd[1] = 0;                         /* no keyboard and no screen; remember it */
         CMD(CLP_BLE_SECURITY_CONFIG, 8);
         pad.cmd[0] = 0;                         /* for ever */
-        pad.cmd[1] = wifi_ip ? SCAN_EVERY_US : 0;       /* 0: the usual rhythm */
-        pad.cmd[2] = wifi_ip ? SCAN_FOR_US : 0;
+        pad.cmd[1] = wifi_ip ? SCAN_EVERY : 0;       /* 0: the usual rhythm */
+        pad.cmd[2] = wifi_ip ? SCAN_FOR : 0;
         pad.cmd[3] = CLP_BLE_SCAN_FLAG_ACTIVE;
         CMD(CLP_BLE_SCAN_START, 16);
         if (pad.status != CLP_STATUS_OK && pad.cmd[1]) {
@@ -689,9 +689,10 @@ static int pad_step(uint32_t now)
         CMD(CLP_BLE_GATT_NOTIFY, 12);
         if (pad.status != CLP_STATUS_OK)
             goto give_up;
-        /* Reports every 50 ms are too slow to play with.  7.5 to 11.25 ms, and
-         * 3 s of silence end the connection. */
-        pad.cmd[1] = 6u | 9u << 16;
+        /* Reports every 50 ms are too slow to play with.  11.25 ms: at 7.5
+         * the pauses were longer beside the Wi-Fi.  3 s of silence end the
+         * connection. */
+        pad.cmd[1] = 9u | 9u << 16;
         pad.cmd[2] = 300u << 16;
         CMD(CLP_BLE_CONN_UPDATE, 12);
         pad.ready = 1;
