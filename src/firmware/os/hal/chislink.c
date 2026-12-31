@@ -74,6 +74,14 @@ static inline void irq_restore(uint32_t was)
 /* Instead of a CLP_STATUS_*: the link failed. */
 #define ST_LOST    (-1)         /* a wrong word, or one too late */
 #define ST_SILENT  (-2)         /* no word at all */
+#define ST_GARBLED 0x100        /* only this answer is lost, the next command may work */
+
+/* While the ChisLink works on a command it stops the clock, so NOPs that go on
+ * mean that it knows nothing of the command.  The real one drops some while its
+ * radio is busy: say it again. */
+#define NOPS_MAX   32          /* 3 ms, then twice as long each time: it may only be late */
+#define AGAIN_MAX  6
+#define DRAIN_MAX  600          /* words, more than the longest answer has */
 
 static uint8_t running;         /* the port is ours */
 static uint8_t online;          /* the ChisLink answers */
@@ -85,12 +93,17 @@ static uint32_t last_loss;      /* see of_wifi_info.lost */
 
 /* ----------------------------------------------------------------- the link */
 
-static enum { IDLE, COMMAND, WAIT, HEADER, DATA } state;
+static enum { IDLE, COMMAND, WAIT, HEADER, DATA, DRAIN } state;
 static uint32_t word_at;        /* when the last word was given */
 static uint32_t none_at;        /* when there was no answer to it yet, seen by the tick */
 static uint32_t word_limit;
 static uint32_t cmd_header[4];
-static const uint32_t *cmd_next;
+static const uint32_t *cmd_next, *cmd_payload;
+static uint8_t again;           /* times this command was repeated */
+static uint32_t drained;
+static uint8_t answered;        /* it did the command, only the answer is lost */
+static uint32_t slips;          /* commands repeated and answers lost */
+static uint32_t odd_word;       /* the last one that did not belong */
 static uint32_t cmd_left;       /* words of the header and payload, then of the response's */
 static uint32_t header_left;
 static uint32_t got;            /* words, or NOPs before the response */
@@ -126,7 +139,8 @@ static void command(int who, uint8_t channel, uint8_t opcode, const uint32_t *pa
     cmd_header[1] = bytes;
     cmd_header[2] = clp_make_seq_flags(seq, CLP_FLAG_NEEDS_ACK);
     cmd_header[3] = 0;
-    cmd_next = payload;
+    cmd_next = cmd_payload = payload;
+    again = 0;
     cmd_left = (bytes + 3) / 4;
     header_left = 3;
     rsp = response;
@@ -138,6 +152,18 @@ static void command(int who, uint8_t channel, uint8_t opcode, const uint32_t *pa
                  who == HELLO ? WORD_HELLO_US : WORD_US;
     if (who == REQUEST && opcode == CLP_NET_STATUS)
         word_limit = WORD_JOIN_US;
+    state = COMMAND;
+    give(cmd_header[0]);
+}
+
+static void say_again(void)
+{
+    if (!++seq)
+        seq = 1;
+    cmd_header[2] = clp_make_seq_flags(seq, CLP_FLAG_NEEDS_ACK);
+    cmd_next = cmd_payload;
+    cmd_left = (cmd_header[1] + 3) / 4;
+    header_left = 3;
     state = COMMAND;
     give(cmd_header[0]);
 }
@@ -168,8 +194,16 @@ static void link_word(uint32_t word)
 
     case WAIT:
         if (clp_word_version(word) != CLP_VERSION || type == CLP_TYPE_NOP) {
-            if (++got > 8)
+            if (user == HELLO && got >= 8)
                 break;
+            if (++got > (uint32_t)NOPS_MAX << again) {
+                if (again == AGAIN_MAX)
+                    break;
+                again++;
+                slips++;
+                say_again();
+                return;
+            }
             listen();
             return;
         }
@@ -177,8 +211,10 @@ static void link_word(uint32_t word)
             done(clp_word_imm(word));
             return;
         }
-        if (type != CLP_TYPE_RESPONSE)
-            break;
+        if (type != CLP_TYPE_RESPONSE) {
+            odd_word = word;
+            goto garbled;
+        }
         rsp_header[0] = word;
         got = 1;
         state = HEADER;
@@ -192,8 +228,10 @@ static void link_word(uint32_t word)
             return;
         }
         if (((rsp_header[0] ^ cmd_header[0]) & (CLP_WORD_CHANNEL_MASK | CLP_WORD_OPCODE_MASK)) ||
-            clp_seq_from_word(rsp_header[2]) != seq || rsp_header[1] > rsp_limit)
-            break;
+            clp_seq_from_word(rsp_header[2]) != seq || rsp_header[1] > rsp_limit) {
+            odd_word = rsp_header[0];
+            goto garbled;
+        }
         rsp_bytes = rsp_header[1];
         cmd_left = (rsp_bytes + 3) / 4;
         got = 0;
@@ -210,7 +248,7 @@ static void link_word(uint32_t word)
          * ChisLink may have gone on without us.  Its own pauses are fine: the
          * tick saw then that there was no word. */
         if (user != HELLO && of_timer_get_us() - none_at > STALL_US)
-            break;
+            goto garbled;
         if (got < rsp_max)
             rsp[got] = word;
         got++;
@@ -220,8 +258,38 @@ static void link_word(uint32_t word)
         }
         done(clp_word_imm(rsp_header[0]));
         return;
+
+    case DRAIN:
+        /* The rest of it, until the ChisLink has nothing more to say. */
+        got = word == clp_make_word(CLP_TYPE_NOP, CLP_CH_CONTROL, CLP_CTRL_NOP, 0) || !word ? got + 1 : 0;
+        if (got >= 12) {
+            if (answered || again == AGAIN_MAX) {
+                done(ST_GARBLED);
+            } else {
+                again++;
+                say_again();
+            }
+            return;
+        }
+        if (++drained > DRAIN_MAX)
+            break;
+        listen();
+        return;
     }
     done(ST_LOST);
+    return;
+
+garbled:
+    if (user == HELLO) {
+        done(ST_LOST);
+        return;
+    }
+    slips++;
+    answered = state == DATA;
+    rsp_bytes = 0;
+    drained = got = 0;
+    state = DRAIN;
+    listen();
 }
 
 /* --------------------------------------------------------------- the sockets */
@@ -948,7 +1016,7 @@ int chislink_stop(void)
 
 int chislink_wifi(int want, struct of_wifi_info *info)
 {
-    struct of_wifi_info i = { OF_WIFI_UNSUPPORTED, 0, 0, 0, 0, 0, 0 };
+    struct of_wifi_info i = { OF_WIFI_UNSUPPORTED, 0, 0, 0, 0, 0, 0, 0, 0 };
 
     if (running) {
         if (want) {
@@ -972,6 +1040,8 @@ int chislink_wifi(int want, struct of_wifi_info *info)
         i.losses = losses;
         i.pad = pad.ready | (uint32_t)pad.step << 1 | pad.reports << 16;
         i.lost = last_loss;
+        i.slips = slips;
+        i.odd = odd_word;
     }
     if (info)
         *info = i;

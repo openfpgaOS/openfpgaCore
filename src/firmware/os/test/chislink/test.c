@@ -18,6 +18,9 @@
 static struct {
     int noport, empty, noble, needs, bonded, connect_us, refuse_net;
     int shy;                    /* no Wi-Fi: 1 while a controller is there, 2 ever, 3 once Bluetooth was used */
+    int drop;                   /* it forgets every n-th command */
+    int late;                   /* 60 NOPs before every n-th answer */
+    int error;                  /* it answers every n-th command with an error word */
     int nowifi;                 /* never, and it says so */
     int deaf_us;                /* the first look at the Wi-Fi takes this long */
     int pause;                  /* 30 ms in the middle of long answers, 400 ms before every 50th */
@@ -31,7 +34,7 @@ static uint32_t in[600], out[600], nin, nout, pout;
 
 /* The ChisLink */
 static int scanning, connected, encrypted, described, on, kind, hung, pad_away, connects;
-static int ble_used;
+static int ble_used; static uint32_t dropped;
 static uint32_t last_report, report_gap, report_seq, scans;
 static uint8_t report[16];
 static struct { uint8_t data[1500]; uint32_t len, from, ip, port, at; } echo[64];
@@ -188,7 +191,7 @@ void link_give(uint32_t w)
     rx = pout < nout ? out[pout++] : clp_make_word(CLP_TYPE_NOP, 0, 0, 0);
     if (nin || (clp_word_version(w) == CLP_VERSION && clp_word_type(w) == CLP_TYPE_COMMAND)) {
         in[nin++] = w;
-        if (nin >= 4 && nin == 4 + (in[1] + 3) / 4) { slow = do_command(); nin = 0; }
+        if (nin >= 4 && nin == 4 + (in[1] + 3) / 4) { if (cfg.drop && commands && ++dropped % (uint32_t)cfg.drop == 0) nout = pout = 0; else if (cfg.error && commands && ++dropped % (uint32_t)cfg.error == 0) { out[0] = clp_make_word(CLP_TYPE_ERROR, 0, 0, 2); nout = 1; pout = 0; } else { slow = do_command(); if (cfg.late && ++dropped % (uint32_t)cfg.late == 0 && nout) { memmove(out + 60, out, nout * 4); memset(out, 0, 240); nout += 60; } } nin = 0; }
     }
     if (cfg.pause && nout > 12 && pout == 9) slow += 30000;
     if (cfg.pause && nout && pout == 1 && commands % 50 == 0) slow += 400000;
@@ -325,6 +328,20 @@ int main(void)
     chislink_start(); CHECK(wait_pad(5000000)); CHECK(wait_wifi()); CHECK(wait_pad(20000000)); s = chislink_udp_open(0);
     traffic(s, 10000000, 200, &n, &back, &worst, &pw, 100000); CHECK(n > 90 && back + 6 >= n);
     chislink_wifi(1, &w); CHECK(w.losses == 0 && w.lost == 0);
+    scene("both, and it forgets every 7th command"); cfg.drop = 7;
+    chislink_start(); CHECK(wait_wifi()); CHECK(wait_pad(8000000)); s = chislink_udp_open(0); CHECK(s > 0);
+    traffic(s, 10000000, 200, &n, &back, &worst, &pw, 16667); CHECK(n > 570 && back + 3 >= n && pw < 60000);
+    chislink_wifi(1, &w); CHECK(w.losses == 0 && w.slips > 100 && connects == 1);
+    printf("  %u of %u packets back, worst %u us; a button takes %u us at worst; %u said again\n", back, n, worst, pw, w.slips);
+    scene("both, and it answers every 5th command with an error"); cfg.error = 5;
+    chislink_start(); CHECK(wait_wifi()); CHECK(wait_pad(8000000)); s = chislink_udp_open(0); CHECK(s > 0);
+    traffic(s, 10000000, 200, &n, &back, &worst, &pw, 16667); CHECK(n > 570 && back + 3 >= n && pw < 60000);
+    chislink_wifi(1, &w); CHECK(w.losses == 0 && w.slips > 100 && w.odd >> 24 && connects == 1);
+    scene("both, and every 9th answer is late"); cfg.late = 9;
+    chislink_start(); CHECK(wait_wifi()); CHECK(wait_pad(8000000)); s = chislink_udp_open(0); CHECK(s > 0);
+    traffic(s, 10000000, 200, &n, &back, &worst, &pw, 16667); CHECK(n > 570 && back + 30 >= n && pw < 60000);
+    chislink_wifi(1, &w); CHECK(w.losses == 0 && w.slips > 100 && connects == 1);
+    printf("  %u of %u back, button %u us\n", back, n, pw);
     scene("news of an old disconnect"); cfg.old_news = 1;
     chislink_start(); CHECK(wait_pad(5000000) && connects == 1);
     cfg.old_news = 1; run(200000); report[13] = 1; run(100000); CHECK(chislink_pad_read(&p) && (p.buttons & OF_BTN_A) && connects == 1);
@@ -353,6 +370,7 @@ int main(void)
     for (int i = 0; i < 200; i++) { chislink_udp_send(s, 5, 5, b, 300); while (chislink_udp_recv(s, 0, 0, b, 1400) > 0) { }
         ie = 0; now += 20000; ie = 8; run(13000 + (uint32_t)i * 37); chislink_pad_read(&p); if (!(p.buttons & OF_BTN_A)) { CHECK(!"button let go"); break; } }
     chislink_wifi(1, &w); printf("  lost the ChisLink %u times\n", w.losses - n); CHECK(connects == 1);
+    run(500000); while (chislink_udp_recv(s, 0, 0, b, 1400) > 0) run(20000);
     traffic(s, 3000000, 60, &n, &back, &worst, &pw, 16667); CHECK(back + 3 >= n);
 
     printf("- the ChisLink is pulled out and plugged in\n");
