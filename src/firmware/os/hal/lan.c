@@ -50,6 +50,7 @@ static slot_t slots[LAN_SLOTS];
 static sock_t socks[OF_UDP_SOCKETS];
 static uint32_t my_ip;
 static uint16_t next_port;
+static uint8_t held;
 
 /* --------------------------------------------------------- the carrier's side */
 
@@ -62,10 +63,17 @@ void lan_new_ip(uint32_t random)
     next_port = (uint16_t)(49152u + (random >> 16 & 0x3fffu));
 }
 
+void lan_hold(int on)
+{
+    held = (uint8_t)on;
+}
+
 void lan_reset(uint32_t random)
 {
     for (int i = 0; i < LAN_SLOTS; i++)
         lan_slot(i, 0);
+    if (held && my_ip)
+        return;
     for (int i = 0; i < OF_UDP_SOCKETS; i++)
         socks[i].port = 0;
     lan_new_ip(random);

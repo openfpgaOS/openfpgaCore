@@ -1,0 +1,31 @@
+//------------------------------------------------------------------------------
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileType: SOURCE
+// SPDX-FileCopyrightText: (c) 2026, ThinkElastic <Think@Elastic.com>
+//------------------------------------------------------------------------------
+/* A Pocket with all of it, netport.c, cable.c and radio.c, but no ChisLink. */
+#include <string.h>
+#include "netport.h"
+#include "chislink.h"
+#include "cable.h"
+#include "radio.h"
+#include "of_udp.h"
+void chislink_tick(void) { }
+void chislink_start(void) { }
+int  chislink_stop(void) { return 0; }
+int  chislink_wifi(int want, struct of_wifi_info *out) { (void)want; if (out) memset(out, 0, sizeof(*out)); return OF_WIFI_NO_ADAPTER; }
+int  chislink_udp_open(uint16_t p) { (void)p; return -1; }
+void chislink_udp_close(int s) { (void)s; }
+int  chislink_udp_send(int s, uint32_t i, uint16_t p, const void *d, uint32_t n) { (void)s; (void)i; (void)p; (void)d; (void)n; return -1; }
+int  chislink_udp_recv(int s, uint32_t *i, uint16_t *p, void *d, uint32_t n) { (void)s; (void)i; (void)p; (void)d; (void)n; return -1; }
+int  chislink_resolve(const char *n, uint32_t *ip) { (void)n; (void)ip; return -1; }
+void whole_start(void) { struct of_wifi_info w; net_wifi(1, &w); }
+void whole_stop(void)  { net_release(); }
+void whole_tick(void)  { net_tick(); }
+#ifdef ON_AIR
+int  whole_state(void) { return radio_state(); }
+void whole_info(radio_info_t *i) { radio_info(i); }
+#else
+int  whole_state(void) { return cable_state(); }
+void whole_info(cable_info_t *i) { cable_info(i); }
+#endif

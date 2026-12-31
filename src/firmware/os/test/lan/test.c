@@ -15,8 +15,27 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include "host_test.h"
-#include "cable.h"
 #include "lan.h"
+static int whole;                       /* with netport.c, which looks for both */
+#ifdef ON_AIR
+#include "radio.h"
+#define D (whole ? "whole_r" : "radio")
+#define F (whole ? "whole" : "radio")
+#define D_ON RADIO_ON
+#define PHASE phase
+#define STALLS restarts
+#define SEEKS refused
+typedef radio_info_t info_t;
+#else
+#include "cable.h"
+#define D (whole ? "whole_c" : "cable")
+#define F (whole ? "whole" : "cable")
+#define D_ON CABLE_ON
+#define PHASE role
+#define STALLS stalls
+#define SEEKS seeks
+typedef cable_info_t info_t;
+#endif
 
 typedef uint64_t T;                     /* nanoseconds */
 #define US 1000ull
@@ -33,7 +52,7 @@ typedef struct {
     int enable, master, use_sd, send, chain, speed, armed, started, ready, so, bits, sck; uint32_t shift; T toggle;
     /* the driver */
     void *lib;
-    int (*start)(void), (*stop)(void), (*tick)(void), (*state)(void); void (*info)(cable_info_t *);
+    int (*start)(void), (*stop)(void), (*tick)(void), (*state)(void); void (*info)(info_t *);
     int (*open)(uint16_t), (*send_)(int, uint32_t, uint16_t, const void *, uint32_t), (*recv)(int, uint32_t *, uint16_t *, void *, uint32_t);
     int (*close)(int); uint32_t (*ip)(void);
     /* the app */
@@ -44,7 +63,9 @@ typedef struct {
 static unit u[4], *cur;
 static ucontext_t sched;
 static T hw_t;
+#ifndef ON_AIR
 static int fast_now;
+#endif
 static uint32_t sck_fights, sd_fights, r_state = 1;
 static int pass, fail, running;
 #define CHECK(c) do { if (c) pass++; else { fail++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
@@ -52,6 +73,9 @@ static int pass, fail, running;
 static uint32_t rnd(void) { r_state ^= r_state << 13; r_state ^= r_state >> 17; r_state ^= r_state << 5; return r_state; }
 static int one_in(uint32_t n) { return rnd() % n == 0; }
 
+#ifdef ON_AIR
+#include "air.h"
+#else
 /* ----------------------------------------------------------------- the wires */
 static int si_of(int k);
 static int so_of(int k)
@@ -111,6 +135,7 @@ static void hw_run(T to)
     }
     hw_t = to;
 }
+#endif
 
 /* --------------------------------------------------------------- the machines */
 static void service(void)
@@ -120,6 +145,9 @@ static void service(void)
     p->in_isr = 1; p->ie = 0;
     for (;;) {
         T t0 = p->t;
+#ifdef ON_AIR
+        if (p->armed && p->toggle <= p->t) { p->armed = 0; p->ready = 1; }
+#endif
         if (p->enable && p->ready && p->cb) { uint32_t w; p->t += 2 * US; w = p->shift; p->ready = 0; p->cb(w); p->t += 1 * US; }
         else if (p->t >= p->tick_at) { p->tick_at += MS; if (p->tick_at < p->t) p->tick_at = p->t + MS; p->t += 8 * US; if (p->tick) p->tick(); }
         else if (p->t >= p->noise_at) { p->noise_at = p->t + (200 + rnd() % 3000) * US; p->t += (rnd() % 30) * US; }   /* other interrupts */
@@ -137,6 +165,7 @@ static void spend(T ns)
 }
 uint32_t link_clock(void) { spend(50); return (uint32_t)(cur->t / 10); }
 uint32_t of_timer_get_us(void) { spend(300); return (uint32_t)(cur->t / US) + 77777u * (uint32_t)cur->id; }
+#ifndef ON_AIR
 uint32_t link_status(void)
 {
     unit *p = cur; spend(100);
@@ -155,6 +184,7 @@ void link_give(uint32_t w)
     if (!p->enable || p->armed) return;
     p->shift = w; p->armed = 1; p->started = p->ready = 0; p->bits = 32; p->so = 0; p->sck = 1; p->toggle = p->t + ((T)cfg.half_ns >> p->speed);
 }
+#endif
 uint32_t irq_off(void) { uint32_t w = cur->ie; cur->ie = 0; return w; }
 void irq_restore(uint32_t w) { cur->ie = w; if (w) spend(10); }
 void of_os_timer_hold(void) { }
@@ -194,7 +224,7 @@ static void body(void)
         if (p->want != p->alive) { p->alive = p->want; if (p->want) p->start(); else { p->stop(); p->sock = 0; p->on_at = 0; } }
         if (!p->alive) continue;
         if (cfg.irqs_off && one_in((uint32_t)cfg.irqs_off)) { p->ie = 0; spend((rnd() % 8000) * US); p->ie = 8; }
-        if (p->state() == CABLE_ON && !p->sock) { p->sock = p->open(6112); p->on_at = p->t; p->next_a = p->next_b = p->t; }
+        if (p->state() == D_ON && !p->sock) { p->sock = p->open(6112); p->on_at = p->t; p->next_a = p->next_b = p->t; }
         if (!p->sock) continue;
         hear(p);
         if (p->id == app.host && app.down && p->t >= p->next_a) {
@@ -206,6 +236,20 @@ static void body(void)
         }
     }
 }
+#ifdef TRACED                           /* who does what, when */
+static void trace(unit *n)
+{
+    static uint8_t was[4]; static int8_t m[4], c[4]; info_t f; int r = running;
+    if (n->in_isr) return;
+    running = 0; n->info(&f); running = r;
+    if (f.PHASE == was[n->id] && (int8_t)f.me == m[n->id] && f.members == c[n->id]) return;
+    was[n->id] = f.PHASE; m[n->id] = (int8_t)f.me; c[n->id] = (int8_t)f.members;
+    printf("%8.1f [%d] phase %d me %d of %d\n", (double)n->t / MS, n->id, f.PHASE, (int8_t)f.me, f.members);
+}
+#define TRACE(n) trace(n)
+#else
+#define TRACE(n) (void)0
+#endif
 static void run(uint32_t ms)
 {
     T end = hw_t + ms * MS;
@@ -218,6 +262,7 @@ static void run(uint32_t ms)
         cur = n;
         if (cfg.foreign && n->armed) { n->shift = 0x10101u; n->armed = 0; n->ready = 1; }
         swapcontext(&sched, &n->ctx);
+        TRACE(n);
     }
     running = 0;
 }
@@ -228,6 +273,13 @@ static void zero(void)
         memset(u[i].lat_sum, 0, sizeof(u[i].lat_sum)); u[i].bytes = 0; u[i].busy_ns = 0; u[i].full = 0; u[i].next_a = u[i].next_b = hw_t;
     }
 }
+static void *sym(void *lib, const char *n)
+{
+    char t[32]; void *p;
+    snprintf(t, sizeof(t), "%s%s", *n == '_' ? F : "", n);
+    if (!(p = dlsym(lib, t))) { puts(dlerror()); exit(1); }
+    return p;
+}
 static void setup(int units, int wires, int seed)
 {
     for (int i = 0; i < 4; i++) { if (u[i].lib) dlclose(u[i].lib); free(u[i].stack); }
@@ -237,27 +289,27 @@ static void setup(int units, int wires, int seed)
     app.down_us = 16667; app.down = 100; app.up_us = 16667; app.up = 24;
     for (int i = 0; i < units; i++) {
         unit *p = &u[i]; char name[64], cmd[160];
-        snprintf(name, sizeof(name), "/tmp/lan_pocket_%d_%d.so", (int)getpid(), i);
-        snprintf(cmd, sizeof(cmd), "cp -f /tmp/lan_pocket.so %s", name);
+        snprintf(name, sizeof(name), "/tmp/%s_pocket_%d_%d.so", D, (int)getpid(), i);
+        snprintf(cmd, sizeof(cmd), "cp -f /tmp/%s_pocket.so %s", D, name);
         if (system(cmd) || !(p->lib = dlopen(name, RTLD_NOW | RTLD_LOCAL))) { puts(dlerror()); exit(1); }
         unlink(name);
-        #define GET(f, n) *(void **)&p->f = dlsym(p->lib, n)
-        GET(start, "cable_start"); GET(stop, "cable_stop"); GET(tick, "cable_tick"); GET(state, "cable_state"); GET(info, "cable_info");
+        #define GET(f, n) *(void **)&p->f = sym(p->lib, n)
+        GET(start, "_start"); GET(stop, "_stop"); GET(tick, "_tick"); GET(state, "_state"); GET(info, "_info");
         GET(open, "lan_open"); GET(send_, "lan_send"); GET(recv, "lan_recv"); GET(ip, "lan_ip"); GET(close, "lan_close");
         p->id = i; p->so = p->sck = 1; p->t = rnd() % 5000 * US; p->tick_at = p->t + rnd() % 1000 * US; p->noise_at = p->t; p->want = 1;
         p->stack = malloc(1 << 18); getcontext(&p->ctx);
         p->ctx.uc_stack.ss_sp = p->stack; p->ctx.uc_stack.ss_size = 1 << 18; p->ctx.uc_link = 0; makecontext(&p->ctx, body, 0);
     }
 }
-static int all_on(void) { for (int i = 0; i < cfg.units; i++) { cable_info_t f; if (!u[i].sock) return 0; cur = &u[i]; u[i].in_isr = 1; u[i].info(&f); u[i].in_isr = 0; if (f.members != cfg.units) return 0; } return 1; }
+static int all_on(void) { for (int i = 0; i < cfg.units; i++) { info_t f; if (!u[i].sock) return 0; cur = &u[i]; u[i].in_isr = 1; u[i].info(&f); u[i].in_isr = 0; if (f.members != cfg.units) return 0; } return 1; }
 static uint32_t join_ms(uint32_t max) { uint32_t t = 0; while (!all_on() && t < max) { run(20); t += 20; } return t; }
 static void report(const char *what, uint32_t ms)
 {
     printf("%s\n", what);
     for (int i = 0; i < cfg.units; i++) {
-        cable_info_t f; cur = &u[i]; u[i].in_isr = 1; u[i].info(&f); u[i].in_isr = 0;
-        printf("  %d: role %d me %d of %d, busy %4.1f%%, %5.1f kB/s in, frames %u/%u again %u bad %u stalls %u seeks %u full %u wrong %u |", i, f.role, (int8_t)f.me, f.members,
-               u[i].busy_ns / (ms * 1e4), u[i].bytes / (double)ms, f.frames_out, f.frames_in, f.repeats, f.bad, f.stalls, f.seeks, u[i].full, u[i].wrong);
+        info_t f; cur = &u[i]; u[i].in_isr = 1; u[i].info(&f); u[i].in_isr = 0;
+        printf("  %d: role %d me %d of %d, busy %4.1f%%, %5.1f kB/s in, frames %u/%u again %u bad %u stalls %u seeks %u full %u wrong %u |", i, f.PHASE, (int8_t)f.me, f.members,
+               u[i].busy_ns / (ms * 1e4), u[i].bytes / (double)ms, f.frames_out, f.frames_in, f.repeats, f.bad, f.STALLS, f.SEEKS, u[i].full, u[i].wrong);
         for (int k = 0; k < cfg.units; k++) if (u[i].got[k]) printf(" from %d %u/%u %.1f max %.1f ms", k, u[i].got[k], u[k].sent[i], u[i].lat_sum[k] / 1000.0 / u[i].got[k], u[i].lat_max[k] / 1000.0);
         puts("");
     }
@@ -273,6 +325,9 @@ static int arrived(double share)
     return 1;
 }
 
+#ifdef ON_AIR
+#include "radio_main.h"
+#else
 int main(int argc, char **argv)
 {
     uint32_t j, from = argc > 1 ? (uint32_t)atoi(argv[1]) : 1, seeds = argc > 2 ? (uint32_t)atoi(argv[2]) : from;
@@ -302,6 +357,12 @@ int main(int argc, char **argv)
             setup(2, w, (int)s); cfg.chain = 1; cfg.bad_above = bad; join_ms(8000); CHECK(all_on()); run(3000); app.down = 1400; app.down_us = 10000;
             zero(); run(3000); report(bad ? " new core, faster clock does not work" : " new core, faster clock", 3000); CHECK(u[1].bytes / 3000 >= (bad ? 18 : 65)); CHECK(!u[1].wrong);
         }
+        /* the whole thing: each Pocket looks for an adapter now and then, which must not disturb the cable */
+        if (part & 1) for (int w = GBA; w <= GB; w++) for (int k = 0; k < 6; k++) {
+            whole = 1; setup(2, w, (int)s * 100 + k); whole = 0; cfg.chain = 1; u[1].t += (T)k * 1300 * MS; j = join_ms(30000);
+            printf("%s cable, both look for an adapter too, %d: connected after %u ms\n", w ? "GB" : "GBA", k, j); CHECK(all_on()); CHECK(j < 15000);
+            run(1000); zero(); run(3000); CHECK(arrived(1)); run(10000); CHECK(all_on());
+        }
         /* a ChisLink clocks everything that is offered */
         setup(1, GBA, (int)s); cfg.foreign = 1; run(200); CHECK(u[0].state() == CABLE_FOREIGN); CHECK(!u[0].master);
         setup(1, GBA, (int)s); run(3000); CHECK(u[0].state() == CABLE_NOTHING && !u[0].master);
@@ -309,3 +370,4 @@ int main(int argc, char **argv)
     printf("=== Results: %d passed, %d failed ===\n", pass, fail);
     return fail != 0;
 }
+#endif

@@ -9,12 +9,14 @@
 #include "netport.h"
 #include "chislink.h"
 #include "cable.h"
+#include "radio.h"
 #include "lan.h"
 #include "of_udp.h"
 
 static uint32_t now = 0xFFF00000u;
-static int adapter, can = 1, cab, owner = 1, ok, failed;      /* owner: 1 ChisLink driver, 2 cable */
+static int adapter, can = 1, cab, rad, rad_can = 1, resets, held, owner = 1, ok, failed;      /* owner: 1 ChisLink driver, 2 cable, 3 radio */
 
+static void check(int good, const char *what) { if (good) ok++; else { failed++; printf("FAIL: %s\n", what); } }
 uint32_t of_timer_get_us(void) { return now; }
 void chislink_tick(void) { }
 void chislink_start(void) { owner = 1; }
@@ -27,9 +29,15 @@ int  chislink_udp_recv(int s, uint32_t *i, uint16_t *p, void *d, uint32_t n) { (
 int  chislink_resolve(const char *n, uint32_t *ip) { (void)n; (void)ip; return -1; }
 int  cable_possible(void) { return can; }
 void cable_start(void) { owner = 2; }
-void cable_stop(void) { if (owner == 2) owner = 0; }
+void cable_stop(void) { if (owner == 2) { owner = 0; resets += !held; } }
 void cable_tick(void) { }
 int  cable_state(void) { return cab; }
+int  radio_possible(void) { return rad_can; }
+void radio_start(void) { check(owner == 0, "the port is free for the adapter"); owner = 3; }
+void radio_stop(void) { if (owner == 3) { owner = 0; resets += !held; } }
+void radio_tick(void) { }
+int  radio_state(void) { return rad; }
+void lan_hold(int on) { held = on; }
 uint32_t lan_ip(void) { return 0xA9FE0102u; }
 int  lan_is_empty(void) { return 1; }
 int  lan_open(uint16_t p) { (void)p; return 2; }
@@ -37,7 +45,6 @@ void lan_close(int s) { (void)s; }
 int  lan_send(int s, uint32_t i, uint16_t p, const void *d, uint32_t n) { (void)s; (void)i; (void)p; (void)d; return (int)n; }
 int  lan_recv(int s, uint32_t *i, uint16_t *p, void *d, uint32_t n) { (void)s; (void)i; (void)p; (void)d; (void)n; return 0; }
 
-static void check(int good, const char *what) { if (good) ok++; else { failed++; printf("FAIL: %s\n", what); } }
 /* Ask as a game does; ms until this state, or -1. */
 static int until(int state, int ms, struct of_wifi_info *w)
 {
@@ -73,14 +80,25 @@ static int without(void)
     can = 1;
     net_release(); chislink_start(); now += 5000000;
     t = until(OF_WIFI_ON, 19000, &w);
-    check(t > 10000 && t < 12000 && owner == 2 && w.ip == 0xA9FE0102u, "alone: a network before a game gives up after 20 s");
+    check(t > 10000 && t < 12000 && owner >= 2 && w.ip == 0xA9FE0102u, "alone: a network before a game gives up after 20 s");
     check(net_udp_open(26000) == 2, "a socket while alone");
+    { int c = 0, r = 0; resets = 0;
+      for (int i = 0; i < 4000; i++, now += 5000) { rad = owner == 3 && r % 40 != 39 ? RADIO_LOOKING : RADIO_NOTHING; net_tick(); c += owner == 2; r += owner == 3; }
+      check(c > 3000 && r > 100 && c + r == 4000, "cable and adapter take turns, the cable has it most of the time"); check(!resets, "the app keeps its sockets then"); }
+    while (owner != 3) { now += 5000; net_tick(); }
+    rad = RADIO_ALONE; for (int i = 0; i < 4000; i++, now += 5000) net_tick();
+    check(owner == 3, "an adapter keeps the port"); rad = RADIO_ON; check(net_wifi(0, &w) == OF_WIFI_ON, "connected by radio");
+    rad = RADIO_NOTHING; now += 20000; net_tick(); check(owner == 2, "the adapter is gone: the cable again");
+    rad_can = 0;
     cab = CABLE_SEEN; check(net_wifi(1, &w) == OF_WIFI_ON, "somebody comes");
     cab = CABLE_ON;   check(net_wifi(0, &w) == OF_WIFI_ON, "connected");
     cab = CABLE_NOTHING; now += 60000000; check(net_wifi(0, &w) == OF_WIFI_ON && owner == 2, "the other one is gone, the network stays");
     cab = CABLE_FOREIGN; adapter = OF_WIFI_OFF;
     check(net_wifi(1, &w) == OF_WIFI_OFF && owner == 1, "a ChisLink that woke up gets the port");
-    net_release(); check(owner == 0, "nobody has the port after the game");
+    net_release(); adapter = OF_WIFI_NO_ADAPTER; cab = CABLE_NOTHING; rad_can = 1; rad = RADIO_ALONE; owner = 1; now += 5000000;
+    check(until(OF_WIFI_JOINING, 30000, &w) > 0 && owner == 3, "an adapter shows as connecting");
+    check(until(OF_WIFI_ON, 8000, &w) >= 0, "and then the network is there");
+    net_release(); check(!held, "nothing is kept after the game"); check(owner == 0, "nobody has the port after the game");
     return 0;
 }
 

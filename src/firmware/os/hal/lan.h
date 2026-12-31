@@ -11,7 +11,7 @@
  * has a random address, 169.254.x.y, and 255.255.255.255 is everybody.
  *
  * lan.c has the sockets and queues.  What brings the bytes to the others is a
- * carrier (cable.c).  A carrier knows its members by slot, 0 to 3, one of them
+ * carrier (cable.c, radio.c).  A carrier knows its members by slot, 0 to 3, one of them
  * is this Pocket.  For every other slot there is one stream of words in each
  * direction.  The carrier takes words with lan_pull(), in pieces of any size,
  * and hands what it receives to lan_push(), all of it and in the same order.
@@ -30,6 +30,7 @@
  * From its interrupt, or with interrupts off. */
 void     lan_reset(uint32_t random);            /* new address, nobody there */
 uint32_t lan_ip(void);
+void     lan_hold(int on);                      /* an app uses the network: lan_reset only empties the slots */
 void     lan_new_ip(uint32_t random);           /* somebody has the same.  Not while a socket is open: */
 int      lan_ip_in_use(void);
 void     lan_slot(int slot, uint32_t ip);       /* who is there, 0 for nobody.  Empties both streams */

@@ -9,27 +9,75 @@
 #include "netport.h"
 #include "chislink.h"
 #include "cable.h"
+#include "radio.h"
 #include "lan.h"
 #include "timer.h"
 #include "of_udp.h"
 
-#define LOOK_US  3000000u       /* so long a ChisLink is looked for before the cable gets its turn */
-#define ALONE_US 8000000u       /* nobody on the cable either: the first one may already host */
+#define LOOK_US  3000000u       /* so long a ChisLink is looked for before the others get their turn */
+#define TURN_US  2500000u       /* and up to a quarter more: a cable, before an adapter is looked for */
+#define ALONE_US 8000000u       /* nobody there either: the first one may already host */
 #define AGAIN_US 15000000u      /* a ChisLink woke up: leave it the port at least so long */
 
-static uint8_t cable;           /* the port is cable.c's */
+enum { NONE, CABLE, RADIO };
+static uint8_t carrier;         /* cable.c or radio.c has the port */
 static uint8_t chislink;        /* there was one */
 static uint8_t was_on;          /* the network is there and stays, even with nobody else */
 static uint8_t wanted;          /* an app asked for the network */
-static uint32_t looked_at, since, wait_us = LOOK_US;
+static uint32_t looked_at, since, turn_at, turn_us, wait_us = LOOK_US;
+
+static void carrier_tick(void)
+{
+    cable_tick();               /* the one that does not have the port does nothing */
+    radio_tick();
+}
+
+/* The app keeps its address and its sockets. */
+static void carrier_set(uint32_t which, uint32_t now)
+{
+    lan_hold(which && was_on);
+    cable_stop();
+    radio_stop();
+    carrier = (uint8_t)which;
+    if (which == CABLE)
+        cable_start();
+    else if (which == RADIO)
+        radio_start();
+    turn_at = now;
+    turn_us = TURN_US + (now >> 3) % (TURN_US / 4);     /* not in step with the other Pocket */
+}
+
+/* OF_WIFI_ON: connected.  JOINING: there is something. */
+static int carrier_state(void)
+{
+    if (carrier == RADIO) {
+        int s = radio_state();
+
+        return s == RADIO_ON ? OF_WIFI_ON : s == RADIO_ALONE ? OF_WIFI_JOINING : OF_WIFI_NO_ADAPTER;
+    } else {
+        int s = cable_state();
+
+        return s == CABLE_ON ? OF_WIFI_ON : s == CABLE_SEEN ? OF_WIFI_JOINING : OF_WIFI_NO_ADAPTER;
+    }
+}
 
 /* An app asks for the network once, and later only whether it is there. So the
- * search for a cable goes on here. */
+ * search for a cable or an adapter goes on here. */
 static void search(uint32_t now)
 {
-    if (cable) {
-        was_on |= cable_state() == CABLE_ON ||
-                  (now - since > ALONE_US && cable_state() == CABLE_NOTHING);
+    if (carrier) {
+        int s = carrier_state();
+
+        was_on |= s == OF_WIFI_ON ||
+                  (now - since > ALONE_US && (s == OF_WIFI_NO_ADAPTER || carrier == RADIO));
+        if (carrier == RADIO) {
+            if (radio_state() == RADIO_NOTHING)
+                carrier_set(CABLE, now);
+        } else if (cable_state() != CABLE_NOTHING) {
+            turn_at = now;
+        } else if (now - turn_at > turn_us && radio_possible()) {
+            carrier_set(RADIO, now);
+        }
         return;
     }
     if (chislink || !cable_possible())
@@ -41,16 +89,15 @@ static void search(uint32_t now)
     if (now - since < wait_us)
         return;
     chislink_stop();
-    cable_start();
-    cable = 1;
     was_on = 0;
     since = now;
+    carrier_set(CABLE, now);
 }
 
 void net_tick(void)
 {
     chislink_tick();
-    cable_tick();
+    carrier_tick();
     if (wanted && of_timer_get_us() - looked_at > 10000u) {
         looked_at = of_timer_get_us();
         search(looked_at);
@@ -59,8 +106,8 @@ void net_tick(void)
 
 void net_release(void)
 {
-    cable_stop();
-    cable = 0;
+    carrier_set(NONE, 0);
+    was_on = 0;
     wanted = 0;
     chislink_stop();
 }
@@ -70,7 +117,7 @@ int net_wifi(int want, struct of_wifi_info *out)
     struct of_wifi_info i;
     int state;
 
-    if (!cable) {
+    if (!carrier) {
         state = chislink_wifi(want, out);
         if (want && !wanted) {
             since = looked_at = of_timer_get_us();
@@ -79,25 +126,16 @@ int net_wifi(int want, struct of_wifi_info *out)
         return state;
     }
     __builtin_memset(&i, 0, sizeof(i));
-    cable_tick();
-    switch (cable_state()) {
-    case CABLE_FOREIGN:
-        cable_stop();
-        cable = 0;
+    carrier_tick();
+    if (carrier == CABLE && cable_state() == CABLE_FOREIGN) {
+        carrier_set(NONE, 0);
         since = of_timer_get_us();
         wait_us = AGAIN_US;
         chislink_start();
         return chislink_wifi(want, out);
-    case CABLE_ON:
-        was_on = 1;
-        break;
-    case CABLE_SEEN:
-        i.state = OF_WIFI_JOINING;
-        break;
-    default:
-        i.state = OF_WIFI_NO_ADAPTER;
-        break;
     }
+    i.state = (uint8_t)carrier_state();
+    was_on |= i.state == OF_WIFI_ON;
     if (was_on) {
         i.state = OF_WIFI_ON;
         i.ip = lan_ip();
@@ -109,7 +147,7 @@ int net_wifi(int want, struct of_wifi_info *out)
 
 int net_udp_open(uint16_t port)
 {
-    if (!cable)
+    if (!carrier)
         return chislink_udp_open(port);
     return was_on ? lan_open(port) : -1;
 }
@@ -118,13 +156,13 @@ void net_udp_close(int sock)
 {
     uint32_t t0 = of_timer_get_us();
 
-    if (!cable) {
+    if (!carrier) {
         chislink_udp_close(sock);
         return;
     }
     /* The last packets say goodbye. */
     while (!lan_is_empty() && of_timer_get_us() - t0 < 500000u)
-        cable_tick();
+        carrier_tick();
     lan_close(sock);
 }
 
@@ -132,10 +170,10 @@ int net_udp_send(int sock, uint32_t ip, uint16_t port, const void *data, uint32_
 {
     int r;
 
-    if (!cable)
+    if (!carrier)
         return chislink_udp_send(sock, ip, port, data, len);
     r = lan_send(sock, ip, port, data, len);
-    cable_tick();
+    carrier_tick();
     return r;
 }
 
@@ -143,20 +181,20 @@ int net_udp_recv(int sock, uint32_t *ip, uint16_t *port, void *data, uint32_t si
 {
     int r;
 
-    if (!cable)
+    if (!carrier)
         return chislink_udp_recv(sock, ip, port, data, size);
     r = lan_recv(sock, ip, port, data, size);
     if (!r)
-        cable_tick();
+        carrier_tick();
     return r;
 }
 
-/* On a cable there are no names, only "169.254.1.2". */
+/* There are no names, only "169.254.1.2". */
 int net_resolve(const char *name, uint32_t *ip)
 {
     uint32_t v = 0;
 
-    if (!cable)
+    if (!carrier)
         return chislink_resolve(name, ip);
     if (!was_on || !name)
         return -1;

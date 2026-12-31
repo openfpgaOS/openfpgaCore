@@ -1,12 +1,20 @@
-# The link cable network (hal/lan.c, hal/cable.c) on this computer: two to four
-# Pockets with link_gba.v, written again in C, on a cable.  make -C test/lan
+# The network over a link cable or wireless adapters (hal/lan.c, cable.c, radio.c,
+# netport.c) on this computer: two to four Pockets with link_gba.v, written again
+# in C, on a cable or with adapters.  make -C test/lan
 CC = cc
-CF = -DHOST_TEST -O1 -g -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -I. -I../../hal -I../../../api
-test: test.c port.c ../../hal/netport.c host_test.h ../../hal/lan.c ../../hal/lan.h ../../hal/cable.c ../../hal/cable.h
-	$(CC) $(CF) -shared -fPIC ../../hal/lan.c ../../hal/cable.c -o /tmp/lan_pocket.so
+H  = ../../hal
+CF = -DHOST_TEST -O1 -g -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -I. -I$(H) -I../../../api
+SO = $(CC) $(CF) -shared -fPIC $(H)/lan.c
+ALL = whole.c $(H)/cable.c $(H)/radio.c $(H)/netport.c
+RUN = "/tmp/lan_test 1 1 1" "/tmp/lan_test 1 1 2" "/tmp/lan_test 1 1 4" "/tmp/radio_test 1 1 1" "/tmp/radio_test 1 1 2" "/tmp/radio_test 1 1 4"
+test:
+	$(SO) $(H)/cable.c -o /tmp/cable_pocket.so
+	$(SO) $(H)/radio.c -o /tmp/radio_pocket.so
+	$(SO) $(ALL) -o /tmp/whole_c_pocket.so
+	$(SO) -DON_AIR $(ALL) -o /tmp/whole_r_pocket.so
 	$(CC) $(CF) -rdynamic test.c -ldl -o /tmp/lan_test
-	$(CC) -O1 -g -Wall -Wextra -I../../hal -I../../../api port.c ../../hal/netport.c -o /tmp/lan_port
+	$(CC) $(CF) -DON_AIR -rdynamic test.c -ldl -o /tmp/radio_test
+	$(CC) -O1 -g -Wall -Wextra -I$(H) -I../../../api port.c $(H)/netport.c -o /tmp/lan_port
 	/tmp/lan_port && /tmp/lan_port chislink
-	/tmp/lan_test 1 1 1 & a=$$!; /tmp/lan_test 1 1 2 & b=$$!; /tmp/lan_test 1 1 4 & c=$$!; \
-	wait $$a && wait $$b && wait $$c
+	printf '%s\n' $(RUN) | xargs -P 6 -I{} sh -c '{}'
 .PHONY: test
