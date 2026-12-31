@@ -20,6 +20,9 @@ extern void of_os_timer_hold(void);     /* kernel/syscall.c */
 #define TURN_US  2500000u       /* and up to a quarter more: a cable, before an adapter is looked for */
 #define ALONE_US 8000000u       /* nobody there either: the first one may already host */
 #define SOON_US  3000000u       /* the same if the player chose the cable or the adapter */
+#define WAKE_US  1500000u       /* at boot: so long a ChisLink has to answer */
+#define HEAR_US  150000u        /* then another Pocket on a cable to be heard */
+#define LOGIN_US 400000u        /* and an adapter to answer, which takes 0.1 s */
 #define AGAIN_US 15000000u      /* a ChisLink woke up: leave it the port at least so long */
 
 enum { NONE, CABLE, RADIO };
@@ -28,6 +31,8 @@ static uint8_t chislink;        /* there was one */
 static uint8_t was_on;          /* the network is there and stays, even with nobody else */
 static uint8_t wanted;          /* an app asked for the network */
 static uint8_t choice;          /* OF_NET_CHISLINK, _CABLE or _WIRELESS: nothing else is looked for */
+static uint8_t found, unsure;   /* what was on the port */
+static uint8_t look_step, look_low;
 static uint32_t looked_at, since, turn_at, turn_us, wait_us = LOOK_US;
 
 static void carrier_tick(void)
@@ -43,6 +48,8 @@ static void carrier_set(uint32_t which, uint32_t now)
     cable_stop();
     radio_stop();
     carrier = (uint8_t)which;
+    if (which)
+        of_os_timer_hold();
     if (which == CABLE)
         cable_start();
     else if (which == RADIO)
@@ -152,10 +159,102 @@ static int choose(int want)
     return 1;
 }
 
+/* AT BOOT.  A ChisLink answers by itself.  A wireless adapter does when it is asked,
+ * with a clock on the port, so that comes last.  A cable cannot be asked: another
+ * Pocket is heard only if it looks for others or plays right now.  Else there is
+ * only the level of SI, see cable_line_low(). */
+void net_boot(void)
+{
+    chislink_start();
+    since = of_timer_get_us();
+    look_step = NONE;
+}
+
+static int boot_done(int what, int guess)
+{
+    cable_stop();
+    radio_stop();
+    found = (uint8_t)what;
+    unsure = (uint8_t)guess;
+    if (what != OF_NET_CHISLINK)
+        chislink_start();
+    return 1;
+}
+
+int net_boot_look(void)
+{
+    uint32_t now = of_timer_get_us();
+    int s;
+
+    switch (look_step) {
+    case NONE:
+        chislink_tick();
+        if (chislink_there())
+            return boot_done(OF_NET_CHISLINK, 0);
+        if (chislink_wifi(0, 0) == OF_WIFI_UNSUPPORTED)
+            return 1;
+        if (now - since < WAKE_US)
+            return 0;
+        if (!cable_possible())
+            return boot_done(0, 0);
+        chislink_stop();
+        cable_start();
+        look_step = CABLE;
+        look_low = 0;
+        since = now;
+        return 0;
+    case CABLE:
+        if (cable_line_low())
+            look_low = 1;
+        cable_tick();
+        s = cable_state();
+        if (s != CABLE_NOTHING)
+            return boot_done(s == CABLE_FOREIGN ? 0 : OF_NET_CABLE, 0);
+        if (now - since < HEAR_US)
+            return 0;
+        cable_stop();
+        radio_start();
+        look_step = RADIO;
+        since = now;
+        return 0;
+    default:
+        radio_tick();
+        s = radio_state();
+        if (s == RADIO_LOOKING && now - since < LOGIN_US)
+            return 0;
+        if (s == RADIO_ALONE || s == RADIO_ON)
+            return boot_done(OF_NET_WIRELESS, 0);
+        return boot_done(look_low ? OF_NET_CABLE : 0, look_low);
+    }
+}
+
+int net_found(int *sure)
+{
+    int s = carrier ? carrier_state() : OF_WIFI_NO_ADAPTER;
+
+    if (!carrier && chislink_there())
+        found = OF_NET_CHISLINK;        /* it may have woken up later */
+    else if (s > OF_WIFI_NO_ADAPTER)
+        found = carrier == CABLE ? OF_NET_CABLE : OF_NET_WIRELESS;
+    if (s > OF_WIFI_NO_ADAPTER || found == OF_NET_CHISLINK)
+        unsure = 0;
+    if (sure)
+        *sure = !unsure;
+    return found || carrier || chislink_wifi(0, 0) != OF_WIFI_UNSUPPORTED ? found : -1;
+}
+
 int net_wifi(int want, struct of_wifi_info *out)
 {
     struct of_wifi_info i;
     int state;
+
+    if (want == OF_NET_FOUND) {
+        __builtin_memset(&i, 0, sizeof(i));
+        i.state = net_found(0);
+        if (out)
+            *out = i;
+        return i.state;
+    }
 
     if (want > OF_NET_ANY && want != choice &&
         (want > OF_NET_WIRELESS || !choose(want))) {

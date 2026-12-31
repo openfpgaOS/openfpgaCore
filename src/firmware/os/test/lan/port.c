@@ -19,7 +19,10 @@ static int adapter, can = 1, cab, rad, rad_can = 1, resets, held, owner = 1, ok,
 static void check(int good, const char *what) { if (good) ok++; else { failed++; printf("FAIL: %s\n", what); } }
 uint32_t of_timer_get_us(void) { return now; }
 void chislink_tick(void) { }
-static int starts;
+static int starts, there;
+int  chislink_there(void) { return owner == 1 && there; }
+static int low;
+int  cable_line_low(void) { return low; }
 void chislink_start(void) { owner = 1; starts++; }
 int  chislink_stop(void) { owner = 0; return 0; }
 int  chislink_wifi(int want, struct of_wifi_info *out) { (void)want; if (out) { memset(out, 0, sizeof(*out)); out->state = adapter; } return adapter; }
@@ -120,6 +123,38 @@ static int pick(int want, int state, int ms)
     return -1;
 }
 
+/* At boot.  Returns the ms it took, or -1. */
+static int boot(int awake_after)
+{
+    net_boot();
+    for (int t = 0; t < 5000; t++, now += 1000) {
+        there = awake_after >= 0 && t >= awake_after;
+        if (net_boot_look()) return t;
+    }
+    return -1;
+}
+
+static int at_boot(void)
+{
+    struct of_wifi_info w;
+    int t, sure;
+
+    adapter = OF_WIFI_NO_ADAPTER; cab = CABLE_NOTHING; rad = RADIO_NOTHING; low = 0;
+    t = boot(300); check(t == 300 && net_found(&sure) == OF_NET_CHISLINK && sure && owner == 1, "boot: a ChisLink, and it keeps the port");
+    there = 0; low = 1;
+    t = boot(-1); check(t > 1600 && t < 2100 && net_found(&sure) == OF_NET_CABLE && !sure && owner == 1, "boot: a line is low, perhaps a cable");
+    check(net_wifi(OF_NET_FOUND, &w) == OF_NET_CABLE && w.state == OF_NET_CABLE && owner == 1, "a game sees that, and it changes nothing");
+    there = 1; check(net_wifi(OF_NET_FOUND, 0) == OF_NET_CHISLINK, "a ChisLink that wakes up later"); there = 0;
+    low = 0;
+    t = boot(-1); check(t > 1600 && t < 2100 && net_found(&sure) == 0 && owner == 1, "boot: nothing");
+    rad = RADIO_LOOKING; t = boot(-1); check(t > 2000 && t < 2100 && net_found(&sure) == 0 && owner == 1, "boot: an adapter that never answers");
+    rad = RADIO_ALONE; t = boot(-1); check(t < 1700 && net_found(&sure) == OF_NET_WIRELESS && sure && owner == 1, "boot: a wireless adapter");
+    cab = CABLE_SEEN; t = boot(-1); check(t < 1510 && net_found(&sure) == OF_NET_CABLE && sure && owner == 1, "boot: another Pocket on a cable");
+    can = 0; adapter = OF_WIFI_UNSUPPORTED; t = boot(-1); check(t == 0 && owner == 1, "boot: a core without the port waits for nothing");
+    check(!ticking, "no timer for all that");
+    return 0;
+}
+
 static int chosen(void)
 {
     struct of_wifi_info w;
@@ -149,7 +184,8 @@ static int chosen(void)
 int main(int argc, char **argv)
 {
     (void)argv;
-    if (argc > 2) chosen(); else if (argc > 1) with_chislink(); else without();
+    if (argc > 3) ; else if (argc > 2) chosen(); else if (argc > 1) with_chislink(); else without();
+    if (argc > 3) at_boot();
     printf("=== Results: %d passed, %d failed ===\n", ok, failed);
     return failed != 0;
 }

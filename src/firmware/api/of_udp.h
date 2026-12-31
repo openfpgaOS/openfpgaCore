@@ -72,6 +72,11 @@ enum {
     OF_NET_CHISLINK = 2,
     OF_NET_CABLE    = 3,        /* OF_WIFI_UNSUPPORTED if the core cannot do it */
     OF_NET_WIRELESS = 4,
+    OF_NET_FOUND    = 5,        /* asks what is on the port, and changes nothing.  Returns
+                                 * OF_NET_CHISLINK, _CABLE or _WIRELESS, 0 for nothing, -1
+                                 * if it is not known.  The OS looked at boot.  Good for the
+                                 * first choice in a menu: a cable cannot always be seen,
+                                 * and a ChisLink may still wake up. */
 };
 
 /* Never waits.  want = 1 turns the Wi-Fi on.  Returns the state. */

@@ -16,6 +16,9 @@
 
 struct of_wifi_info;
 void net_tick(void);            /* every millisecond, or as often as there is a tick */
+void net_boot(void);            /* the ChisLink driver starts; then, before the app runs: */
+int  net_boot_look(void);       /* what is on the port?  Every millisecond until it returns 1 */
+int  net_found(int *sure);      /* OF_NET_CHISLINK, _CABLE, _WIRELESS, or 0; -1: no port */
 void net_release(void);         /* an app wants the link port for itself */
 int  net_wifi(int want, struct of_wifi_info *out);
 int  net_udp_open(uint16_t port);

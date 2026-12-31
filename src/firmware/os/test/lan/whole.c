@@ -24,10 +24,20 @@ void chislink_udp_close(int s) { (void)s; }
 int  chislink_udp_send(int s, uint32_t i, uint16_t p, const void *d, uint32_t n) { (void)s; (void)i; (void)p; (void)d; (void)n; return -1; }
 int  chislink_udp_recv(int s, uint32_t *i, uint16_t *p, void *d, uint32_t n) { (void)s; (void)i; (void)p; (void)d; (void)n; return -1; }
 int  chislink_resolve(const char *n, uint32_t *ip) { (void)n; (void)ip; return -1; }
-void whole_start(void) { struct of_wifi_info w; chislink_start(); net_wifi(whole_choice, &w); }
-int  whole_wifi(void)  { return net_wifi(1, 0); }
+int  chislink_there(void) { return 0; }
+int  whole_boot, whole_found = -2, whole_sure;      /* boot first, then the choice, if there is one */
+static int booting;
+void whole_start(void) { struct of_wifi_info w; if (whole_boot) { booting = 1; whole_found = -2; net_boot(); return; } chislink_start(); net_wifi(whole_choice, &w); }
+int  whole_wifi(void)  { if (booting || !whole_choice) return 0; return net_wifi(1, 0); }
 void whole_stop(void)  { net_release(); }
-void whole_tick(void)  { net_tick(); }
+void whole_tick(void)
+{
+    net_tick();
+    if (!booting || !net_boot_look()) return;
+    booting = 0;
+    whole_found = net_found(&whole_sure);
+    if (whole_choice) net_wifi(whole_choice, 0);
+}
 #ifdef ON_AIR
 int  whole_state(void) { return radio_state(); }
 void whole_info(radio_info_t *i) { radio_info(i); }

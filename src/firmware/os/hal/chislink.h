@@ -47,6 +47,9 @@ typedef struct {
 } chislink_pad_t;
 int chislink_pad_read(chislink_pad_t *out);
 
+/* It answers. */
+int chislink_there(void);
+
 /* api/of_udp.h */
 int  chislink_wifi(int want, struct of_wifi_info *out);
 int  chislink_udp_open(uint16_t port);

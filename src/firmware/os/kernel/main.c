@@ -11,7 +11,8 @@
 
 #include "../hal/hal.h"
 #include "../hal/memtest.h"
-#include "../hal/chislink.h"
+#include "../hal/netport.h"
+#include "of_udp.h"
 #include "syscall.h"
 #include "loader.h"
 #include "caps_table.h"
@@ -129,6 +130,19 @@ static const volatile uint32_t boot_memory_clock[2] = { 0x4B4C434Du, 0u };
 
 static void status_fail(void) {
     of_term_puts(" \033[91mFAIL\033[0m\n");
+}
+
+/* LINK is a link cable or a GBA wireless adapter, WIFI a ChisLink. */
+static void link_port_banner(int looked) {
+    int sure = 0, what = looked ? net_found(&sure) : -1;
+
+    if (what < 0)
+        return;
+    of_term_printf("  Link port.........  %s\033[0m\n",
+                   what == OF_NET_CHISLINK ? "\033[92mWIFI" :
+                   what == OF_NET_WIRELESS ? "\033[92mLINK (wireless adapter)" :
+                   what == OF_NET_CABLE && sure ? "\033[92mLINK (cable)" :
+                   what == OF_NET_CABLE ? "\033[93mLINK?" : "nothing");
 }
 
 static int app_load_transient(int rc) {
@@ -649,6 +663,12 @@ void os_main(void) {
     os_apply_instance_roots();
 #endif
 
+    /* A program that drives the ChisLink itself says so: [os] CHISLINK=0.  A
+     * ChisLink has until the end of the boot to answer. */
+    int link_port = of_config_get_bool("os", "CHISLINK", 1);
+    if (link_port)
+        net_boot();
+
     /* Brief pause to show banner */
     of_timer_delay_ms(800);
     os_textguard_check("after config_load");
@@ -778,7 +798,16 @@ void os_main(void) {
             of_term_enable_uart_mirror();
     }
 
-    of_timer_delay_ms(300);
+    /* What is on the link port?  Takes the place of a pause of 300 ms. */
+    {
+        uint32_t t0 = of_timer_get_ms();
+
+        while (link_port && !net_boot_look())
+            of_timer_delay_ms(1);
+        link_port_banner(link_port);
+        while (of_timer_get_ms() - t0 < 300u)
+            of_timer_delay_ms(1);
+    }
 
     /* Boot stage: blue logo = launching app. Save/restore cursor so
      * the redraw (which jumps to 0,0) doesn't leave the cursor inside
@@ -797,10 +826,6 @@ void os_main(void) {
      * (MiSTer: DS ERR_TIMEOUT while the user sits in the OSD is retried
      * instead of failing the app's read).  See hal/file.h. */
     of_file_boot_complete();
-
-    /* A program that drives the ChisLink itself says so: [os] CHISLINK=0. */
-    if (of_config_get_bool("os", "CHISLINK", 1))
-        chislink_start();
 
     /* Execute the app */
     os_textguard_check("before elf_exec");

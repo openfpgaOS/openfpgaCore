@@ -52,7 +52,6 @@
 #include "timer.h"
 #include "chislink.h"
 #include "../kernel/irq.h"
-extern void of_os_timer_hold(void);
 static inline uint32_t link_clock(void) { return SYS_CYCLE_LO; }
 static inline void link_give(uint32_t word) { LINK_TX_DATA = word; }
 static inline void link_ctrl(uint32_t bits) { LINK_CTRL = bits; }
@@ -984,7 +983,6 @@ void radio_start(void)
     chislink_vector_lend(radio_word);
     restart();
     count.restarts = 0;
-    of_os_timer_hold();
     irq_restore(irq);
 }
 

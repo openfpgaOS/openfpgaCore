@@ -33,6 +33,10 @@ enum {
 };
 int  cable_state(void);
 
+/* SI at this moment.  A GBA cable ties it to ground in its first plug, and a Pocket at
+ * the other end mostly holds it low. */
+int  cable_line_low(void);
+
 typedef struct {
     uint32_t frames_out, frames_in, repeats, bad, stalls, seeks;
     uint8_t  role, me, members, crossed, level;

@@ -1485,6 +1485,11 @@ int chislink_stop(void)
 
 /* ------------------------------------------------------------- for the apps */
 
+int chislink_there(void)
+{
+    return running && online;
+}
+
 int chislink_wifi(int want, struct of_wifi_info *info)
 {
     struct of_wifi_info i = { OF_WIFI_UNSUPPORTED, 0, 0, 0, 0, 0, 0, 0, 0 };

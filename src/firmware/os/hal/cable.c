@@ -43,7 +43,6 @@
 #include "timer.h"
 #include "chislink.h"
 #include "../kernel/irq.h"
-extern void of_os_timer_hold(void);
 static inline uint32_t link_clock(void) { return SYS_CYCLE_LO; }
 #define LINK_CLOCKS(us) ((us) * (CPU_FREQ_HZ / 1000000u))
 static inline void link_give(uint32_t word) { LINK_TX_DATA = word; }
@@ -807,7 +806,6 @@ void cable_start(void)
     __builtin_memset(&count, 0, sizeof(count));
     chislink_vector_lend(cable_word);
     seek();
-    of_os_timer_hold();
     irq_restore(irq);
 }
 
@@ -822,6 +820,11 @@ void cable_stop(void)
         lan_reset(random_word());
     }
     irq_restore(irq);
+}
+
+int cable_line_low(void)
+{
+    return !(LINK_STATUS & S_SI);
 }
 
 int cable_state(void)

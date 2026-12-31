@@ -116,7 +116,7 @@ static void spend(T ns);
 uint32_t link_status(void)
 {
     spend(100);
-    return (uint32_t)(cur->enable | cur->master << 2 | !cur->armed << 4 | cur->ready << 5 | 0x13 << 8 | (cur->armed ? 32 : 0) << 16);
+    return (uint32_t)(cur->enable | cur->master << 2 | !cur->armed << 4 | cur->ready << 5 | 0x13 << 8 | (air.absent >> cur->id & 1) << 10 | (cur->armed ? 32 : 0) << 16);
 }
 void link_ctrl(uint32_t b)
 {
