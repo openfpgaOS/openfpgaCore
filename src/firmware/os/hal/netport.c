@@ -13,50 +13,56 @@
 #include "timer.h"
 #include "of_udp.h"
 
-#define LOOK_US  3000000u       /* so long an app asks for a ChisLink before the cable gets its turn */
+#define LOOK_US  3000000u       /* so long a ChisLink is looked for before the cable gets its turn */
+#define ALONE_US 8000000u       /* nobody on the cable either: the first one may already host */
 #define AGAIN_US 15000000u      /* a ChisLink woke up: leave it the port at least so long */
 
 static uint8_t cable;           /* the port is cable.c's */
 static uint8_t chislink;        /* there was one */
-static uint8_t was_on;          /* the cable worked: the network stays, even with nobody there */
-static uint8_t asking;
-static uint32_t asked_at, since, wait_us = LOOK_US;
+static uint8_t was_on;          /* the network is there and stays, even with nobody else */
+static uint8_t wanted;          /* an app asked for the network */
+static uint32_t looked_at, since, wait_us = LOOK_US;
 
-void net_tick(void)
+/* An app asks for the network once, and later only whether it is there. So the
+ * search for a cable goes on here. */
+static void search(uint32_t now)
 {
-    chislink_tick();
-    cable_tick();
-}
-
-void net_release(void)
-{
-    cable_stop();
-    cable = 0;
-    chislink_stop();
-}
-
-static void look_for_cable(int state)
-{
-    uint32_t now = of_timer_get_us();
-
-    if (state != OF_WIFI_NO_ADAPTER) {
-        chislink |= state != OF_WIFI_UNSUPPORTED;
-        asking = 0;
+    if (cable) {
+        was_on |= cable_state() == CABLE_ON ||
+                  (now - since > ALONE_US && cable_state() == CABLE_NOTHING);
         return;
     }
     if (chislink || !cable_possible())
         return;
-    if (!asking || now - asked_at > 1000000u) {
-        asking = 1;
-        since = now;
+    if (chislink_wifi(0, 0) != OF_WIFI_NO_ADAPTER) {
+        chislink = 1;
+        return;
     }
-    asked_at = now;
     if (now - since < wait_us)
         return;
     chislink_stop();
     cable_start();
     cable = 1;
     was_on = 0;
+    since = now;
+}
+
+void net_tick(void)
+{
+    chislink_tick();
+    cable_tick();
+    if (wanted && of_timer_get_us() - looked_at > 10000u) {
+        looked_at = of_timer_get_us();
+        search(looked_at);
+    }
+}
+
+void net_release(void)
+{
+    cable_stop();
+    cable = 0;
+    wanted = 0;
+    chislink_stop();
 }
 
 int net_wifi(int want, struct of_wifi_info *out)
@@ -66,8 +72,10 @@ int net_wifi(int want, struct of_wifi_info *out)
 
     if (!cable) {
         state = chislink_wifi(want, out);
-        if (want)
-            look_for_cable(state);
+        if (want && !wanted) {
+            since = looked_at = of_timer_get_us();
+            wanted = 1;
+        }
         return state;
     }
     __builtin_memset(&i, 0, sizeof(i));
@@ -76,7 +84,7 @@ int net_wifi(int want, struct of_wifi_info *out)
     case CABLE_FOREIGN:
         cable_stop();
         cable = 0;
-        asking = 0;
+        since = of_timer_get_us();
         wait_us = AGAIN_US;
         chislink_start();
         return chislink_wifi(want, out);
