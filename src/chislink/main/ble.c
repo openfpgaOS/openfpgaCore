@@ -33,8 +33,12 @@ static event_t events[EVENTS];
 static unsigned count;
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t synced, answered;
-static bool up;
+static bool up, begun;
 static uint8_t own_addr;
+#ifndef HOST_TEST
+static volatile bool checking;
+static void check_heard(const struct ble_gap_event *g);
+#endif
 
 /* The one thing that a command waits for. An answer that comes too late carries an old number. */
 static struct {
@@ -128,6 +132,9 @@ static int gap_event(struct ble_gap_event *g, void *arg)
 
     switch (g->type) {
     case BLE_GAP_EVENT_DISC:
+#ifndef HOST_TEST
+        if (checking) check_heard(g);
+#endif
         e.type = CLP_BLE_EVENT_SCAN_RESULT;
         e.rssi = (uint8_t)g->disc.rssi;
         e.addr_type = g->disc.addr.type;
@@ -242,12 +249,23 @@ static void host_task(void *arg)
     nimble_port_freertos_deinit();
 }
 
+static void on_reset(int reason) { ESP_LOGE("ble", "host reset, reason %d", reason); }
+
 static bool start(void)
 {
+    int err;
+
     if (up) return true;
+    if (begun) return up = xSemaphoreTake(synced, 0);           /* it was slow; is it there now? */
     if (!synced) { synced = xSemaphoreCreateBinary(); answered = xSemaphoreCreateBinary(); }
     wifi_bluetooth_on(true);
-    if (nimble_port_init()) return false;
+    if ((err = nimble_port_init())) {
+        ESP_LOGE("ble", "start: %d, %u bytes free, largest block %u", err, (unsigned)esp_get_free_heap_size(),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        return false;
+    }
+    begun = true;
+    ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
     ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
@@ -273,6 +291,50 @@ void ble_reset(void)
     count = 0;
     portEXIT_CRITICAL(&lock);
 }
+
+#ifndef HOST_TEST
+/* For the log on a computer, without a console: does Bluetooth start beside the Wi-Fi, and does a search hear anything?
+ * Counts only, no names or addresses. */
+static unsigned heard, gamepads;
+static int8_t loudest, pad_loudest;
+
+static void check_heard(const struct ble_gap_event *g)
+{
+    const uint8_t *d = g->disc.data;
+    bool is_pad = false;
+
+    heard++;
+    if (g->disc.rssi > loudest) loudest = g->disc.rssi;
+    for (unsigned i = 0; i + 1 < g->disc.length_data && d[i] && i + 1 + d[i] <= g->disc.length_data; i += d[i] + 1u) {
+        if (d[i + 1] == 0x19 && d[i] == 3 && (d[i + 2] | d[i + 3] << 8) == 0x03C4) is_pad = true;
+        if (d[i + 1] == 2 || d[i + 1] == 3)
+            for (unsigned k = 0; k + 2 < d[i]; k += 2) if ((d[i + 2 + k] | d[i + 3 + k] << 8) == 0x1812) is_pad = true;
+    }
+    if (!is_pad) return;
+    gamepads++;
+    if (g->disc.rssi > pad_loudest) pad_loudest = g->disc.rssi;
+}
+
+void ble_check(void)
+{
+    static const struct { uint16_t every, listen; } ways[] = { { 160, 48 }, { 160, 160 } };
+
+    ESP_LOGI("check", "Bluetooth: %s", start() ? "started" : "NOT STARTED");
+    for (int i = 0; up && i < 2; i++) {
+        struct ble_gap_disc_params p = { .itvl = ways[i].every, .window = ways[i].listen };
+        heard = gamepads = 0;
+        loudest = pad_loudest = -128;
+        checking = true;
+        int rc = ble_gap_disc(own_addr, BLE_HS_FOREVER, &p, gap_event, 0);
+        vTaskDelay(pdMS_TO_TICKS(10000));
+        checking = false;
+        ESP_LOGI("check", "search %u/%u: start %d, heard %u (best %d dBm), gamepads %u (best %d dBm), Wi-Fi %s", p.itvl, p.window,
+                 rc, heard, loudest, gamepads, pad_loudest, wifi_on() ? "on" : "off");
+        if (ble_gap_disc_active()) ble_gap_disc_cancel();
+    }
+    ble_reset();
+}
+#endif
 
 /* ----------------------------------------------------------------- commands */
 

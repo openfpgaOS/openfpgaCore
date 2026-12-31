@@ -63,7 +63,7 @@ typedef int ble_gatt_disc_svc_fn(uint16_t, const struct ble_gatt_error *, const 
 typedef int ble_gatt_chr_fn(uint16_t, const struct ble_gatt_error *, const struct ble_gatt_chr *, void *);
 typedef int ble_gatt_dsc_fn(uint16_t, const struct ble_gatt_error *, uint16_t, const struct ble_gatt_dsc *, void *);
 typedef int ble_gatt_attr_fn(uint16_t, const struct ble_gatt_error *, struct ble_gatt_attr *, void *);
-struct ble_hs_cfg { void (*sync_cb)(void); int (*store_status_cb)(void);
+struct ble_hs_cfg { void (*sync_cb)(void); void (*reset_cb)(int); int (*store_status_cb)(void);
     unsigned sm_io_cap, sm_bonding, sm_mitm, sm_sc, sm_our_key_dist, sm_their_key_dist; };
 extern struct ble_hs_cfg ble_hs_cfg;
 int ble_store_util_status_rr(void);

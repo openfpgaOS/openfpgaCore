@@ -6,6 +6,7 @@
 
 /* A ChisLink that does two things for a console at the same time: UDP over Wi-Fi, and Bluetooth LE controllers. */
 #include "driver/gpio.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
@@ -35,4 +36,6 @@ void app_main(void)
     /* Above the main task, below Wi-Fi, Bluetooth and lwIP. */
     xTaskCreate(link_task, "link", 5120, 0, 10, 0);
     wifi_start();
+    vTaskDelay(pdMS_TO_TICKS(10000));
+    if (!clp_heard() && usb_serial_jtag_is_connected()) ble_check();
 }

@@ -34,6 +34,7 @@ static inline void put32(cmd_t *c, uint32_t v)
 uint32_t clp_word_in(uint32_t word);
 void clp_restart(void);                 /* the console was silent within a command */
 bool clp_busy(void);
+bool clp_heard(void);                   /* a console has sent a command since the start */
 
 /* link.c */
 void link_run(void);                    /* never returns */
@@ -66,3 +67,4 @@ void net_reset(void);
 int net_open_sockets(void);
 int ble_command(cmd_t *c);
 void ble_reset(void);
+void ble_check(void);

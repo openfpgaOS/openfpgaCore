@@ -22,6 +22,10 @@ void clp_restart(void)
     heads = body_got = body_len = answer_len = answer_at = 0;
 }
 
+static bool commands;
+
+bool clp_heard(void) { return commands; }
+
 bool clp_busy(void)
 {
     return heads || answer_at < answer_len;
@@ -81,6 +85,7 @@ uint32_t clp_word_in(uint32_t w)
         if (clp_word_version(w) == CLP_VERSION && clp_word_type(w) == CLP_TYPE_COMMAND) {
             /* Also in the middle of an answer: then the console has given up on that one. */
             head[heads++] = w;
+            commands = true;
             answer_at = answer_len = body_got = 0;
             return nop;
         }
