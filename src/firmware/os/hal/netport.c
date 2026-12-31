@@ -14,6 +14,8 @@
 #include "timer.h"
 #include "of_udp.h"
 
+extern void of_os_timer_hold(void);     /* kernel/syscall.c */
+
 #define LOOK_US  3000000u       /* so long a ChisLink is looked for before the others get their turn */
 #define TURN_US  2500000u       /* and up to a quarter more: a cable, before an adapter is looked for */
 #define ALONE_US 8000000u       /* nobody there either: the first one may already host */
@@ -122,6 +124,8 @@ int net_wifi(int want, struct of_wifi_info *out)
         if (want && !wanted) {
             since = looked_at = of_timer_get_us();
             wanted = 1;
+            if (cable_possible())
+                of_os_timer_hold();     /* net_tick() searches, and nothing else may run the timer */
         }
         return state;
     }

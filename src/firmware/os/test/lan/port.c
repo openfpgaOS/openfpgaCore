@@ -46,11 +46,16 @@ int  lan_send(int s, uint32_t i, uint16_t p, const void *d, uint32_t n) { (void)
 int  lan_recv(int s, uint32_t *i, uint16_t *p, void *d, uint32_t n) { (void)s; (void)i; (void)p; (void)d; (void)n; return 0; }
 
 /* Ask as a game does; ms until this state, or -1. */
+/* The timer runs only once somebody has asked for it. */
+static int ticking;
+void of_os_timer_hold(void) { ticking = 1; }
+static void tick(void) { if (ticking) net_tick(); }
+
 static int until(int state, int ms, struct of_wifi_info *w)
 {
     net_wifi(1, w);                     /* as a host does: once, then only looks */
     for (int t = 0; t <= ms; t += 5, now += 5000) {
-        net_tick();
+        tick();
         if (net_wifi(0, w) == state) return t;
     }
     return -1;
@@ -73,7 +78,7 @@ static int without(void)
     struct of_wifi_info w;
     int t;
 
-    for (int i = 0; i < 1000; i++, now += 20000) { net_wifi(0, &w); net_tick(); }
+    for (int i = 0; i < 1000; i++, now += 20000) { net_wifi(0, &w); tick(); }
     check(owner == 1, "a question alone does not take the port");
     can = 0;
     check(until(OF_WIFI_ON, 20000, &w) < 0 && owner == 1, "a core without the cable");
@@ -83,12 +88,12 @@ static int without(void)
     check(t > 10000 && t < 12000 && owner >= 2 && w.ip == 0xA9FE0102u, "alone: a network before a game gives up after 20 s");
     check(net_udp_open(26000) == 2, "a socket while alone");
     { int c = 0, r = 0; resets = 0;
-      for (int i = 0; i < 4000; i++, now += 5000) { rad = owner == 3 && r % 40 != 39 ? RADIO_LOOKING : RADIO_NOTHING; net_tick(); c += owner == 2; r += owner == 3; }
+      for (int i = 0; i < 4000; i++, now += 5000) { rad = owner == 3 && r % 40 != 39 ? RADIO_LOOKING : RADIO_NOTHING; tick(); c += owner == 2; r += owner == 3; }
       check(c > 3000 && r > 100 && c + r == 4000, "cable and adapter take turns, the cable has it most of the time"); check(!resets, "the app keeps its sockets then"); }
-    while (owner != 3) { now += 5000; net_tick(); }
-    rad = RADIO_ALONE; for (int i = 0; i < 4000; i++, now += 5000) net_tick();
+    for (int i = 0; i < 4000 && owner != 3; i++, now += 5000) tick();
+    rad = RADIO_ALONE; for (int i = 0; i < 4000; i++, now += 5000) tick();
     check(owner == 3, "an adapter keeps the port"); rad = RADIO_ON; check(net_wifi(0, &w) == OF_WIFI_ON, "connected by radio");
-    rad = RADIO_NOTHING; now += 20000; net_tick(); check(owner == 2, "the adapter is gone: the cable again");
+    rad = RADIO_NOTHING; now += 20000; tick(); check(owner == 2, "the adapter is gone: the cable again");
     rad_can = 0;
     cab = CABLE_SEEN; check(net_wifi(1, &w) == OF_WIFI_ON, "somebody comes");
     cab = CABLE_ON;   check(net_wifi(0, &w) == OF_WIFI_ON, "connected");
