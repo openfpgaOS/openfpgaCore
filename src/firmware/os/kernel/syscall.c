@@ -12,7 +12,7 @@
 #include "syscall.h"
 #include "irq.h"
 #include "../hal/hal.h"
-#include "../hal/chislink.h"
+#include "../hal/netport.h"
 #include "../os_string.h"
 #include "of_version.h"
 #include "iso9660_vfs.h"
@@ -178,7 +178,7 @@ void timer_isr_callback(void) {
     /* Async file-I/O watchdog + deferred bounce-copy pump (hal/file.h).
      * Two-branch no-op when no async transfer is pending. */
     of_file_async_tick();
-    chislink_tick();
+    net_tick();
     /* App native callback and SIGALRM: at their own rates from the pinned
      * tick, else on every tick. */
     int pinned = TIMER_PINNED();

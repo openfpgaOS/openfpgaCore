@@ -957,10 +957,14 @@ static void done(int status)
     next_command();
 }
 
+static void (*lent)(uint32_t word);     /* cable.c has the port */
+
 static void link_isr(uint32_t word)
 {
     if (running)
         link_word(word);
+    else if (lent)
+        lent(word);
 }
 
 /* A word is an interrupt, and there are thousands per second.  The way through
@@ -1069,6 +1073,16 @@ static void link_vector(int on)
 #else
 static void link_vector(int on) { (void)on; }
 #endif
+
+void chislink_vector_lend(void (*cb)(uint32_t word))
+{
+    lent = cb;
+    if (cb)
+        of_irq_register_link_rx(link_isr);
+    link_vector(cb != 0);
+    if (!cb)
+        of_irq_register_link_rx(0);
+}
 
 void chislink_tick(void)
 {

@@ -29,6 +29,10 @@ void chislink_start(void);
  * whether the driver had it. */
 int chislink_stop(void);
 
+/* The fast way of the link's interrupt for another driver, while this one is
+ * stopped.  0 gives it back.  With interrupts off. */
+void chislink_vector_lend(void (*cb)(uint32_t word));
+
 /* Starts what is due.  Any context, the more often the better: from the timer
  * once per millisecond while a ChisLink answers, else from vsync and input. */
 void chislink_tick(void);
