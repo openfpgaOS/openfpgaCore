@@ -28,6 +28,12 @@
  * everybody, and they meet again half a second later around the new host.  The
  * addresses stay.
  *
+ * PULLED OUT.  An adapter without power forgets everything.  A Pocket logs in
+ * again until it is back, with the same address and a new number of its visit, so
+ * the host knows that it starts over.  If all have to meet again they may end up
+ * around two hosts.  So a client that knows of more players leaves up to three
+ * times and looks for the others.  At the very beginning it does so once.
+ *
  * FRAMES of the host: a word MAGIC << 24 | version << 20 | next host << 17 | words << 12 |
  *   LIST | next piece expected from clients 0 to 2, 3 bits each; with LIST the
  *   four members; pieces, a word to << 30 | from << 28 | number << 25 |
@@ -99,7 +105,7 @@ static const uint32_t name[6] = { 0x464F4F46u, 0x6E65706Fu, 0x67706620u, 0x00534
 #define RELAY    32u                    /* words per client that wait for being passed on */
 
 /* Microseconds */
-#define RESET_US   50000u
+#define RESET_US   52000u               /* at least 50 ms */
 #define LOGIN_US   1500u                /* between the words of the login */
 #define STUCK_US   30000u               /* a command that never ends */
 #define ALONE_US   2000000u             /* and up to as much again: a host without clients */
@@ -120,6 +126,10 @@ static const uint32_t name[6] = { 0x464F4F46u, 0x6E65706Fu, 0x67706620u, 0x00534
 #define STAY_US    10000000u            /* before a host gives its place away */
 #define FAREWELLS  12                   /* frames that say it */
 #define WAIT_US    4000000u             /* for the new host, before anybody else is one */
+#define LOOK_US    3000000u             /* and up to as much again: a client that misses others */
+#define FIRST_US   1000000u             /* the same when the game has just begun */
+#define LOOKS      3
+#define FEWER_US   30000000u            /* then it is no longer expected that they come back */
 #define TRIES      3                    /* logins, until there is no adapter */
 #define STALL      4                    /* frames without a confirmation: start over */
 
@@ -145,7 +155,11 @@ static uint16_t its;
 static uint32_t roster[LAN_SLOTS];      /* address << 16 | number of the visit, 0: free.  0 is the host */
 static uint8_t version;
 static int8_t me;
-static uint16_t visit;
+static uint16_t visit;                  /* 12 bits for this Pocket, 4 that count */
+static uint8_t players;                 /* so many there were */
+static uint8_t were;                    /* that is known */
+static uint8_t looks;                   /* so often it may still look for them */
+static uint32_t fewer_at, look_us;
 static uint8_t number;                  /* of this client at the host */
 static uint32_t host_id, old_host;      /* old_host: it gave its place away */
 
@@ -358,6 +372,8 @@ static void to_phase(uint32_t p, uint32_t us)
 static void restart(void)
 {
     members_clear();
+    visit = (uint16_t)((visit & 0xfff0u) | ((visit + 1) & 15u));
+    looks = were ? LOOKS : 1;
     stage = NONE;
     count.restarts++;
     link_ctrl(C_RESET);
@@ -493,6 +509,11 @@ static void from_client(int c, const uint32_t *w, uint32_t bytes)
         if (n == 1 && roster[c + 1] != copy[1]) {
             for (int i = 0; i < LAN_SLOTS; i++)
                 if (i != c + 1 && roster[i] >> 16 == copy[1] >> 16) {
+                    if (i && (roster[i] ^ copy[1]) < 16u) {     /* it was here before */
+                        member(i, 0);
+                        link_reset(i - 1);
+                        continue;
+                    }
                     list_now = 1;       /* it sees that the address is taken */
                     return;
                 }
@@ -664,6 +685,7 @@ static void finished(void)
         number = (uint8_t)(ans[0] >> 16);
         members_clear();
         to_phase(CLIENT, 0);
+        look_us = were ? LOOK_US + random_word() % LOOK_US : FIRST_US + random_word() % FIRST_US;
         link[0].heard_at = load_at = now;
         load = ask = 0;
         break;
@@ -775,6 +797,20 @@ static void login_tick(void)
     link_give((uint32_t)(uint16_t)~its << 16 | part[login_i++]);
 }
 
+/* Are all there that were there? */
+static int complete(void)
+{
+    int n = member_count();
+
+    if (n >= players || now - fewer_at > FEWER_US) {
+        players = (uint8_t)n;
+        were = 1;
+        looks = 0;
+        fewer_at = now;
+    }
+    return n >= players;
+}
+
 /* A client: does it all get out? */
 static void load_tick(void)
 {
@@ -796,6 +832,7 @@ static void host_tick(void)
 
     if (waiting)
         return;
+    complete();
     if (now - load_at > LOAD_US) {
         load_at = now;
         load_was = load;
@@ -896,10 +933,16 @@ void radio_tick(void)
             command(CONNECTED, 0);
         break;
     case CLIENT:
-        if (now - link[0].heard_at > LOST_US)
+        if (now - link[0].heard_at > LOST_US) {
             restart();
-        else
+        } else if (me >= 0 && !complete() && looks && now - phase_at > look_us) {
+            uint8_t left = looks - 1;
+
+            restart();
+            looks = left;
+        } else {
             command(RECEIVE, 0);
+        }
         break;
     case HOSTING:
         if ((int32_t)(now - next_at) >= 0)
@@ -925,8 +968,17 @@ void radio_start(void)
     irq = irq_off();
     now = of_timer_get_us();
     rnd ^= now;
-    lan_reset(random_word());
-    visit = (uint16_t)(random_word() | 1u);
+    {
+        uint32_t ip = lan_ip();
+
+        lan_reset(random_word());
+        if (ip != lan_ip() || !visit) {         /* not the same network */
+            visit = (uint16_t)(random_word() | 16u);
+            players = LAN_SLOTS;                /* there may be so many: look once */
+            were = 0;
+        }
+        fewer_at = now;
+    }
     __builtin_memset(&count, 0, sizeof(count));
     known = tries = waiting = 0;
     chislink_vector_lend(radio_word);

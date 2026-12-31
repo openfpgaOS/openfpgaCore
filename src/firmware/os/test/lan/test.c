@@ -305,7 +305,7 @@ static void setup(int units, int wires, int seed)
 }
 static int all_on(void) { for (int i = 0; i < cfg.units; i++) { info_t f; if (!u[i].sock) return 0; cur = &u[i]; u[i].in_isr = 1; u[i].info(&f); u[i].in_isr = 0; if (f.members != cfg.units) return 0; } return 1; }
 static uint32_t join_ms(uint32_t max) { uint32_t t = 0; while (!all_on() && t < max) { run(20); t += 20; } return t; }
-static void report(const char *what, uint32_t ms)
+__attribute__((unused)) static void report(const char *what, uint32_t ms)
 {
     printf("%s\n", what);
     for (int i = 0; i < cfg.units; i++) {
@@ -328,6 +328,11 @@ static int arrived(double share)
 }
 
 #ifdef MAIN
+#ifdef ON_AIR
+#define main __attribute__((unused)) other_main
+#include "radio_main.h"
+#undef main
+#endif
 #include MAIN
 #elif defined ON_AIR
 #include "radio_main.h"
