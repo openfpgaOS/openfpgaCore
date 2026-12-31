@@ -7,6 +7,9 @@
 /* Bluetooth LE for the console: finds, connects and pairs devices, reads and writes their values, and keeps their
  * reports until the console asks. Commands that take a while wait for NimBLE's own task to say how it went. */
 #include "esp_log.h"
+#ifndef HOST_TEST
+#include "esp_timer.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "host/ble_gap.h"
@@ -297,6 +300,7 @@ void ble_reset(void)
  * Counts only, no names or addresses. */
 static unsigned heard, gamepads;
 static int8_t loudest, pad_loudest;
+static ble_addr_t pad_addr;
 
 static void check_heard(const struct ble_gap_event *g)
 {
@@ -312,28 +316,10 @@ static void check_heard(const struct ble_gap_event *g)
     }
     if (!is_pad) return;
     gamepads++;
+    pad_addr = g->disc.addr;
     if (g->disc.rssi > pad_loudest) pad_loudest = g->disc.rssi;
 }
 
-void ble_check(void)
-{
-    static const struct { uint16_t every, listen; } ways[] = { { 160, 48 }, { 160, 160 } };
-
-    ESP_LOGI("check", "Bluetooth: %s", start() ? "started" : "NOT STARTED");
-    for (int i = 0; up && i < 2; i++) {
-        struct ble_gap_disc_params p = { .itvl = ways[i].every, .window = ways[i].listen };
-        heard = gamepads = 0;
-        loudest = pad_loudest = -128;
-        checking = true;
-        int rc = ble_gap_disc(own_addr, BLE_HS_FOREVER, &p, gap_event, 0);
-        vTaskDelay(pdMS_TO_TICKS(10000));
-        checking = false;
-        ESP_LOGI("check", "search %u/%u: start %d, heard %u (best %d dBm), gamepads %u (best %d dBm), Wi-Fi %s", p.itvl, p.window,
-                 rc, heard, loudest, gamepads, pad_loudest, wifi_on() ? "on" : "off");
-        if (ble_gap_disc_active()) ble_gap_disc_cancel();
-    }
-    ble_reset();
-}
 #endif
 
 /* ----------------------------------------------------------------- commands */
@@ -510,3 +496,100 @@ int ble_command(cmd_t *c)
     }
     return CLP_STATUS_UNSUPPORTED;
 }
+
+#ifndef HOST_TEST
+/* The way of a game to its controller, command by command as the console gives them, with the times in the log. */
+static uint8_t check_in[32], check_out[DATA_MAX + 4];
+static uint32_t check_len;
+
+static int tell(const char *what, uint32_t opcode, const void *in, uint32_t len)
+{
+    cmd_t c = { .opcode = opcode, .in = check_in, .in_len = len, .out = check_out };
+    int64_t from = esp_timer_get_time();
+    int status;
+
+    memset(check_in, 0, sizeof(check_in));
+    memcpy(check_in, in, len);
+    status = ble_command(&c);
+    check_len = c.out_len;
+    ESP_LOGI("check", "%s: status %d, %u bytes, %u ms", what, status, (unsigned)c.out_len, (unsigned)((esp_timer_get_time() - from) / 1000));
+    return status;
+}
+
+static void count_reports(const char *what)
+{
+    unsigned n = 0, gone = 0, other = 0;
+    int64_t from = esp_timer_get_time(), last = from, gap = 0;
+    event_t e;
+
+    while (esp_timer_get_time() - from < 8000000 && !gone) {
+        cmd_t c = { .opcode = CLP_BLE_EVENT_NEXT, .in = check_in, .in_len = 4, .out = (uint8_t *)&e };
+        memcpy(check_in, &(uint32_t){ EVENT_DATA }, 4);
+        ble_command(&c);
+        if (e.type == CLP_BLE_EVENT_GATT_DATA) {
+            int64_t now = esp_timer_get_time();
+            if (n++ && now - last > gap) gap = now - last;
+            last = now;
+        } else if (e.type == CLP_BLE_EVENT_DISCONNECT) gone = 1;
+        else if (e.type) other++;
+        else vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    ESP_LOGI("check", "%s: %u reports, longest pause %u ms, %u other events%s, Wi-Fi %s, %u bytes free, largest block %u", what, n,
+             (unsigned)(gap / 1000), other, gone ? ", HUNG UP" : "", wifi_on() ? "on" : "off", (unsigned)esp_get_free_heap_size(),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+}
+
+static void check_pad(void)
+{
+    struct ble_gap_conn_desc d = { 0 };
+    uint32_t conn, from, to, chr;
+    uint8_t in[16];
+
+    memcpy(in, pad_addr.val, 6); in[6] = pad_addr.type; in[7] = 0;
+    if (tell("connect", CLP_BLE_CONNECT, in, 8)) return;
+    conn = get32(check_out);
+    if (!tell("pair", CLP_BLE_PAIR, (uint32_t[]){ conn, 0 }, 8)) {
+        int i = 0;
+        for (; i < 200 && !ble_gap_conn_find((uint16_t)(conn - 1), &d) && !d.sec_state.encrypted; i++) vTaskDelay(pdMS_TO_TICKS(50));
+        ESP_LOGI("check", "paired: encrypted %d, bonded %d, interval %u, after %d ms", d.sec_state.encrypted, d.sec_state.bonded, d.conn_itvl, i * 50);
+    }
+    if (tell("find HID", CLP_BLE_GATT_FIND_SERVICE, (uint32_t[]){ conn, 0xffff0001u, 0x1812 }, 12)) goto done;
+    from = get16(check_out); to = get16(check_out + 2);
+    if (tell("find description", CLP_BLE_GATT_FIND_CHR, (uint32_t[]){ conn, to << 16 | from, 0x2A4B }, 12)) goto done;
+    if (tell("read description", CLP_BLE_GATT_READ_LONG, (uint32_t[]){ conn, get16(check_out + 2), 512 }, 12)) goto done;
+    for (int i = 0; i < 8 && from < to; i++, from = chr + 1) {
+        if (tell("find report", CLP_BLE_GATT_FIND_CHR, (uint32_t[]){ conn, to << 16 | from, 0x2A4D }, 12)) goto done;
+        chr = get16(check_out + 2);
+        if (!(get32(check_out + 4) & BLE_GATT_CHR_PROP_NOTIFY)) continue;
+        tell("read report", CLP_BLE_GATT_READ, (uint32_t[]){ conn, chr, 32 }, 12);
+        if (tell("find switch", CLP_BLE_GATT_FIND_DESC, (uint32_t[]){ conn, to << 16 | chr, 0x2902 }, 12)) goto done;
+        tell("switch on", CLP_BLE_GATT_WRITE, (uint32_t[]){ conn, get16(check_out), 1 }, 10);
+        count_reports("reports");
+        tell("11 ms", CLP_BLE_CONN_UPDATE, (uint32_t[]){ conn, 9u << 16 | 9, 400u << 16 }, 12);
+        count_reports("reports at 11 ms");
+        break;
+    }
+done:
+    tell("disconnect", CLP_BLE_DISCONNECT, &conn, 4);
+}
+
+void ble_check(void)
+{
+    struct ble_gap_disc_params p = { .itvl = SCAN_EVERY, .window = SCAN_FOR };
+    int rc;
+
+    ESP_LOGI("check", "Bluetooth: %s", start() ? "started" : "NOT STARTED");
+    if (!up) return;
+    heard = gamepads = 0;
+    loudest = pad_loudest = -128;
+    checking = true;
+    rc = ble_gap_disc(own_addr, BLE_HS_FOREVER, &p, gap_event, 0);
+    for (int i = 0; i < 600 && !gamepads; i++) vTaskDelay(pdMS_TO_TICKS(100));
+    checking = false;
+    ESP_LOGI("check", "search: start %d, heard %u (best %d dBm), gamepads %u (%d dBm), Wi-Fi %s", rc, heard, loudest, gamepads,
+             pad_loudest, wifi_on() ? "on" : "off");
+    if (ble_gap_disc_active()) ble_gap_disc_cancel();
+    if (gamepads) check_pad();
+    ble_reset();
+}
+#endif
