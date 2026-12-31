@@ -21,6 +21,8 @@ uint32_t of_timer_get_us(void) { return now; }
 void chislink_tick(void) { }
 static int starts, there;
 int  chislink_there(void) { return owner == 1 && there; }
+static int clocked, adapters;
+int  chislink_heard(void) { return clocked; }
 static int low;
 int  cable_line_low(void) { return low; }
 void chislink_start(void) { owner = 1; starts++; }
@@ -37,7 +39,7 @@ void cable_stop(void) { if (owner == 2) { owner = 0; resets += !held; } }
 void cable_tick(void) { }
 int  cable_state(void) { return cab; }
 int  radio_possible(void) { return rad_can; }
-void radio_start(void) { check(owner == 0, "the port is free for the adapter"); owner = 3; }
+void radio_start(void) { adapters++; check(owner == 0, "the port is free for the adapter"); owner = 3; }
 void radio_stop(void) { if (owner == 3) { owner = 0; resets += !held; } }
 void radio_tick(void) { }
 int  radio_state(void) { return rad; }
@@ -150,6 +152,10 @@ static int at_boot(void)
     rad = RADIO_LOOKING; t = boot(-1); check(t > 2000 && t < 2100 && net_found(&sure) == 0 && owner == 1, "boot: an adapter that never answers");
     rad = RADIO_ALONE; t = boot(-1); check(t < 1700 && net_found(&sure) == OF_NET_WIRELESS && sure && owner == 1, "boot: a wireless adapter");
     cab = CABLE_SEEN; t = boot(-1); check(t < 1510 && net_found(&sure) == OF_NET_CABLE && sure && owner == 1, "boot: another Pocket on a cable");
+    cab = CABLE_NOTHING; clocked = 1; adapters = 0;
+    t = boot(2700); check(t == 2700 && net_found(&sure) == OF_NET_CHISLINK, "boot: a slow ChisLink"); there = 0;
+    t = boot(-1); check(t > 3100 && t < 3200 && net_found(&sure) == 0 && owner == 1 && !adapters, "boot: a clock on the port, so no clock from here");
+    clocked = 0; boot(-1); check(adapters == 1, "boot: without one the adapter is asked");
     can = 0; adapter = OF_WIFI_UNSUPPORTED; t = boot(-1); check(t == 0 && owner == 1, "boot: a core without the port waits for nothing");
     check(!ticking, "no timer for all that");
     return 0;

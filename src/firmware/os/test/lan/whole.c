@@ -25,6 +25,7 @@ int  chislink_udp_send(int s, uint32_t i, uint16_t p, const void *d, uint32_t n)
 int  chislink_udp_recv(int s, uint32_t *i, uint16_t *p, void *d, uint32_t n) { (void)s; (void)i; (void)p; (void)d; (void)n; return -1; }
 int  chislink_resolve(const char *n, uint32_t *ip) { (void)n; (void)ip; return -1; }
 int  chislink_there(void) { return 0; }
+int  chislink_heard(void) { return 0; }
 int  whole_boot, whole_found = -2, whole_sure;      /* boot first, then the choice, if there is one */
 static int booting;
 void whole_start(void) { struct of_wifi_info w; if (whole_boot) { booting = 1; whole_found = -2; net_boot(); return; } chislink_start(); net_wifi(whole_choice, &w); }

@@ -102,6 +102,7 @@ static inline void irq_restore(uint32_t was)
 
 static uint8_t running;         /* the port is ours */
 static uint8_t online;          /* the ChisLink answers */
+static uint8_t heard;           /* a word came since the start, whatever it was */
 static uint8_t hello_tries;
 static uint8_t has_net, has_ble;
 static uint32_t lost_at;
@@ -1279,6 +1280,7 @@ static void link_isr(uint32_t word)
     } else if (pushing) {
         push_word(word);
     } else {
+        heard = 1;
         link_word(word);
     }
 }
@@ -1439,6 +1441,7 @@ void chislink_start(void)
     state = IDLE;
     user = NOBODY;
     online = pushing = 0;
+    heard = 0;
     fresh = 1;
     offered = 0;
     hello_tries = 0;
@@ -1488,6 +1491,11 @@ int chislink_stop(void)
 int chislink_there(void)
 {
     return running && online;
+}
+
+int chislink_heard(void)
+{
+    return heard;
 }
 
 int chislink_wifi(int want, struct of_wifi_info *info)

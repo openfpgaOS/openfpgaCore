@@ -49,6 +49,8 @@ int chislink_pad_read(chislink_pad_t *out);
 
 /* It answers. */
 int chislink_there(void);
+/* A word came since chislink_start(), whatever it was: something makes the clock, perhaps a slow ChisLink. */
+int chislink_heard(void);
 
 /* api/of_udp.h */
 int  chislink_wifi(int want, struct of_wifi_info *out);

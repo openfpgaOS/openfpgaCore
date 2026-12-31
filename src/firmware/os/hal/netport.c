@@ -21,6 +21,7 @@ extern void of_os_timer_hold(void);     /* kernel/syscall.c */
 #define ALONE_US 8000000u       /* nobody there either: the first one may already host */
 #define SOON_US  3000000u       /* the same if the player chose the cable or the adapter */
 #define WAKE_US  1500000u       /* at boot: so long a ChisLink has to answer */
+#define SLOW_US  3000000u       /* if there is a clock on the port: the maker's firmware takes long */
 #define HEAR_US  150000u        /* then another Pocket on a cable to be heard */
 #define LOGIN_US 400000u        /* and an adapter to answer, which takes 0.1 s */
 #define AGAIN_US 15000000u      /* a ChisLink woke up: leave it the port at least so long */
@@ -32,7 +33,7 @@ static uint8_t was_on;          /* the network is there and stays, even with nob
 static uint8_t wanted;          /* an app asked for the network */
 static uint8_t choice;          /* OF_NET_CHISLINK, _CABLE or _WIRELESS: nothing else is looked for */
 static uint8_t found, unsure;   /* what was on the port */
-static uint8_t look_step, look_low;
+static uint8_t look_step, look_low, look_clock;
 static uint32_t looked_at, since, turn_at, turn_us, wait_us = LOOK_US;
 
 static void carrier_tick(void)
@@ -193,7 +194,8 @@ int net_boot_look(void)
             return boot_done(OF_NET_CHISLINK, 0);
         if (chislink_wifi(0, 0) == OF_WIFI_UNSUPPORTED)
             return 1;
-        if (now - since < WAKE_US)
+        look_clock = (uint8_t)chislink_heard();
+        if (now - since < (look_clock ? SLOW_US : WAKE_US))
             return 0;
         if (!cable_possible())
             return boot_done(0, 0);
@@ -212,6 +214,8 @@ int net_boot_look(void)
             return boot_done(s == CABLE_FOREIGN ? 0 : OF_NET_CABLE, 0);
         if (now - since < HEAR_US)
             return 0;
+        if (look_clock)                 /* two must not make the clock at once */
+            return boot_done(look_low ? OF_NET_CABLE : 0, look_low);
         cable_stop();
         radio_start();
         look_step = RADIO;

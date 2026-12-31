@@ -272,12 +272,12 @@ int main(void)
 
     scene("nothing plugged in");
     cfg.empty = 1; chislink_start(); run(20000000);
-    CHECK(words <= 21 && words >= 15 && irqs == 0 && !held);
+    CHECK(words <= 21 && words >= 15 && irqs == 0 && !held && !chislink_heard());
     CHECK(!chislink_pad_read(&p) && chislink_wifi(1, &w) == OF_WIFI_NO_ADAPTER && chislink_udp_open(0) == -1);
     cfg.empty = 0; CHECK(wait_pad(5000000));                     /* plugged in later */
 
     scene("it was just switched on and leaves long pauses");
-    cfg.slow = 1; commands = 0; chislink_start(); CHECK(wait_pad(10000000)); chislink_wifi(0, &w); CHECK(w.losses == 0);
+    cfg.slow = 1; commands = 0; chislink_start(); CHECK(!chislink_heard()); CHECK(wait_pad(10000000)); CHECK(chislink_heard()); chislink_wifi(0, &w); CHECK(w.losses == 0);
 
     scene("a new controller");
     chislink_start(); CHECK(wait_pad(5000000)); CHECK(connects == 1);
