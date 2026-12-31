@@ -39,6 +39,7 @@ static uintptr_t mmap_bottom;
 static int g_slotwarns;
 #define of_term_printf(...) do { g_slotwarns++; printf("  [kernel] " __VA_ARGS__); } while (0)
 
+#include "host_stubs.h"
 #include "extracted.inc" /* real MMAP_SLOTS / sys_mmap2 / sys_munmap */
 
 /* ---- helpers ---------------------------------------------------------- */
@@ -49,6 +50,9 @@ static void arena_reset(void)
     mmap_slots_used = 0;
     mmap_slots_hi = 0;
     mmap_zone_reset();
+    mmap_loan_reset();
+    mmap_purge_reset();
+    mmap_stats_reset();
     brk_base = current_brk = ARENA_BASE + 0x2A4750u; /* past .text/.data/.bss */
     mmap_bottom = ARENA_BASE + ARENA_SIZE;
 }

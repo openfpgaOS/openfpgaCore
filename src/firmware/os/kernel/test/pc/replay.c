@@ -35,6 +35,7 @@ static uintptr_t mmap_bottom;
 static int g_quiet = 1;
 #define of_term_printf(...) do { if (!g_quiet) printf("  [kernel] " __VA_ARGS__); } while (0)
 
+#include "host_stubs.h"
 #include "extracted.inc"
 
 #define MAXLIVE 16384
@@ -89,16 +90,21 @@ int main(int argc, char **argv)
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
         perror("mmap arena"); return 2;
     }
+    /* REPLAY_LOAN=1: let the file cache lend what the OS lets it lend
+     * (all but 512 KB of its 4 MB).  The arena mapping covers the cache. */
+    if (getenv("REPLAY_LOAN"))
+        host_loan_limit = HOST_LOAN_SIZE - 512u * 1024u;
     char line[512];
     long nm = 0, nu = 0, fails = 0, traced_fails = 0;
-    unsigned long peak = 0, cur = 0;
+    unsigned long peak = 0, cur = 0, loan_calls = 0, loan_kb = 0, nlev = 0, nlent = 0;
     while (fgets(line, sizeof line, f)) {
         char *p = strchr(line, '~');
-        if (!p) continue;
+        if (!p) { if (host_loan_limit && !strncmp(line, "# level", 7)) { nlev++; if (host_loan_bytes) nlent++; if (getenv("REPLAY_LEVELS")) printf("%5lu KB lent at %s", (unsigned long)host_loan_bytes / 1024, line); } continue; }
         unsigned a, b, c, d;
         if (sscanf(p, "~T %x %x", &a, &b) == 2) {
             memset(mmap_slots, 0, sizeof mmap_slots);
             mmap_slots_used = 0; mmap_slots_hi = 0; mmap_zone_reset();
+            mmap_loan_reset(); mmap_purge_reset(); mmap_stats_reset();
             mmap_bottom = a; brk_base = current_brk = b; nlive = 0; cur = 0;
 #ifdef REPLAY_RESET
             REPLAY_RESET();
@@ -125,6 +131,7 @@ int main(int argc, char **argv)
             if ((int)b < 0 && (int)b > -4096) continue;  /* traced OS failed, app saw NULL */
             if (nlive < MAXLIVE) { live[nlive].key = b; live[nlive].got = (uintptr_t)r; live[nlive].len = a; nlive++; }
             cur += a; if (cur > peak) peak = cur;
+            if (host_loan_limit && mmap_in_loan((uintptr_t)r)) { loan_calls++; loan_kb += a / 1024; }
         } else if (sscanf(p, "~U %x", &a) == 1) {
             nu++;
             for (int i = nlive - 1; i >= 0; i--)
@@ -138,6 +145,11 @@ int main(int argc, char **argv)
     }
     printf("%ld mmap, %ld munmap, peak live %lu KB, failures here %ld (traced OS: %ld)\n",
            nm, nu, peak / 1024, fails, traced_fails);
+    if (host_loan_limit)
+        printf("borrowed from the file cache: peak %lu KB, now %lu KB, %lu requests (%lu KB) served from it\n",
+               (unsigned long)mmap_loan_peak / 1024, (unsigned long)host_loan_bytes / 1024, loan_calls, loan_kb);
+    if (host_loan_limit)
+        printf("level changes that begin with memory lent: %lu of %lu\n", nlent, nlev);
     if (verbose) arena_map();
     return fails ? 1 : 0;
 }

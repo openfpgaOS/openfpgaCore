@@ -74,6 +74,7 @@ extern "C" {
 #include "of_mixer.h"
 #include "of_codec.h"
 #include "of_lzw.h"
+#include "of_mem.h"
 #include "of_fastram.h"
 #include "of_midi.h"
 #include "of_caps.h"

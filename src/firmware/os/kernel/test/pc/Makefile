@@ -21,7 +21,7 @@
 # This directory is self-contained; the firmware Makefile globs nothing here.
 
 SYSCALL_C := ../../syscall.c
-CFLAGS    := -O1 -g -Wall -Wextra -Wno-unused-parameter
+CFLAGS    := -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-function
 
 .PHONY: run clean biquad
 run: test_mmap
@@ -36,6 +36,37 @@ test_mmap: test_mmap.c extracted.inc
 replay: replay.c extracted.inc
 	$(CC) $(CFLAGS) -o $@ replay.c
 
+# What the OS does when an app runs out of memory: the loan from the file
+# cache, the cache with part of its storage lent, discardable blocks, memory
+# info (test_mem.c).  `make mem` runs it on the working tree; `make mem-base`
+# runs the scenarios that exist for both on the allocator of a released OS
+# (BASE_REV, taken from git with that revision's own extract.sh), for the
+# before/after numbers.
+BASE_REV ?= a110bd9
+KDIR_GIT := src/firmware/os/kernel
+
+.PHONY: mem mem-base
+extracted_cache.inc: $(SYSCALL_C) extract_cache.sh
+	./extract_cache.sh $(SYSCALL_C) $@
+
+test_mem: test_mem.c extracted.inc extracted_cache.inc
+	$(CC) $(CFLAGS) -O2 -o $@ test_mem.c
+
+mem: test_mem
+	./test_mem
+
+extracted_base.inc:
+	git show $(BASE_REV):$(KDIR_GIT)/syscall.c > base_syscall.c
+	git show $(BASE_REV):$(KDIR_GIT)/test/pc/extract.sh > base_extract.sh
+	bash base_extract.sh base_syscall.c $@
+	rm -f base_syscall.c base_extract.sh
+
+test_mem_base: test_mem.c extracted_base.inc
+	$(CC) $(CFLAGS) -O2 -DBASELINE='"$(BASE_REV)"' -o $@ test_mem.c
+
+mem-base: test_mem_base
+	./test_mem_base
+
 # The boot-time sample filter against its 64-bit reference.
 biquad.inc: ../../bank_preload.c
 	awk '/^#define BQ_/ { print } /^__attribute__\(\(noinline, aligned/ { emit = 1 } emit { print } emit && /^}/ { emit = 0; done = 1 } END { if (!done) exit 1 }' $< > $@
@@ -45,4 +76,5 @@ biquad: test_biquad.c biquad.inc
 	./test_biquad
 
 clean:
-	rm -f test_mmap replay test_biquad biquad.inc extracted.inc extracted.inc.part1 extracted.inc.part2
+	rm -f test_mmap replay test_biquad biquad.inc extracted.inc extracted.inc.part1 extracted.inc.part2 \
+	      test_mem test_mem_base extracted_cache.inc extracted_base.inc base_syscall.c base_extract.sh

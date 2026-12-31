@@ -85,10 +85,153 @@ static void mmap_slot_clear(mmap_slot_t *s) {
     mmap_slots_used--;
 }
 
+/* -----------------------------------------------------------------
+ * Loan zone: memory borrowed from the OS file read cache.
+ *
+ * The file cache holds 4 MB of SDRAM that only makes file reads faster.
+ * When a request finds no room in the arena, the app gets the low end of
+ * that storage instead of ENOMEM:
+ *
+ *   arena | app stack | audio | LOAN ZONE ->   file cache   | OS stack
+ *
+ * Regions are carved upward from the cache base, the cache gives up the
+ * blocks they cover (io_cache_set_loan) and keeps a minimum for itself
+ * (io_cache_loan_limit).  A region freed at the upper edge goes back to the
+ * cache at once, so the cache is small only as long as the app is short.
+ * Free regions inside the loan are used again before more is borrowed, but
+ * only as a last resort like the loan itself: memory of the arena comes
+ * first, so the loan stays as small as the app allows.
+ *
+ * The loan is not adjacent to the arena and is never merged with it, so a
+ * block larger than the loan can never lie in it.  For those the loan helps
+ * the other way round: an app that has freed a huge block (a level) will ask
+ * for one again, and until then the gap must stay that large.  Once a small
+ * request would make the gap smaller than that, it is served from the loan
+ * instead and the gap is kept for the next level (mmap_huge_freed).  An app
+ * that takes one huge block for good at its start, as Doom does for its zone,
+ * never frees one and keeps the file cache whole.
+ * ----------------------------------------------------------------- */
+static uintptr_t mmap_loan_top;     /* first byte above the loan; 0 = none */
+static uintptr_t mmap_huge_freed;   /* largest huge region the app has freed */
+static uintptr_t mmap_huge_water;   /* lowest mmap_bottom ever; 0 = none yet */
+
+static int mmap_in_loan(uintptr_t base) {
+    return base >= io_cache_loan_base();
+}
+
+static void mmap_loan_sync(void) {
+    if (mmap_loan_top == io_cache_loan_base())
+        mmap_loan_top = 0;
+    io_cache_set_loan(mmap_loan_top ? mmap_loan_top - io_cache_loan_base() : 0);
+}
+
+static void mmap_loan_reset(void) {
+    mmap_loan_top = 0;
+    mmap_huge_freed = 0;
+    mmap_huge_water = 0;
+    io_cache_set_loan(0);
+}
+
+/* -----------------------------------------------------------------
+ * Numbers for the app and for the report of a refused request
+ * (OF_MEMORY_FID_INFO, api/of_mem.h).
+ * ----------------------------------------------------------------- */
+static uintptr_t mmap_live_bytes;       /* in regions the app holds now      */
+static uintptr_t mmap_peak_bytes;       /* highest value of the above        */
+static uintptr_t mmap_loan_peak;        /* most ever borrowed from the cache */
+static uint32_t  mmap_fail_count;       /* requests refused                  */
+static uintptr_t mmap_fail_last;        /* size of the last one              */
+static uint32_t  mmap_purge_count;      /* discardable blocks discarded      */
+
+static void mmap_stats_reset(void) {
+    mmap_live_bytes = 0;
+    mmap_peak_bytes = 0;
+    mmap_loan_peak  = 0;
+    mmap_fail_count = 0;
+    mmap_fail_last  = 0;
+    mmap_purge_count = 0;
+}
+
+/* -----------------------------------------------------------------
+ * Discardable blocks (api/of_mem.h, of_mem_cache_*).
+ *
+ * The OS cannot know which of an app's data is no longer needed.  With these
+ * calls the app says so: a block it could load again (a sound, a model, a
+ * texture of an earlier level) is allocated as discardable and unpinned
+ * while it is not in use.  Before a request is refused, unpinned blocks are
+ * given up, the one unpinned longest ago first, and the app's handle is set
+ * to NULL so that it knows.  A pinned block is never touched.
+ *
+ * Blocks only disappear inside the app's own memory requests, never
+ * asynchronously.
+ * ----------------------------------------------------------------- */
+#define MMAP_PURGE_MAX 512
+
+typedef struct {
+    uintptr_t  base;        /* 0 = entry unused */
+    void     **owner;       /* the app's handle; *owner == base while alive */
+    uint32_t   stamp;       /* order of unpinning */
+    uint8_t    pinned;
+} mmap_purge_t;
+
+static mmap_purge_t mmap_purge[MMAP_PURGE_MAX];
+static int          mmap_purge_hi;      /* entries at and above are unused */
+static uint32_t     mmap_purge_clock;
+
+static void mmap_purge_reset(void) {
+    memset(mmap_purge, 0, sizeof(mmap_purge));
+    mmap_purge_hi = 0;
+    mmap_purge_clock = 0;
+}
+
+static uintptr_t mmap_region_len(uintptr_t base) {
+    for (int i = 0; i < mmap_slots_hi; i++)
+        if (mmap_slots[i].base == base && !mmap_slots[i].free)
+            return mmap_slots[i].len;
+    return 0;
+}
+
+/* Bytes that discarding every unpinned block would free. */
+static uintptr_t mmap_purgeable_bytes(void) {
+    uintptr_t sum = 0;
+    for (int i = 0; i < mmap_purge_hi; i++)
+        if (mmap_purge[i].base && !mmap_purge[i].pinned)
+            sum += mmap_region_len(mmap_purge[i].base);
+    return sum;
+}
+
+static long
+sys_munmap(long addr, long length);
+
+/* Discard the block that was unpinned longest ago.  Returns 0 when there is
+ * none left. */
+static int mmap_purge_oldest(void) {
+    int best = -1;
+    for (int i = 0; i < mmap_purge_hi; i++) {
+        mmap_purge_t *e = &mmap_purge[i];
+        if (!e->base || e->pinned)
+            continue;
+        if (best < 0 || (int32_t)(e->stamp - mmap_purge[best].stamp) < 0)
+            best = i;
+    }
+    if (best < 0)
+        return 0;
+    mmap_purge_t *e = &mmap_purge[best];
+    *e->owner = 0;
+    sys_munmap((long)e->base, 0);
+    e->base = 0;
+    e->owner = 0;
+    while (mmap_purge_hi > 0 && !mmap_purge[mmap_purge_hi - 1].base)
+        mmap_purge_hi--;
+    mmap_purge_count++;
+    return 1;
+}
+
 /* Give free regions at the inner edge of either zone back to the gap.
  * Iterates to a fixed point: returning one can expose the next. */
 static void mmap_coalesce_bottom(void) {
     int changed;
+    int loan_changed = 0;
     do {
         changed = 0;
         for (int i = 0; i < mmap_slots_hi; i++) {
@@ -103,11 +246,18 @@ static void mmap_coalesce_bottom(void) {
                 mmap_low_top = s->base;
                 mmap_slot_clear(s);
                 changed = 1;
+            } else if (mmap_loan_top && s->base + s->len == mmap_loan_top) {
+                mmap_loan_top = s->base;    /* back to the file cache */
+                mmap_slot_clear(s);
+                changed = 1;
+                loan_changed = 1;
             }
         }
     } while (changed);
     if (mmap_low_top && mmap_low_top == mmap_low_base)
         mmap_zone_reset();          /* low zone empty: the break is free again */
+    if (loan_changed)
+        mmap_loan_sync();
     mmap_trim_hi();
 }
 
@@ -126,7 +276,8 @@ static void mmap_merge_free(void) {
                 mmap_slot_t *t = &mmap_slots[j];
                 if (i == j || !t->base || !t->free)
                     continue;
-                if (s->base + s->len == t->base) {
+                if (s->base + s->len == t->base &&
+                    mmap_in_loan(s->base) == mmap_in_loan(t->base)) {
                     s->len += t->len;
                     mmap_slot_clear(t);
                     changed = 1;
@@ -138,7 +289,7 @@ static void mmap_merge_free(void) {
 }
 
 /* Best fit over the free regions of one zone (zone 1 = high, 0 = low,
- * -1 = either), splitting the remainder back into the table when it is
+ * 2 = loan, -1 = any of the three), splitting the remainder back into the table when it is
  * worth tracking.  A split only ever hands out a region the app had already
  * munmapped in full, and the caller zeroes what it hands over.
  *
@@ -151,7 +302,9 @@ static int mmap_find_reusable(uintptr_t want_len, int zone) {
         mmap_slot_t *s = &mmap_slots[i];
         if (!s->base || !s->free || s->len < want_len)
             continue;
-        if (zone >= 0 && (s->base >= mmap_bottom) != (zone != 0))
+        int in_loan = mmap_in_loan(s->base);
+        if (zone == 2 ? !in_loan
+                      : zone >= 0 && (in_loan || (s->base >= mmap_bottom) != (zone != 0)))
             continue;
         if (best < 0 || s->len < mmap_slots[best].len)
             best = i;
@@ -228,12 +381,116 @@ static uintptr_t mmap_carve(uintptr_t len, int high) {
     mmap_slots_used++;
     if (high) {
         mmap_bottom = base;
+        if (!mmap_huge_water || base < mmap_huge_water)
+            mmap_huge_water = base;
     } else {
         if (!mmap_low_top)
             mmap_low_base = base;
         mmap_low_top = base + len;
     }
     return base;
+}
+
+/* Carve a new region at the upper edge of the loan zone, taking the memory
+ * from the file cache.  Returns its base, or 0 when the cache has no more to
+ * lend or the slot table is full. */
+static uintptr_t mmap_carve_loan(uintptr_t len) {
+    uintptr_t base = mmap_loan_top ? mmap_loan_top : io_cache_loan_base();
+    uintptr_t lent = base - io_cache_loan_base();
+
+    if (lent > io_cache_loan_limit() || len > io_cache_loan_limit() - lent)
+        return 0;
+    int slot = mmap_alloc_slot();
+    if (slot < 0)
+        return 0;
+    mmap_slots[slot].base = base;
+    mmap_slots[slot].len  = len;
+    mmap_slots[slot].free = 0;
+    mmap_slots_used++;
+    mmap_loan_top = base + len;
+    mmap_loan_sync();
+    if (mmap_loan_top - io_cache_loan_base() > mmap_loan_peak)
+        mmap_loan_peak = mmap_loan_top - io_cache_loan_base();
+    return base;
+}
+
+/* Would carving `len` from the low end of the gap take room the huge blocks
+ * have used before?  mmap_huge_water is the lowest address the high zone has
+ * ever reached, that is the footprint of
+ * its largest set of huge blocks held at once (a level and its map file).
+ * Small requests that would cross it are served from the loan first.  This
+ * keeps exactly the room the app has shown to need, no more: an app whose
+ * small blocks fit below the mark never borrows. */
+static int mmap_gap_is_reserved(uintptr_t len) {
+    if (!mmap_huge_freed || !mmap_huge_water)
+        return 0;
+    uintptr_t brk_pg = (current_brk + 4095u) & ~(uintptr_t)4095u;
+    uintptr_t lo = mmap_low_top ? mmap_low_top : brk_pg;
+    return lo + len > mmap_huge_water;
+}
+
+/* Find room for a region.  *len is the page-aligned request and becomes the
+ * length actually handed out, which is larger when a freed region was taken
+ * whole.  Returns the base, or 0.
+ *
+ * 1. a freed region of the request's own zone, 2. new space at that zone's
+ * edge -- but borrowed memory first for a small request that would use up the
+ * room of the next huge block, 3. after a full merge, anything that fits
+ * anywhere (this mixes the zones; it is better than refusing the request),
+ * 4. memory borrowed from the file cache. */
+static uintptr_t mmap_place(uintptr_t *len, int high) {
+    uintptr_t base = 0;
+    int reuse;
+
+    mmap_coalesce_bottom();
+    reuse = mmap_find_reusable(*len, high);
+    if (reuse < 0 && !high && mmap_gap_is_reserved(*len)) {
+        reuse = mmap_find_reusable(*len, 2);
+        if (reuse < 0)
+            base = mmap_carve_loan(*len);
+    }
+    if (reuse < 0 && !base)
+        base = mmap_carve(*len, high);
+    if (reuse < 0 && !base) {
+        mmap_merge_free();
+        mmap_coalesce_bottom();
+        reuse = mmap_find_reusable(*len, -1);
+        if (reuse < 0)
+            base = mmap_carve(*len, high);
+        if (reuse < 0 && !base)
+            base = mmap_carve_loan(*len);
+    }
+    if (reuse >= 0) {
+        mmap_slots[reuse].free = 0;
+        base = mmap_slots[reuse].base;
+        *len = mmap_slots[reuse].len;
+    }
+    return base;
+}
+
+/* What is free, in one pass: the gap, the freed regions, and the largest
+ * single piece a request could get without borrowing. */
+static void mmap_free_census(uintptr_t *gap_out, uintptr_t *sum_out,
+                             uintptr_t *max_out) {
+    uintptr_t brk_pg = (current_brk + 4095u) & ~(uintptr_t)4095u;
+    uintptr_t lo = mmap_low_top ? mmap_low_top : brk_pg;
+    uintptr_t gap = mmap_bottom > lo ? mmap_bottom - lo : 0;
+    uintptr_t sum = 0, max = 0;
+    for (int i = 0; i < mmap_slots_hi; i++) {
+        if (mmap_slots[i].base && mmap_slots[i].free) {
+            sum += mmap_slots[i].len;
+            if (mmap_slots[i].len > max)
+                max = mmap_slots[i].len;
+        }
+    }
+    *gap_out = gap;
+    *sum_out = sum;
+    *max_out = max;
+}
+
+static uintptr_t mmap_loan_avail(void) {
+    uintptr_t lent = mmap_loan_top ? mmap_loan_top - io_cache_loan_base() : 0;
+    return lent < io_cache_loan_limit() ? io_cache_loan_limit() - lent : 0;
 }
 
 static long sys_mmap2(long addr, long length, long prot,
@@ -250,58 +507,58 @@ static long sys_mmap2(long addr, long length, long prot,
         return -ENOMEM;
 
     int high = len_aligned >= MMAP_HUGE;
-    uintptr_t base = 0;
-    int reuse;
+    uintptr_t want = len_aligned;
+    uintptr_t base = mmap_place(&len_aligned, high);
 
-    mmap_coalesce_bottom();
-
-    /* 1. a freed region of the request's own zone, 2. new space at that
-     * zone's edge, 3. after a full merge, anything that fits anywhere.
-     * Step 3 mixes the zones; it is better than refusing the request. */
-    reuse = mmap_find_reusable(len_aligned, high);
-    if (reuse < 0)
-        base = mmap_carve(len_aligned, high);
-    if (reuse < 0 && !base) {
-        mmap_merge_free();
-        mmap_coalesce_bottom();
-        reuse = mmap_find_reusable(len_aligned, -1);
-        if (reuse < 0)
-            base = mmap_carve(len_aligned, high);
-    }
-    if (reuse >= 0) {
-        mmap_slots[reuse].free = 0;
-        base = mmap_slots[reuse].base;
-        len_aligned = mmap_slots[reuse].len;
+    if (!base) {
+        /* Last step: give up blocks the app marked as discardable, oldest
+         * first, until the request fits.  Not when even all of them would not
+         * be enough: Half-Life asks for more than exists on purpose at its
+         * start, to find out how much it can have, and must not lose its
+         * caches to that. */
+        uintptr_t gap, free_sum, free_max;
+        mmap_free_census(&gap, &free_sum, &free_max);
+        if (gap + free_sum + mmap_loan_avail() + mmap_purgeable_bytes() >= want) {
+            while (!base && mmap_purge_oldest()) {
+                len_aligned = want;
+                base = mmap_place(&len_aligned, high);
+            }
+        }
     }
     if (!base) {
         /* Say why when the memory is there but not in one piece: that ends
          * most apps, and "out of memory" with megabytes free is otherwise a
          * riddle.  A request larger than everything that is free is plain
-         * exhaustion and stays silent: Half-Life asks for more than exists
-         * on purpose at its start, to find out how much it can have. */
-        uintptr_t free_sum = 0, free_max = 0;
-        uintptr_t lo = mmap_low_top ? mmap_low_top : current_brk;
-        uintptr_t gap = mmap_bottom > lo ? mmap_bottom - lo : 0;
-        for (int i = 0; i < mmap_slots_hi; i++) {
-            if (mmap_slots[i].base && mmap_slots[i].free) {
-                free_sum += mmap_slots[i].len;
-                if (mmap_slots[i].len > free_max)
-                    free_max = mmap_slots[i].len;
-            }
-        }
+         * exhaustion and stays silent (see Half-Life above); it is counted,
+         * and OF_MEMORY_FID_INFO gives the numbers to an app that asks. */
+        uintptr_t gap, free_sum, free_max;
+        mmap_free_census(&gap, &free_sum, &free_max);
+        mmap_fail_count++;
+        mmap_fail_last = want;
         static uintptr_t last_refused;
-        if (last_refused != len_aligned && gap + free_sum >= len_aligned) {
-            last_refused = len_aligned;
+        if (last_refused != want && gap + free_sum + mmap_loan_avail() >= want) {
+            last_refused = want;
             of_term_printf("[mmap] no room for %u KB: gap %u KB, %u KB in "
                            "freed regions (largest %u KB), %d of %d slots\n",
-                           (unsigned)(len_aligned / 1024u),
+                           (unsigned)(want / 1024u),
                            (unsigned)(gap / 1024u),
                            (unsigned)(free_sum / 1024u),
                            (unsigned)(free_max / 1024u),
                            mmap_slots_used, MMAP_SLOTS);
+            of_term_printf("[mmap] app holds %u KB (peak %u KB), file cache "
+                           "lends %u KB more, %u KB lent\n",
+                           (unsigned)(mmap_live_bytes / 1024u),
+                           (unsigned)(mmap_peak_bytes / 1024u),
+                           (unsigned)(mmap_loan_avail() / 1024u),
+                           (unsigned)((mmap_loan_top ? mmap_loan_top - io_cache_loan_base()
+                                                     : 0) / 1024u));
         }
         return -ENOMEM;
     }
+
+    mmap_live_bytes += len_aligned;
+    if (mmap_live_bytes > mmap_peak_bytes)
+        mmap_peak_bytes = mmap_live_bytes;
 
     /* Linux hands out zeroed pages; SDRAM holds whatever was there. */
     memset((void *)base, 0, len_aligned);
@@ -320,11 +577,17 @@ static long sys_munmap(long addr, long length) {
             continue;
 
         s->free = 1;
+        mmap_live_bytes -= s->len;
+        if (s->len >= MMAP_HUGE && !mmap_in_loan(s->base) && s->len > mmap_huge_freed)
+            mmap_huge_freed = s->len;   /* the app will ask for one again */
         /* Merge with the free neighbour on either side, so that the table
-         * never holds two adjacent free regions. */
+         * never holds two adjacent free regions.  The arena and the loan zone
+         * stay apart even if they should ever touch. */
         for (int j = 0; j < mmap_slots_hi; j++) {
             mmap_slot_t *t = &mmap_slots[j];
             if (j == i || !t->base || !t->free)
+                continue;
+            if (mmap_in_loan(s->base) != mmap_in_loan(t->base))
                 continue;
             if (s->base + s->len == t->base) {          /* t right above */
                 s->len += t->len;
@@ -379,7 +642,7 @@ static long sys_mremap(long old_addr, long old_len, long new_len, long flags) {
             t->free = 0;
             mmap_slots_used++;
             s->len = want;
-            sys_munmap((long)t->base, (long)t->len);
+            sys_munmap((long)t->base, (long)t->len);   /* takes it off mmap_live_bytes */
         }
         return (long)base;
     }
@@ -391,11 +654,16 @@ static long sys_mremap(long old_addr, long old_len, long new_len, long flags) {
         mmap_low_top += more;
         memset((void *)end, 0, more);
         s->len = want;
+        mmap_live_bytes += more;
+        if (mmap_live_bytes > mmap_peak_bytes)
+            mmap_peak_bytes = mmap_live_bytes;
         return (long)base;
     }
     for (int i = 0; i < mmap_slots_hi; i++) {
         mmap_slot_t *t = &mmap_slots[i];
         if (!t->base || !t->free || t->base != end || t->len < more)
+            continue;
+        if (mmap_in_loan(t->base) != mmap_in_loan(base))
             continue;
         if (t->len - more >= MMAP_MIN_SPLIT) {
             t->base += more;
@@ -407,6 +675,9 @@ static long sys_mremap(long old_addr, long old_len, long new_len, long flags) {
         }
         memset((void *)end, 0, more);
         s->len += more;
+        mmap_live_bytes += more;
+        if (mmap_live_bytes > mmap_peak_bytes)
+            mmap_peak_bytes = mmap_live_bytes;
         return (long)base;
     }
 
@@ -423,3 +694,122 @@ static long sys_mremap(long old_addr, long old_len, long new_len, long flags) {
     sys_munmap((long)base, (long)old);
     return moved;
 }
+
+/* BEGIN app memory API (lifted into the host harness by test/pc/extract.sh) */
+
+/* OF_MEMORY_FID_INFO: the state of the app's memory.  `size` is the caller's
+ * sizeof(struct of_mem_info); only that much is written, so the struct can
+ * grow at its end. */
+static long sys_mem_info(struct of_mem_info *out, uint32_t size) {
+    struct of_mem_info mi;
+    uintptr_t gap, free_sum, free_max;
+    uintptr_t top = mmap_bottom;
+
+    if (!out || size < 8u)
+        return OF_ERR_INVALID_PARAM;
+    mmap_free_census(&gap, &free_sum, &free_max);
+    for (int i = 0; i < mmap_slots_hi; i++) {
+        const mmap_slot_t *t = &mmap_slots[i];
+        if (t->base && !mmap_in_loan(t->base) && t->base + t->len > top)
+            top = t->base + t->len;
+    }
+    memset(&mi, 0, sizeof(mi));
+    mi.size           = (uint32_t)(size < sizeof(mi) ? size : sizeof(mi));
+    mi.heap_base      = (uint32_t)brk_base;
+    mi.heap_top       = (uint32_t)top;
+    mi.brk            = (uint32_t)current_brk;
+    mi.mapped_bytes   = (uint32_t)mmap_live_bytes;
+    mi.mapped_peak    = (uint32_t)mmap_peak_bytes;
+    mi.free_bytes     = (uint32_t)(gap + free_sum);
+    mi.free_largest   = (uint32_t)(gap > free_max ? gap : free_max);
+    mi.loan_bytes     = (uint32_t)(mmap_loan_top ? mmap_loan_top - io_cache_loan_base() : 0);
+    mi.loan_avail     = (uint32_t)mmap_loan_avail();
+    mi.loan_peak      = (uint32_t)mmap_loan_peak;
+    mi.discardable_bytes = (uint32_t)mmap_purgeable_bytes();
+    mi.discard_count  = mmap_purge_count;
+    mi.fail_count     = mmap_fail_count;
+    mi.fail_last      = (uint32_t)mmap_fail_last;
+    mi.regions_used   = (uint32_t)mmap_slots_used;
+    mi.regions_max    = MMAP_SLOTS;
+    memcpy(out, &mi, mi.size);
+    return 0;
+}
+
+/* The app's handle must be a word in SDRAM: the OS writes to it. */
+static int mem_cache_owner_ok(void **owner) {
+    uintptr_t a = (uintptr_t)owner;
+    return a >= 0x10000000u && a <= 0x14000000u - sizeof(void *) && !(a & 3u);
+}
+
+static mmap_purge_t *mem_cache_find(void **owner) {
+    if (!mem_cache_owner_ok(owner) || !*owner)
+        return 0;
+    for (int i = 0; i < mmap_purge_hi; i++)
+        if (mmap_purge[i].base && mmap_purge[i].owner == owner &&
+            mmap_purge[i].base == (uintptr_t)*owner)
+            return &mmap_purge[i];
+    return 0;
+}
+
+static long sys_mem_cache_free(void **owner) {
+    mmap_purge_t *e = mem_cache_find(owner);
+    if (!e)
+        return 0;                   /* discarded already, or never allocated */
+    sys_munmap((long)e->base, 0);
+    e->base = 0;
+    e->owner = 0;
+    *owner = 0;
+    while (mmap_purge_hi > 0 && !mmap_purge[mmap_purge_hi - 1].base)
+        mmap_purge_hi--;
+    return 0;
+}
+
+/* Allocate a discardable block, pinned, and store its address in *owner.
+ * Returns the address, or 0 when there is no memory or no free entry. */
+static long sys_mem_cache_alloc(void **owner, uint32_t size) {
+    if (!mem_cache_owner_ok(owner) || !size)
+        return OF_ERR_INVALID_PARAM;
+    sys_mem_cache_free(owner);      /* a handle holds one block */
+    *owner = 0;
+
+    int idx = -1;
+    for (int i = 0; i < mmap_purge_hi; i++)
+        if (!mmap_purge[i].base) { idx = i; break; }
+    if (idx < 0 && mmap_purge_hi < MMAP_PURGE_MAX)
+        idx = mmap_purge_hi;
+    if (idx < 0)
+        return 0;
+
+    long r = sys_mmap2(0, (long)size, 0, 0, -1, 0);
+    if (r <= 0)
+        return 0;
+    /* sys_mmap2 may have discarded other blocks and shrunk the table. */
+    if (idx >= mmap_purge_hi)
+        mmap_purge_hi = idx + 1;
+    mmap_purge[idx].base   = (uintptr_t)r;
+    mmap_purge[idx].owner  = owner;
+    mmap_purge[idx].stamp  = 0;
+    mmap_purge[idx].pinned = 1;
+    *owner = (void *)(uintptr_t)r;
+    return r;
+}
+
+/* Returns the block's address and pins it, or 0 when it was discarded. */
+static long sys_mem_cache_pin(void **owner) {
+    mmap_purge_t *e = mem_cache_find(owner);
+    if (!e)
+        return 0;
+    e->pinned = 1;
+    return (long)e->base;
+}
+
+static long sys_mem_cache_unpin(void **owner) {
+    mmap_purge_t *e = mem_cache_find(owner);
+    if (!e)
+        return 0;
+    e->pinned = 0;
+    e->stamp  = ++mmap_purge_clock;
+    return 0;
+}
+
+/* END app memory API */
