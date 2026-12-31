@@ -58,7 +58,7 @@ static inline void irq_restore(uint32_t was)
 #define WORD_SLOW_US  12000000  /* the ChisLink connects, asks a name server, ... */
 #define WORD_JOIN_US  30000000  /* it may not listen while it joins the Wi-Fi */
 #define HOLD_US       45000000  /* the controller waits outside for that, at most this long */
-#define FIRST_US      12000000  /* the Wi-Fi goes first, the controller waits at most this long */
+#define FIRST_US      30000000  /* the Wi-Fi goes first, the controller waits at most this long */
 #define STALL_US      8000      /* interrupts off for so long in a payload: it is not trusted */
 #define RETRY_US      1000000   /* between two calls into nothing */
 #define EMPTY_GAP_US  4000      /* after "no packet there", look again no sooner */

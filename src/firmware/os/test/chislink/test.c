@@ -329,7 +329,7 @@ int main(void)
     chislink_start(); CHECK(wait_pad(5000000) && connects == 1);
     cfg.old_news = 1; run(200000); report[13] = 1; run(100000); CHECK(chislink_pad_read(&p) && (p.buttons & OF_BTN_A) && connects == 1);
     scene("no Wi-Fi while a controller is there"); cfg.shy = 2;
-    chislink_start(); CHECK(wait_pad(15000000)); cfg.shy = 1; run(20000000); CHECK(connects == 1);
+    chislink_start(); CHECK(wait_pad(35000000)); cfg.shy = 1; run(20000000); CHECK(connects == 1);
     { uint32_t t0 = now; while (chislink_wifi(1, &w) != OF_WIFI_ON && now - t0 < 60000000) run(5000);
       CHECK(w.state == OF_WIFI_ON); printf("  Wi-Fi on after %u ms", (now - t0) / 1000);
       CHECK(wait_pad(5000000)); printf(", controller back after %u ms\n", (now - t0) / 1000); CHECK(connects == 2 && now - t0 < 12000000); }
@@ -337,7 +337,7 @@ int main(void)
     traffic(s, 5000000, 60, &n, &back, &worst, &pw, 16667); CHECK(back + 2 >= n && pw < 40000);
 
     scene("no Wi-Fi at all, and a controller"); cfg.shy = 2;
-    chislink_start(); CHECK(wait_pad(15000000));
+    chislink_start(); CHECK(wait_pad(35000000));
     { uint32_t t0 = now; while (now - t0 < 60000000) { chislink_wifi(1, &w); run(5000); }
       CHECK(w.state == OF_WIFI_JOINING && w.error == 201 && (w.pad & 1) && connects == 2 && w.losses == 0); }
     run(3000000); cfg.shy = 0; CHECK(wait_wifi()); CHECK(wait_pad(5000000) && connects == 3);
