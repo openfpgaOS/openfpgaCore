@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: (c) 2026, ThinkElastic <Think@Elastic.com>
-/* As much of NimBLE and FreeRTOS as main/ble.c uses, for the test on a computer. The names and types are theirs. */
+/* As much of NimBLE and FreeRTOS as the firmware uses, for the test on a computer. The names and types are theirs. */
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
@@ -13,8 +13,22 @@
 typedef int portMUX_TYPE, SemaphoreHandle_t_;
 typedef SemaphoreHandle_t_ *SemaphoreHandle_t;
 #define portMUX_INITIALIZER_UNLOCKED 0
-#define portENTER_CRITICAL(l) ((void)(l))
-#define portEXIT_CRITICAL(l) ((void)(l))
+void fake_critical(int more);
+#define portENTER_CRITICAL(l) ((void)(l), fake_critical(1))
+#define portEXIT_CRITICAL(l) ((void)(l), fake_critical(-1))
+#define portMAX_DELAY 0xffffffffu
+#define portYIELD_FROM_ISR(x) ((void)(x))
+#define pdTRUE 1
+#define pdFALSE 0
+typedef int BaseType_t;
+typedef uint32_t TickType_t;
+typedef struct fake_task *TaskHandle_t;
+TaskHandle_t xTaskGetCurrentTaskHandle(void);
+uint32_t ulTaskNotifyTake(int clear, uint32_t ms);
+void xTaskNotifyGive(TaskHandle_t t);
+#define vTaskNotifyGiveFromISR(t, s) ((void)(s), xTaskNotifyGive(t))
+void vTaskDelay(uint32_t ms);
+SemaphoreHandle_t xSemaphoreCreateMutex(void);
 #define pdMS_TO_TICKS(ms) (ms)
 SemaphoreHandle_t xSemaphoreCreateBinary(void);
 int xSemaphoreTake(SemaphoreHandle_t s, uint32_t ms);   /* lets the pretend radio work meanwhile */

@@ -14,6 +14,9 @@
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/select.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_timer.h"
 #include "pocketlink.h"
 #ifndef HOST_TEST
 #include "lwip/sockets.h"
@@ -24,7 +27,25 @@
 #define UDP 1
 #define NAME_AT 4
 
-static struct { int fd; bool used, connected; } socks[SOCKETS];
+static struct { int fd; volatile bool used, closing; bool connected; } socks[SOCKETS];
+static TaskHandle_t listener;           /* it may wait for packets of a socket, so only it closes one */
+static volatile bool waiting;
+
+/* Does a game play? It sends and gets many packets a second, a menu or a question to a name server only a few. */
+#define MANY 10
+static volatile uint32_t second, packets, before;       /* a packet that two tasks count as one does not matter */
+
+static uint32_t this_second(void) { return (uint32_t)(esp_timer_get_time() / 1000000); }
+
+static void one_more(void)
+{
+    uint32_t s = this_second();
+
+    if (s != second) { before = s == second + 1 ? packets : 0; packets = 0; second = s; }
+    packets++;
+}
+
+bool net_busy(void) { return this_second() - second <= 2 && (packets >= MANY || before >= MANY); }
 
 static int find(uint32_t handle)
 {
@@ -33,6 +54,11 @@ static int find(uint32_t handle)
 
 static void shut(int i)
 {
+    if (listener) {
+        socks[i].closing = true;
+        while (socks[i].closing) vTaskDelay(1);
+        return;
+    }
     close(socks[i].fd);
     socks[i].used = false;
 }
@@ -73,15 +99,17 @@ static int open_socket(cmd_t *c)
     if (i == SOCKETS) return CLP_STATUS_BUSY;
     if ((socks[i].fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0) return failed();
     setsockopt(socks[i].fd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes));
+    setsockopt(socks[i].fd, IPPROTO_IP, IP_TOS, &(int){ 0xB8 }, sizeof(int));       /* as voice: Wi-Fi sends it first */
     fcntl(socks[i].fd, F_SETFL, fcntl(socks[i].fd, F_GETFL, 0) | O_NONBLOCK);
-    socks[i].used = true;
     socks[i].connected = !bind_it && a.sin_port;
     if ((bind_it && bind(socks[i].fd, (void *)&a, sizeof(a))) ||
         (socks[i].connected && connect(socks[i].fd, (void *)&a, sizeof(a)))) {
         int status = failed();
-        shut(i);
+        close(socks[i].fd);
         return status;
     }
+    push_opened(i + 1);
+    socks[i].used = true;
     put32(c, (uint32_t)i + 1);
     return CLP_STATUS_OK;
 }
@@ -100,6 +128,7 @@ static int send_to(cmd_t *c)
         if (failed() != CLP_STATUS_BUSY) return CLP_STATUS_IO_ERROR;
         n = 0;                          /* no room now: "0 bytes went" */
     }
+    one_more();
     put32(c, (uint32_t)n);
     return CLP_STATUS_OK;
 }
@@ -120,8 +149,64 @@ static int receive(cmd_t *c)
         put32(c, ntohl(a.sin_addr.s_addr));
         put32(c, ntohs(a.sin_port));
     }
+    one_more();
     c->out_len = skip + (uint32_t)n;
     return CLP_STATUS_OK;
+}
+
+/* A packet that the console pushed. As always with UDP, nobody hears if it does not go. */
+void net_send(uint32_t sock, const uint32_t *ip_port_data, uint32_t len)
+{
+    struct sockaddr_in a = address((const uint8_t *)ip_port_data);
+    int i = find(sock);
+
+    if (i < 0 || socks[i].closing || !a.sin_port || !wifi_on()) return;
+    one_more();
+    sendto(socks[i].fd, ip_port_data + 2, len, 0, (void *)&a, sizeof(a));
+}
+
+bool net_waiting(void) { return waiting; }
+
+/* Waits for packets and pushes them. A new socket is noticed after LOOK_MS at the latest. */
+#define LOOK_MS 10
+void net_listen(void *arg)
+{
+    listener = xTaskGetCurrentTaskHandle();
+    for (;;) {
+        struct timeval t = { 0, LOOK_MS * 1000 };
+        struct sockaddr_in a;
+        socklen_t len = sizeof(a);
+        uint32_t *to;
+        fd_set r;
+        int top = -1, full = 0, n;
+
+        FD_ZERO(&r);
+        for (int i = 0; i < SOCKETS; i++) {
+            if (socks[i].closing) {
+                close(socks[i].fd);
+                socks[i].used = false;
+                socks[i].closing = false;
+            }
+            if (!socks[i].used || !push_on() || i >= PUSH_SOCKETS) continue;
+            if (!push_room(i + 1)) { full++; continue; }
+            FD_SET(socks[i].fd, &r);
+            if (socks[i].fd > top) top = socks[i].fd;
+        }
+        waiting = full;
+        if (top < 0) { vTaskDelay(pdMS_TO_TICKS(full ? 1 : LOOK_MS)); continue; }
+        if (full) t.tv_usec = 1000;
+        if (select(top + 1, &r, 0, 0, &t) <= 0) continue;
+        for (int i = 0; i < PUSH_SOCKETS; i++) {
+            if (!socks[i].used || !FD_ISSET(socks[i].fd, &r) || !(to = push_room(i + 1))) continue;
+            n = recvfrom(socks[i].fd, to + 2, UDP_MAX, 0, (void *)&a, &len);
+            if (n <= 0) continue;
+            one_more();
+            to[0] = ntohl(a.sin_addr.s_addr);
+            to[1] = ntohs(a.sin_port);
+            memset((uint8_t *)(to + 2) + n, 0, -n & 3);
+            push_packet(i + 1, 8 + (uint32_t)n);
+        }
+    }
 }
 
 static int poll_socket(cmd_t *c)

@@ -6,6 +6,8 @@
 
 /* The protocol: finds commands in the words from the console, has them done, and gives back the answer word by word.
  * While a command is done the link stands still, which the console takes as "wait". */
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "pocketlink.h"
 
 #define HEADER_WORDS 4
@@ -31,10 +33,27 @@ bool clp_busy(void)
     return heads || answer_at < answer_len;
 }
 
+static bool wants_push, push_fresh;
+
+bool clp_push(bool *fresh)
+{
+    if (!wants_push || clp_busy()) return false;
+    wants_push = false;
+    *fresh = push_fresh;
+    return true;
+}
+
 static int control(cmd_t *c)
 {
+    if (c->opcode == PUSH_OPCODE) {
+        if (c->in_len != 8 || get32(c->in) != PUSH_MAGIC) return CLP_STATUS_UNSUPPORTED;
+        wants_push = true;
+        push_fresh = get32(c->in + 4) != 0;
+        put32(c, PUSH_MAGIC);
+        return CLP_STATUS_OK;
+    }
     if (c->opcode != CLP_CTRL_HELLO && c->opcode != CLP_CTRL_CAPS) return CLP_STATUS_OK;
-    put32(c, CLP_CAP_NET | CLP_CAP_BLE);
+    put32(c, CLP_CAP_NET | CLP_CAP_BLE | PUSH_CAP);
     put32(c, DATA_MAX);
     put32(c, CLP_DEFAULT_ALIGNMENT);
     put32(c, 0);
@@ -49,20 +68,34 @@ static int manager(cmd_t *c)
     return CLP_STATUS_OK;
 }
 
+/* One at a time. A command of the task in push.c may still run when the console starts over in the old way. */
+int clp_do(uint32_t channel, cmd_t *c)
+{
+    static SemaphoreHandle_t one;
+    int status = CLP_STATUS_UNSUPPORTED;
+
+    if (!one) one = xSemaphoreCreateMutex();
+    if (channel == CLP_CH_CONTROL) return control(c);
+    xSemaphoreTake(one, portMAX_DELAY);
+    if (channel == CLP_CH_MANAGER) status = manager(c);
+    else if (channel == CLP_CH_NET) status = net_command(c);
+    else if (channel == CLP_CH_BLE) status = ble_command(c);
+    xSemaphoreGive(one);
+    if (status != CLP_STATUS_OK) c->out_len = 0;
+    return status;
+}
+
 static void work(void)
 {
     uint32_t len = head[1], channel = clp_word_channel(head[0]);
     cmd_t c = { .opcode = clp_word_opcode(head[0]), .in = (const uint8_t *)in, .in_len = len, .out = (uint8_t *)out };
-    int status = CLP_STATUS_UNSUPPORTED;
+    int status;
 
+    wants_push = false;
     /* A handler may read a field that a short command left out. */
     if (len < DATA_MAX) memset((uint8_t *)in + len, 0, len + 32 < sizeof(in) ? 32 : sizeof(in) - len);
     if (len > DATA_MAX) status = CLP_STATUS_BAD_PACKET;
-    else if (channel == CLP_CH_CONTROL) status = control(&c);
-    else if (channel == CLP_CH_MANAGER) status = manager(&c);
-    else if (channel == CLP_CH_NET) status = net_command(&c);
-    else if (channel == CLP_CH_BLE) status = ble_command(&c);
-    if (status != CLP_STATUS_OK) c.out_len = 0;
+    else status = clp_do(channel, &c);
 
     answer_at = 0;
     answer_len = 1;

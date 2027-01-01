@@ -10,6 +10,7 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "private/esp_coexist_internal.h"
 #include "pocketlink.h"
 
 #define AGAIN_US 1000000
@@ -90,6 +91,26 @@ void wifi_start(void)
     ESP_ERROR_CHECK(esp_wifi_start());
 }
 
+/* Who has the radio while the Wi-Fi is on and Bluetooth does anything. Espressif's libcoexist gives each half of the time
+ * between two beacons, 50 ms, so packets came in bunches, ten times a second. A controller that is set up needs about 1 ms
+ * at a time and gets it during the Wi-Fi's turn too, every 30 ms. To connect, pair and be read it needs its half.
+ * The table in the library is a weak constant, and this one replaces it: number of turns, length of all in beacons, then for
+ * each turn its share in % and what Wi-Fi, BLE and BT do.
+ * Measured with a controller and 60 packets a second each way: a packet and its answer took 11 ms instead of 53 to 75. */
+extern uint8_t coex_schm_ble_default_bt_idle_wifi_conn[];
+uint8_t coex_schm_ble_default_bt_idle_wifi_conn[] = { 2, 1, 50, 3, 0, 0, 50, 0, 0, 0 };
+
+void wifi_mostly(bool yes)
+{
+    static const uint8_t half[] = { 50, 3, 0, 0, 50 }, most[] = { 85, 2, 0, 0, 15 };
+    static bool now;
+
+    if (yes == now) return;
+    now = yes;
+    memcpy(coex_schm_ble_default_bt_idle_wifi_conn + 2, yes ? most : half, sizeof(half));
+    if (up) coex_schm_process_restart();
+}
+
 /* Bluetooth gets the radio while the Wi-Fi sleeps. Alone, the Wi-Fi is quicker when it never does. */
 void wifi_bluetooth_on(bool yes)
 {
@@ -98,6 +119,9 @@ void wifi_bluetooth_on(bool yes)
 }
 
 bool wifi_on(void) { return on; }
+
+/* It is on, or tries to be: then a search for controllers must leave it time. */
+bool wifi_wanted(void) { return up; }
 
 void wifi_state(wifi_state_t *s)
 {

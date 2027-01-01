@@ -34,7 +34,10 @@ void app_main(void)
     if (err) ESP_LOGE("main", "nvs: %s", esp_err_to_name(err));
     conf_read_card();
     /* Above the main task, below Wi-Fi, Bluetooth and lwIP. */
+    xTaskCreate(net_listen, "listen", 3072, 0, 11, 0);
+    xTaskCreate(push_worker, "commands", 5120, 0, 9, 0);
     xTaskCreate(link_task, "link", 5120, 0, 10, 0);
+    xTaskCreate(ble_search, "search", 3072, 0, 8, 0);
     wifi_start();
     vTaskDelay(pdMS_TO_TICKS(10000));
     if (!clp_heard() && usb_serial_jtag_is_connected()) ble_check();

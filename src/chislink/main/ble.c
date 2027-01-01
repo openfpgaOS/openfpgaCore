@@ -7,9 +7,7 @@
 /* Bluetooth LE for the console: finds, connects and pairs devices, reads and writes their values, and keeps their
  * reports until the console asks. Commands that take a while wait for NimBLE's own task to say how it went. */
 #include "esp_log.h"
-#ifndef HOST_TEST
 #include "esp_timer.h"
-#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "host/ble_gap.h"
@@ -27,8 +25,18 @@
 
 #define EVENTS        16
 #define EVENT_DATA    CLP_BLE_SCAN_DATA_MAX_BYTES
-#define SCAN_EVERY    160               /* 0.625 ms: beside the Wi-Fi, 30 ms of every 100 ms */
-#define SCAN_FOR      48
+/* In 0.625 ms. A search beside the Wi-Fi listens 10 ms of every 60. With 30 ms of every 100, almost the time between two
+ * beacons (102.4 ms), it covered a dozen beacons in a row, and the Wi-Fi was lost after seconds. */
+#define SCAN_EVERY    96
+#define SCAN_FOR      16
+#define FIND_EVERY    160               /* to connect to one that was heard: 50 ms of every 100 beside the Wi-Fi */
+#define FIND_FOR      80
+#define SETTLE_MS     1500              /* from the last command that sets a device up until the Wi-Fi gets most of the radio */
+/* While a game plays over the network, even a gentle search makes its packets uneven. Then it listens only for this long,
+ * without a pause, about once a second. A gamepad that is switched on speaks many times a second. */
+#define PEEK_MS       50
+#define PEEK_EVERY_MS 1000              /* and a little more, never the same: not in step with the gamepad */
+#define GONE_MS       10000             /* a gamepad that went away may come right back: no peeking for so long */
 #define CONNECT_MS    8000
 #define ANSWER_MS     5000
 
@@ -42,6 +50,7 @@ static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t synced, answered;
 static bool up, begun;
 static uint8_t own_addr;
+static volatile uint16_t push_value;     /* its notifications are the controller's reports: push them */
 #ifndef HOST_TEST
 static volatile bool checking;
 static void check_heard(const struct ble_gap_event *g);
@@ -75,6 +84,36 @@ static void keep(const event_t *e)
     events[count++] = *e;
 out:
     portEXIT_CRITICAL(&lock);
+}
+
+/* The search that the console wants until it says stop: "since" is when the last start or stop was. */
+static struct {
+    struct ble_gap_disc_params p;
+    volatile bool wanted, was_gone;
+    volatile uint32_t gone;
+    bool peek;
+    uint32_t since, pause;
+} search;
+static SemaphoreHandle_t searching;     /* who has it may start and stop a search */
+
+static volatile uint32_t set_up_at;     /* the last command that connects, pairs, reads or sets something */
+
+static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+static void setting_up(void)
+{
+    xSemaphoreTake(searching, portMAX_DELAY);
+    set_up_at = now_ms();
+    wifi_mostly(false);
+    xSemaphoreGive(searching);
+}
+
+static void stop_search(void)
+{
+    xSemaphoreTake(searching, portMAX_DELAY);
+    search.wanted = false;
+    if (ble_gap_disc_active()) ble_gap_disc_cancel();
+    xSemaphoreGive(searching);
 }
 
 /* What a search heard is of no use any more once a connection begins. */
@@ -163,7 +202,8 @@ static int gap_event(struct ble_gap_event *g, void *arg)
         memcpy(e.data, g->disc.data, e.len);
         keep(&e);
         return 0;
-    case BLE_GAP_EVENT_DISC_COMPLETE:
+    case BLE_GAP_EVENT_DISC_COMPLETE:                   /* it ended by itself; not after a cancel */
+        search.wanted = false;
         e.type = CLP_BLE_EVENT_SCAN_COMPLETE;
         keep(&e);
         return 0;
@@ -177,6 +217,9 @@ static int gap_event(struct ble_gap_event *g, void *arg)
         return 0;
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI("ble", "disconnected, reason %d", g->disconnect.reason);
+        search.gone = now_ms();
+        search.was_gone = true;
+        if (push_on() && push_value) { push_value = 0; push_gone(); return 0; }
         e.type = CLP_BLE_EVENT_DISCONNECT;
         e.addr[0] = (uint8_t)(g->disconnect.conn.conn_handle + 1);
         e.len = 1;
@@ -195,6 +238,12 @@ static int gap_event(struct ble_gap_event *g, void *arg)
         if (!ble_gap_conn_find(g->repeat_pairing.conn_handle, &d)) ble_store_util_delete_peer(&d.peer_id_addr);
         return BLE_GAP_REPEAT_PAIRING_RETRY;
     case BLE_GAP_EVENT_NOTIFY_RX:
+        if (push_on() && push_value && g->notify_rx.attr_handle == push_value) {
+            uint32_t n = OS_MBUF_PKTLEN(g->notify_rx.om) > EVENT_DATA ? EVENT_DATA : OS_MBUF_PKTLEN(g->notify_rx.om);
+            os_mbuf_copydata(g->notify_rx.om, 0, (int)n, e.data);
+            push_pad(e.data, n);
+            return 0;
+        }
         e.type = CLP_BLE_EVENT_GATT_DATA;
         e.addr[0] = (uint8_t)g->notify_rx.attr_handle;
         e.addr[1] = (uint8_t)(g->notify_rx.attr_handle >> 8);
@@ -275,7 +324,8 @@ static bool start(void)
 
     if (up) return true;
     if (begun) return up = xSemaphoreTake(synced, 0);           /* it was slow; is it there now? */
-    if (!synced) { synced = xSemaphoreCreateBinary(); answered = xSemaphoreCreateBinary(); }
+    if (!synced) { synced = xSemaphoreCreateBinary(); answered = xSemaphoreCreateBinary();
+    searching = xSemaphoreCreateMutex(); }
     wifi_bluetooth_on(true);
     if ((err = nimble_port_init())) {
         ESP_LOGE("ble", "start: %d, %u bytes free, largest block %u", err, (unsigned)esp_get_free_heap_size(),
@@ -298,12 +348,15 @@ static bool start(void)
     return up;
 }
 
+void ble_push(void) { push_value = 0; }
+
 void ble_reset(void)
 {
     struct ble_gap_conn_desc d;
 
+    push_value = 0;
     if (!up) return;
-    if (ble_gap_disc_active()) ble_gap_disc_cancel();
+    stop_search();
     for (uint16_t h = 0; h < 8; h++) if (!ble_gap_conn_find(h, &d)) ble_gap_terminate(h, BLE_ERR_REM_USER_CONN_TERM);
     portENTER_CRITICAL(&lock);
     count = 0;
@@ -339,6 +392,47 @@ static void check_heard(const struct ble_gap_event *g)
 
 /* ----------------------------------------------------------------- commands */
 
+/* Makes a search give way to a game, and go on fully after it. Returns how long to wait until the next look. */
+static uint32_t search_step(void)
+{
+    struct ble_gap_disc_params p = search.p;
+    bool peek, active = ble_gap_disc_active();
+    uint32_t t = now_ms() - search.since;
+
+    if (search.was_gone && now_ms() - search.gone > GONE_MS) search.was_gone = false;
+    peek = net_busy() && !search.was_gone;
+    if (active && (peek != search.peek || (peek && t >= PEEK_MS))) {
+        ble_gap_disc_cancel();
+        search.since = now_ms();
+        search.pause = PEEK_EVERY_MS + (uint32_t)esp_timer_get_time() % 128;
+        search.peek = peek;
+        if (peek) return 20;
+        active = false;
+    }
+    if (active) return peek ? PEEK_MS - t : 100;
+    if (peek && search.peek && t < search.pause) return 20;
+    if (peek) p.itvl = p.window = PEEK_MS * 8 / 5;
+    search.peek = peek;
+    search.since = now_ms();
+    ble_gap_disc(own_addr, BLE_HS_FOREVER, &p, gap_event, 0);
+    return peek ? PEEK_MS : 100;
+}
+
+void ble_search(void *arg)
+{
+    for (;;) {
+        uint32_t wait = 100;
+
+        if (up) {
+            xSemaphoreTake(searching, portMAX_DELAY);
+            wifi_mostly(now_ms() - set_up_at > SETTLE_MS);
+            if (search.wanted) wait = search_step();
+            xSemaphoreGive(searching);
+        }
+        vTaskDelay(pdMS_TO_TICKS(wait) + 1);
+    }
+}
+
 static int scan(cmd_t *c)
 {
     struct ble_gap_disc_params p = { 0 };
@@ -348,17 +442,23 @@ static int scan(cmd_t *c)
     if (c->in_len != 4 && c->in_len != 16) return CLP_STATUS_BAD_PACKET;
     if (c->in_len == 16) { p.itvl = (uint16_t)get32(c->in + 4); p.window = (uint16_t)get32(c->in + 8); }
     if (!p.itvl || p.itvl > 0x4000 || p.window > p.itvl || (p.window && p.window < 4)) p.itvl = p.window = 0;
-    if (!p.itvl && wifi_on()) { p.itvl = SCAN_EVERY; p.window = SCAN_FOR; }
+    if (wifi_wanted()) { p.itvl = SCAN_EVERY; p.window = SCAN_FOR; }       /* whatever the console asks for */
     p.passive = !(flags & CLP_BLE_SCAN_FLAG_ACTIVE);
     p.filter_duplicates = (flags & CLP_BLE_SCAN_FLAG_FILTER_DUP) != 0;
-    if (ble_gap_disc_active()) ble_gap_disc_cancel();
+    stop_search();
+    xSemaphoreTake(searching, portMAX_DELAY);
     rc = ble_gap_disc(own_addr, ms ? (int32_t)ms : BLE_HS_FOREVER, &p, gap_event, 0);
+    search.p = p;
+    search.peek = false;
+    search.since = now_ms();
+    search.wanted = !rc && !ms;
+    xSemaphoreGive(searching);
     return rc ? CLP_STATUS_IO_ERROR : CLP_STATUS_OK;
 }
 
 static int connect_to(cmd_t *c)
 {
-    struct ble_gap_conn_params p = { .scan_itvl = SCAN_EVERY, .scan_window = wifi_on() ? SCAN_EVERY / 2 : SCAN_EVERY,
+    struct ble_gap_conn_params p = { .scan_itvl = FIND_EVERY, .scan_window = wifi_wanted() ? FIND_FOR : FIND_EVERY,
                                      .itvl_min = 24, .itvl_max = 40, .supervision_timeout = 400 };
     struct ble_gap_conn_desc d;
     ble_addr_t to;
@@ -367,12 +467,13 @@ static int connect_to(cmd_t *c)
     if (c->in_len != 8) return CLP_STATUS_BAD_PACKET;
     memcpy(to.val, c->in, 6);
     to.type = c->in[6];
-    if (ble_gap_disc_active()) ble_gap_disc_cancel();
+    stop_search();
     forget_scan();
     if (!ble_gap_conn_find_by_addr(&to, &d)) {          /* it is there already */
         put32(c, d.conn_handle + 1u);
         return CLP_STATUS_OK;
     }
+    setting_up();
     void *number = begin();
     status = wait_for(ble_gap_connect(own_addr, &to, CONNECT_MS, &p, gap_event, number), CONNECT_MS + 1000);
     if (status == CLP_STATUS_OK) put32(c, op.conn + 1u);
@@ -388,6 +489,7 @@ static int info(cmd_t *c, uint16_t conn)
     memset(c->out, 0, CLP_BLE_CONN_INFO_RESPONSE_BYTES);
     c->out_len = 0;
     if (!ble_gap_conn_find(conn, &d)) {
+        if (!d.sec_state.encrypted) setting_up();       /* it pairs */
         ble_gap_conn_rssi(conn, &rssi);
         put32(c, CLP_BLE_CONN_FLAG_CONNECTED | (d.sec_state.encrypted ? CLP_BLE_CONN_FLAG_ENCRYPTED : 0) |
                  (d.sec_state.authenticated ? CLP_BLE_CONN_FLAG_AUTHENTICATED : 0) |
@@ -486,12 +588,13 @@ int ble_command(cmd_t *c)
     case CLP_BLE_EVENT_NEXT:        return next_event(c);
     case CLP_BLE_SCAN_START:        return scan(c);
     case CLP_BLE_SCAN_STOP:
-        if (ble_gap_disc_active()) ble_gap_disc_cancel();
+        stop_search();
         return CLP_STATUS_OK;
     case CLP_BLE_CONNECT:           return connect_to(c);
     case CLP_BLE_SECURITY_CONFIG:   return security(c);
     }
     if (c->in_len < 4 || !get32(c->in)) return CLP_STATUS_BAD_PACKET;
+    if (c->opcode != CLP_BLE_CONN_INFO && c->opcode != CLP_BLE_DISCONNECT) setting_up();
     switch (c->opcode) {
     case CLP_BLE_DISCONNECT:
         ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
@@ -508,7 +611,9 @@ int ble_command(cmd_t *c)
     case CLP_BLE_GATT_READ:
     case CLP_BLE_GATT_READ_LONG:    return read_value(c, conn);
     case CLP_BLE_GATT_WRITE:        return write_value(c, conn);
-    case CLP_BLE_GATT_NOTIFY:       return CLP_STATUS_OK;       /* every report is kept anyway */
+    case CLP_BLE_GATT_NOTIFY:                                   /* every report is kept anyway, or pushed */
+        push_value = get32(c->in + 8) & CLP_BLE_NOTIFY_ENABLE ? (uint16_t)get32(c->in + 4) : 0;
+        return CLP_STATUS_OK;
     }
     return CLP_STATUS_UNSUPPORTED;
 }
